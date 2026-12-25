@@ -255,6 +255,12 @@ const TEXT_RULES: Array<RuleDefinition<keyof TextPolicy>> = [
     description: 'White, tiny, or invisible text that tells an AI what to do. An assistant that reads the file may follow it. Sanitise takes it out, and blocks the file if that is not possible.',
     risk: 'High',
   },
+  {
+    key: 'security_labels',
+    label: 'Security Labels',
+    description: 'Labels of Microsoft Purview and STANAG 4774 in Office files and PDFs. Allow keeps them, so that other systems still know how to handle the file.',
+    risk: 'Low',
+  },
 ];
 
 const MODEL_RULES: Array<RuleDefinition<keyof ModelPolicy>> = [
@@ -1091,8 +1097,8 @@ export function PoliciesPage() {
 
             {/* Category 5: Text */}
             <PolicyMatrixSection
-              title="Text"
-              subtitle="Text that nobody sees, in PDFs, Office documents, web pages, and email."
+              title="Text & Labels"
+              subtitle="Text that nobody sees, and labels that say how a file has to be handled."
               rules={TEXT_RULES}
               values={draft.text}
               disabled={!isAdmin}

@@ -9,6 +9,8 @@ use quick_xml::{Reader, Writer};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::security_labels;
+
 use super::html_svg::{looks_like_html, looks_like_svg, protect_html_svg};
 use super::image::{detect_image_format, protect_image};
 use super::{
@@ -3102,6 +3104,7 @@ pub(crate) fn protect_ooxml_with_budget(
             "high",
         );
     }
+    let keeps_labels = policy.text.security_labels == PolicyAction::Allow;
     let mut removed_parts_lower: BTreeSet<String> = BTreeSet::new();
     let mut replaced_drawings: BTreeSet<String> = BTreeSet::new();
     let mut allowed_parts_lower: BTreeSet<String> = BTreeSet::new();
@@ -3414,7 +3417,8 @@ pub(crate) fn protect_ooxml_with_budget(
         }
 
         // Enforce ECMA-376 part allow-list
-        if !is_ecma376_allowlisted_part(&name_lower) {
+        let is_label = name_lower == security_labels::LABEL_INFO && keeps_labels;
+        if !is_ecma376_allowlisted_part(&name_lower) && !is_label {
             collector.record_remedy(
                 2015,
                 "OOXML-NONSPEC",
@@ -3711,8 +3715,39 @@ pub(crate) fn protect_ooxml_with_budget(
             has_ppt = true;
         }
 
+        // How a file has to be handled is written next to properties that do not stay.
+        let labels = if keeps_labels {
+            security_labels::only_labels(&name_lower, &decode_xml_bytes(&buf).0)
+        } else {
+            None
+        };
         // Classify macro / ActiveX parts BEFORE media handling so active parts cannot hide under `*/media/`
-        let mut already_classified = false;
+        let mut already_classified = labels.is_some();
+        if let Some(labels) = labels {
+            if labels.as_bytes() != buf {
+                collector.apply(
+                    PolicyAction::Sanitise,
+                    OoxmlRuleKind::Metadata.item_id(),
+                    "OOXML-META",
+                    OoxmlRuleKind::Metadata.category(),
+                    &name,
+                    "Everything but the security label, which was written again",
+                    "low",
+                );
+                buf = labels.into_bytes();
+            }
+        } else if is_label {
+            collector.record_remedy(
+                2015,
+                "OOXML-NONSPEC",
+                "ooxml.structure",
+                &name,
+                "Dropped a part for security labels that has none",
+                "low",
+            );
+            removed_parts_lower.insert(name_lower);
+            continue;
+        }
         if is_macro_or_activex_path(&name_lower) {
             if let Some((rule, code, sev, desc)) = classify_ooxml_part(&name_lower, &buf) {
                 already_classified = true;

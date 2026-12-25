@@ -102,7 +102,7 @@ Administrators see **New policy** in the header, and **Edit** and **Reset** (bui
 | **Approval** | Whether files that go down or up need approval, how many people have to approve (`required_approvals`, 1 to 10), and **Administrators may release files against this policy** (`allow_urgent_override`) |
 | **What has to be true of a file** | It was cleaned (`require_cdr_before_release`), has no sensitive data (`require_dlp_clean`), and is not marked too high (`enforce_content_marking_match`) |
 | **What holds a file for review** | Words and phrases (`dirty_words`), caveats (`blocked_caveats`), and files that Purview encrypted (`rms_encrypted_policy`) |
-| **Purview sensitivity labels** | Which marking a label stands for, by name or ID (`mip_label_map`) |
+| **Security labels** | Which marking a label of Microsoft Purview (by name or ID) or STANAG 4774 (such as `NATO RESTRICTED`) stands for (`mip_label_map`). See [Security labels](../../SECURITY_LABELS.md) |
 | **Locked files** | Passwords to try (`decryption_passwords`); shown only after **Show and change** |
 
 Changes also count for transfers that are waiting for approval. The built-in `one-way-low-to-high` cannot be opened for the other direction.

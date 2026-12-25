@@ -4,17 +4,20 @@ use std::time::Instant;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::pdf_text::pdf_shown_text;
 use crate::picture_text::{pdf_picture, read_pdf_pictures};
 use crate::qr_codes;
+use crate::security_labels::{self, is_label_property, label_value};
 
 use super::image::{protect_image, SupportedImageFormat};
 use super::{is_timed_out, make_item, sha256_hex, ReportCollector, MIN_EXPANSION_FLOOR_BYTES};
 
 const MAX_PDF_DICT_OR_ARRAY_LEN: usize = 50_000;
 const MAX_PDF_DEPTH: usize = 64;
+/// The most of the XML properties of a PDF that is read.
+const MAX_PROPERTIES: usize = 4 * 1024 * 1024;
 const MAX_PDF_LOC_LEN: usize = 256;
 const MAX_PDF_REPORT_ITEMS: usize = 512;
 const MAX_PDF_FILTER_CHAIN: usize = 4;
@@ -989,6 +992,12 @@ fn protect_pdf_lopdf(
         }
     }
 
+    // How the file has to be handled is written among properties that do not stay. The labels go back
+    // when everything else is done.
+    let labels = (policy.text.security_labels == PolicyAction::Allow
+        && policy.pdf.metadata == PolicyAction::Sanitise)
+        .then(|| PdfLabels::take(doc));
+
     // 1. Trailer `/Info` (`1007`) and trailer allowlist/sanitization
     if doc.trailer.has(b"Info")
         && pdf_apply(
@@ -1699,6 +1708,10 @@ fn protect_pdf_lopdf(
         );
     }
 
+    if let Some(labels) = labels {
+        labels.put_back(doc);
+    }
+
     // 4. Clean indirect `/XObject` dictionaries and explicitly remove stripped image objects (`F-43cf609043`)
     if strip_images {
         for xobj_dict_id in &indirect_xobject_dict_ids {
@@ -1934,6 +1947,87 @@ fn collect_object_refs(obj: &Object, queue: &mut Vec<ObjectId>, depth: usize, ov
 
 /// Remove every PDF object not transitively reachable from the document trailer,
 /// as well as `/ObjStm` streams already unpacked into `doc.objects`.
+/// The security labels of a PDF: those of Microsoft Purview among the properties of the document, and those
+/// of STANAG 4774 in the XML properties. Where they were is kept if there was nothing else.
+struct PdfLabels {
+    purview: Option<(Option<ObjectId>, Dictionary)>,
+    label: Option<(Option<ObjectId>, String)>,
+}
+
+impl PdfLabels {
+    /// Find the labels, and take away the properties if they have nothing else in them.
+    fn take(doc: &mut Document) -> Self {
+        let info = doc.trailer.get(b"Info").ok();
+        let info_at = info.and_then(|info| info.as_reference().ok());
+        let info = match info_at {
+            Some(id) => doc.get_dictionary(id).ok(),
+            None => info.and_then(|info| info.as_dict().ok()),
+        };
+        let mut purview = Dictionary::new();
+        let mut is_only_labels = true;
+        for (name, value) in info.into_iter().flat_map(Dictionary::iter) {
+            let is_label = std::str::from_utf8(name).is_ok_and(is_label_property);
+            let text = lopdf::decode_text_string(value).ok();
+            let text = text.filter(|_| is_label);
+            let kept = text.as_deref().and_then(label_value);
+            is_only_labels &= kept.is_some() && kept == text;
+            if let Some(kept) = kept {
+                purview.set(name.clone(), lopdf::text_string(&kept));
+            }
+        }
+        let info_at = info_at.filter(|_| is_only_labels && !purview.is_empty());
+        if let Some(id) = info_at {
+            doc.trailer.remove(b"Info");
+            doc.objects.remove(&id);
+        }
+
+        let catalog = doc.catalog().ok();
+        let properties = catalog.and_then(|catalog| catalog.get(b"Metadata").ok());
+        let properties_at = properties.and_then(|p| p.as_reference().ok());
+        let stream = properties_at.and_then(|id| doc.get_object(id).ok()?.as_stream().ok());
+        // Some are compressed, and some are not.
+        let text = stream.map(|stream| {
+            let unpacked = stream.decompressed_content_with_limit(MAX_PROPERTIES);
+            unpacked.unwrap_or_else(|_| stream.content.clone())
+        });
+        let text = text.unwrap_or_default();
+        let labels = security_labels::find(&String::from_utf8_lossy(&text));
+        let label = (!labels.is_empty()).then(|| security_labels::as_properties(&labels));
+        let is_only_label = label.as_ref().is_some_and(|label| label.as_bytes() == text);
+        let properties_at = properties_at.filter(|_| is_only_label);
+        if let Some(id) = properties_at {
+            doc.objects.remove(&id);
+            if let Ok(catalog) = doc.catalog_mut() {
+                catalog.remove(b"Metadata");
+            }
+        }
+        Self {
+            purview: (!purview.is_empty()).then_some((info_at, purview)),
+            label: label.map(|label| (properties_at, label)),
+        }
+    }
+
+    fn put_back(self, doc: &mut Document) {
+        fn put(doc: &mut Document, at: Option<ObjectId>, object: Object) -> ObjectId {
+            let at = at.unwrap_or_else(|| doc.new_object_id());
+            doc.objects.insert(at, object);
+            at
+        }
+        if let Some((at, purview)) = self.purview {
+            let id = put(doc, at, Object::Dictionary(purview));
+            doc.trailer.set("Info", id);
+        }
+        if let Some((at, label)) = self.label {
+            let kind = dictionary! { "Type" => "Metadata", "Subtype" => "XML" };
+            let stream = Stream::new(kind, label.into_bytes());
+            let id = put(doc, at, Object::Stream(stream));
+            if let Ok(catalog) = doc.catalog_mut() {
+                catalog.set("Metadata", id);
+            }
+        }
+    }
+}
+
 fn prune_unreachable_objects(doc: &mut Document) -> (Vec<ObjectId>, bool) {
     let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
     let mut queue: Vec<ObjectId> = Vec::new();

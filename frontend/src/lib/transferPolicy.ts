@@ -23,7 +23,7 @@ export interface TransferPolicy {
   dirty_words: string[];
   blocked_caveats: string[];
   decryption_passwords: string[];
-  /** A Purview label, by name or ID, and the marking that it stands for. */
+  /** A Purview or STANAG 4774 label, by name or ID, and the marking that it stands for. */
   mip_label_map: Record<string, string>;
   rms_encrypted_policy: 'hold' | 'block';
 }

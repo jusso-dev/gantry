@@ -40,6 +40,7 @@ mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
+pub mod security_labels;
 pub mod settings;
 mod sheet_text;
 mod shortcuts;

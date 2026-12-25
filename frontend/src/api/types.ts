@@ -689,6 +689,7 @@ export interface ImagePolicy {
 
 export interface TextPolicy {
   hidden_ai_instructions: PolicyAction;
+  security_labels: PolicyAction;
 }
 
 export interface ModelPolicy {

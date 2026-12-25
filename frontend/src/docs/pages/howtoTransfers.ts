@@ -607,7 +607,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Changing policies',
-          body: 'Administrators make a policy with New policy, change one with Edit, and put a built-in one back with Reset. The form has the directions, approvals, checks, words and caveats that hold a file, Purview labels, and passwords for locked files. Changes also count for transfers that are waiting for approval.',
+          body: 'Administrators make a policy with New policy, change one with Edit, and put a built-in one back with Reset. The form has the directions, approvals, checks, words and caveats that hold a file, security labels, and passwords for locked files. Changes also count for transfers that are waiting for approval.',
         },
       },
       {

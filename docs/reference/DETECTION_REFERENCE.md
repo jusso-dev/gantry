@@ -1045,6 +1045,7 @@ Transfers, shared uploads, folder connectors, the email gateway, and checked ICA
 | Email Protective Marking Standard | `SEC=`, `CAVEAT=` and `ACCESS=` in the `X-Protective-Marking` header, the subject, or the text |
 | Caveats | `AUSTEO`, `AGAO`, `REL`, `CABINET`, `NATIONAL CABINET`, `EYES ONLY`, and the privacy, legal and legislative secrecy markers |
 | Microsoft Purview labels | On Office files, PDFs, email and web pages. A label without a mapping in the policy (`mip_label_map`) or a name that says what it is holds the file |
+| STANAG 4774 labels | In the parts of Office files that hold XML, the XML properties of PDFs and pictures, the `Binding-Data` header of an email, `.bdo` and `.xmp` files, and the manifest of files in the Trusted Data Format. A label whose policy is not Australian or TLP holds the file unless `mip_label_map` says which marking it stands for. Releasability counts as the caveat `REL TO`, and other categories that limit who may have the file hold it. See [Security labels](../SECURITY_LABELS.md) |
 
 A releasability caveat that was not declared holds the file. So does a codeword, foreign government, or exclusive-for caveat, which cannot be declared.
 

@@ -918,12 +918,17 @@ pub struct TextPolicyRules {
     /// out, and refuses the file if that cannot be done.
     #[serde(default = "default_sanitise")]
     pub hidden_ai_instructions: PolicyAction,
+    /// Labels of Microsoft Purview and STANAG 4774 in Office files and PDFs. `Allow` keeps them, and
+    /// nothing else of the properties that they are in.
+    #[serde(default = "default_allow")]
+    pub security_labels: PolicyAction,
 }
 
 impl Default for TextPolicyRules {
     fn default() -> Self {
         Self {
             hidden_ai_instructions: PolicyAction::Sanitise,
+            security_labels: PolicyAction::Allow,
         }
     }
 }
@@ -1079,6 +1084,7 @@ impl CdrPolicy {
             },
             text: TextPolicyRules {
                 hidden_ai_instructions: PolicyAction::Disallow,
+                security_labels: PolicyAction::Allow,
             },
             model: ModelPolicyRules {
                 pickles: PolicyAction::Disallow,
@@ -1153,6 +1159,7 @@ impl CdrPolicy {
             },
             text: TextPolicyRules {
                 hidden_ai_instructions: PolicyAction::Allow,
+                security_labels: PolicyAction::Allow,
             },
             model: ModelPolicyRules::default(),
             updated_at: Utc::now(),

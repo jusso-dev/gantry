@@ -184,15 +184,18 @@ Subtitle: "Binary segment reconstruction stripping metadata chunks and appended 
 | `Trailing Polyglot Data` | `images.trailing_data` | High | s / d / s |
 | `QR Codes` | `images.qr_codes` | Medium | a / s / a |
 
-#### `Text`
+#### `Text & Labels`
 
-Subtitle: "Text that nobody sees, in PDFs, Office documents, web pages, and email."
+Subtitle: "Text that nobody sees, and labels that say how a file has to be handled."
 
 | Label | Key | Risk | Server default D / S / P |
 | --- | --- | --- | --- |
 | `Hidden Instructions for an AI` | `text.hidden_ai_instructions` | High | s / d / a |
+| `Security Labels` | `text.security_labels` | Low | a / a / a |
 
 `Sanitise` takes out white, tiny, or invisible text that tells an AI what to do, and messages spelled with invisible characters. Other hidden text stays. If the text cannot be taken out, the file is blocked.
+
+`Security Labels` are those of Microsoft Purview and STANAG 4774. `Allow` keeps them in Office files and PDFs, written again with nothing but the label, while the other properties go. See [Security labels](../../SECURITY_LABELS.md).
 
 #### `AI Models`
 

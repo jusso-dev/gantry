@@ -1422,7 +1422,8 @@ fn component_schemas() -> Value {
                 "text": {
                     "type": "object",
                     "properties": {
-                        "hidden_ai_instructions": { "$ref": "#/components/schemas/PolicyAction" }
+                        "hidden_ai_instructions": { "$ref": "#/components/schemas/PolicyAction" },
+                        "security_labels": { "$ref": "#/components/schemas/PolicyAction" }
                     }
                 },
                 "model": {

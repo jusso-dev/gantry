@@ -233,6 +233,8 @@ struct ImagePolicyInput {
 struct TextPolicyInput {
     #[serde(default)]
     hidden_ai_instructions: Option<PolicyAction>,
+    #[serde(default)]
+    security_labels: Option<PolicyAction>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -411,11 +413,12 @@ fn merge_policy_input(
         None => base.image,
     };
 
+    let text = input.text.unwrap_or_default();
     let text = TextPolicyRules {
-        hidden_ai_instructions: input
-            .text
-            .and_then(|t| t.hidden_ai_instructions)
+        hidden_ai_instructions: text
+            .hidden_ai_instructions
             .unwrap_or(base.text.hidden_ai_instructions),
+        security_labels: text.security_labels.unwrap_or(base.text.security_labels),
     };
 
     let models = input.model.unwrap_or_default();

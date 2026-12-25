@@ -375,7 +375,7 @@ export function TransferPolicyDialog({
             />
             <CheckField
               label="It is not marked higher than declared, or than the destination allows"
-              hint="Markings are looked for in the text, properties, and Purview labels of the file."
+              hint="Markings are looked for in the text, properties, and security labels of the file."
               checked={draft.enforce_content_marking_match}
               onChange={(v) => set('enforce_content_marking_match', v)}
             />
@@ -429,10 +429,11 @@ export function TransferPolicyDialog({
             </Field>
           </Section>
 
-          <Section title="Purview sensitivity labels">
+          <Section title="Security labels">
             <p className="text-[11px] text-[var(--color-muted)]">
-              Say which marking a label stands for. A label is held if it is not listed here and its name
-              has no marking in it.
+              Say which marking a label stands for: one of Microsoft Purview, by name or ID, or one of
+              NATO or another partner (STANAG 4774), such as NATO RESTRICTED. A file is held if its
+              label is not listed here and does not say which marking it is.
             </p>
             {labels.map((l, index) => (
               <div key={l.key}>

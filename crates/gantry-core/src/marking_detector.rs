@@ -24,6 +24,7 @@ use gantry_services::office_text::{
     excel_page_headers, is_shown_attribute, letter_by_number, whole_card_lines,
 };
 use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
+use gantry_services::security_labels::{self, Category, SecurityLabel};
 use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text,
@@ -60,6 +61,17 @@ pub struct MipSensitivityLabel {
     pub source: String,
 }
 
+/// A label of STANAG 4774, which NATO and its partners use, and what it stands for here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundSecurityLabel {
+    #[serde(flatten)]
+    pub label: SecurityLabel,
+    /// The policy, the level, and what limits who may have the file, in one line.
+    pub title: String,
+    pub mapped_classification: Option<String>,
+    pub source: String,
+}
+
 /// A protective marking hit detected inside a file's text, banner, header/footer, or metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedMarkingHit {
@@ -86,6 +98,8 @@ pub struct ContentInspectionReport {
     pub highest_detected_marking: Option<String>,
     pub highest_detected_rank: Option<i32>,
     pub mip_labels: Vec<MipSensitivityLabel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_labels: Vec<FoundSecurityLabel>,
     pub rms_protected: bool,
     pub rms_reason: Option<String>,
     pub detected_caveats: Vec<String>,
@@ -114,6 +128,7 @@ impl ContentInspectionReport {
         }
         join(&mut self.detected_markings, other.detected_markings);
         join(&mut self.mip_labels, other.mip_labels);
+        join(&mut self.security_labels, other.security_labels);
         join(&mut self.detected_caveats, other.detected_caveats);
         join(&mut self.dirty_word_hits, other.dirty_word_hits);
         join(&mut self.blocked_caveat_hits, other.blocked_caveat_hits);
@@ -267,6 +282,16 @@ fn inspect(
         );
     }
 
+    // An email has its label in a header, in Base64.
+    let headers = segments.iter().filter(|s| s.source == "eml:headers");
+    let in_headers: Vec<String> = headers
+        .filter_map(|s| security_labels::in_mail_header(&s.text))
+        .collect();
+    segments.extend(in_headers.into_iter().map(|text| ExtractedSegment {
+        source: "eml:label".to_string(),
+        text,
+    }));
+
     // Read web pages, HTML email, and RTF as they look on screen, as well as in their raw form.
     for i in 0..segments.len() {
         // The characters that turn text around are among those taken out next.
@@ -354,6 +379,43 @@ fn inspect(
                 lbl.name.as_deref().unwrap_or("unnamed"),
                 lbl.guid
             ));
+        }
+    }
+
+    // Labels that say whose rules they follow. What they stand for here is up to the policy.
+    for seg in &segments {
+        for label in security_labels::find(&seg.text) {
+            let is_known = |known: &FoundSecurityLabel| known.label == label;
+            if report.security_labels.iter().any(is_known)
+                || report.security_labels.len() >= MAX_LISTED
+            {
+                continue;
+            }
+            let mapped = level_of_label(&label, &policy.mip_label_map, markings);
+            if let Some((mapped, rank)) = mapped
+                .as_ref()
+                .and_then(|m| Some((m, level_rank_for_engine(m, markings)?)))
+            {
+                report.detected_markings.push(DetectedMarkingHit {
+                    raw_text: label.level(),
+                    normalized_level: mapped.clone(),
+                    rank,
+                    source: seg.source.clone(),
+                });
+            } else if policy.enforce_content_marking_match {
+                report.exceeds_declared_classification = true;
+                report.hold_reasons.push(format!(
+                    "The security label '{}' follows the rules of '{}', and the policy does not say which marking it stands for",
+                    label.level(),
+                    label.policy
+                ));
+            }
+            report.security_labels.push(FoundSecurityLabel {
+                title: label.title(),
+                mapped_classification: mapped,
+                source: seg.source.clone(),
+                label,
+            });
         }
     }
 
@@ -506,6 +568,22 @@ fn inspect(
                     source: seg.source.clone(),
                 });
             }
+        }
+    }
+    let limits = report.security_labels.iter().flat_map(|l| l.label.limits());
+    let limits: BTreeSet<&Category> = limits.collect();
+    if limits.iter().any(|limit| limit.is_releasability()) {
+        found_caveats.insert("REL TO".to_string());
+    }
+    // Nobody can declare the others, so a person has to look.
+    let others = limits.iter().filter(|limit| !limit.is_releasability());
+    let others: Vec<String> = others.map(|limit| limit.title()).collect();
+    if policy.enforce_content_marking_match {
+        for limit in others {
+            report.exceeds_declared_classification = true;
+            report.hold_reasons.push(format!(
+                "The security label says '{limit}', which limits who may have the file"
+            ));
         }
     }
     report.detected_caveats = found_caveats.into_iter().collect();
@@ -1381,6 +1459,12 @@ fn extract_pdf_segments(
                     || text.contains("rdf:RDF")
                 {
                     extract_xml_mip_and_text("pdf:xmp", &text, &mut xmp_text, mip_props);
+                    if text.contains("ConfidentialityLabel") {
+                        segments.push(ExtractedSegment {
+                            source: "pdf:xmp".to_string(),
+                            text: text.into_owned(),
+                        });
+                    }
                 } else if page_text.len() >= MAX_EXTRACTED_TEXT_BYTES {
                     unread_pages = true;
                 } else {
@@ -1716,6 +1800,13 @@ fn extract_zip_or_office_container(
                 }
             };
             shows_custom_xml |= xml.contains(":dataBinding");
+            // Nobody sees this one in the document, but it says how the document has to be handled.
+            if xml.contains("ConfidentialityLabel") {
+                segments.push(ExtractedSegment {
+                    source: name.clone(),
+                    text: xml.clone(),
+                });
+            }
             // The document itself can have any name, even that of a part with only settings.
             if is_housekeeping && !holds_document_text(&xml) {
                 if lower.starts_with("customxml/") {
@@ -2223,6 +2314,49 @@ fn parse_mip_labels(
         );
     }
     out
+}
+
+/// The marking that a security label stands for: the one that the policy names for it, or its own level if
+/// it follows the rules that Gantry uses.
+fn level_of_label(
+    label: &SecurityLabel,
+    custom_map: &BTreeMap<String, String>,
+    markings: &ClassificationEngine,
+) -> Option<String> {
+    let level = label.level();
+    let title = label.title();
+    let mapped = custom_map.iter().find(|(name, _)| {
+        let name = collapse_whitespace(name);
+        name.eq_ignore_ascii_case(&level) || name.eq_ignore_ascii_case(&title)
+    });
+    if let Some((_, marking)) = mapped {
+        return Some(marking.clone()).filter(|m| level_rank_for_engine(m, markings).is_some());
+    }
+    let policy: String = label
+        .policy
+        .to_ascii_uppercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let own = [
+        "AU",
+        "AUS",
+        "AUSTRALIA",
+        "PSPF",
+        "AUPSPF",
+        "AUSPSPF",
+        "GOVAU",
+        "AUSGOV",
+        "AUGOV",
+    ];
+    if own.contains(&&*policy) {
+        return infer_classification_from_label_name(&label.classification, markings);
+    }
+    if policy.starts_with("TLP") {
+        let level = label.classification.trim_start_matches("TLP:");
+        return infer_classification_from_label_name(&format!("TLP:{level}"), markings);
+    }
+    None
 }
 
 fn infer_classification_from_label_name(
