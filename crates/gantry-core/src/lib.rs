@@ -16,6 +16,7 @@ pub mod ingress;
 pub mod marking_detector;
 pub mod mft_connectors;
 pub mod notifications;
+pub mod object_store;
 pub mod registry;
 pub mod release_scan;
 pub mod signing;
@@ -56,21 +57,18 @@ pub use marking_detector::{
     ContentInspectionReport, DetectedMarkingHit, KeywordHit, MipSensitivityLabel,
 };
 pub use mft_connectors::{
-    azure_blob_delete_object, azure_blob_get_object, azure_blob_list_objects, azure_blob_list_page,
-    azure_blob_put_object, azure_blob_resolve_auth, build_azure_shared_key_auth,
-    build_s3_sigv4_headers, claimed_file, is_allowed_mft_secret_env, is_claimed, is_connector_due,
-    is_partial_upload_name, is_too_large, local_name_for_remote, remote_file_problem,
-    resolve_azure_outbound_target, resolve_mft_secret, s3_delete_object, s3_get_object,
-    s3_list_objects, s3_list_page, s3_put_object, sftp_delete_files, sftp_fetch_files,
-    sftp_list_files, sftp_push_file, sharepoint_acquire_token, sharepoint_download_item,
-    sharepoint_list_files, sharepoint_list_page, sharepoint_upload_item, smb_delete_files,
-    smb_fetch_files, smb_list_files, smb_push_file, validate_mft_config, AzureBlobAuth, ObjectPage,
+    claimed_file, is_allowed_mft_secret_env, is_claimed, is_connector_due, is_partial_upload_name,
+    is_too_large, local_name_for_remote, remote_file_problem, resolve_mft_secret,
+    sftp_delete_files, sftp_fetch_files, sftp_list_files, sftp_push_file, sharepoint_acquire_token,
+    sharepoint_download_item, sharepoint_list_files, sharepoint_list_page, sharepoint_upload_item,
+    smb_delete_files, smb_fetch_files, smb_list_files, smb_push_file, validate_mft_config,
     RemoteMftObject, MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS, TOO_LARGE_PROBLEM,
 };
 pub use notifications::{
     remediation_steps_for_reasons, send_smtp_notification, spawn_transfer_notification,
     TransferNotificationEvent, TransferNotificationPayload,
 };
+pub use object_store::{azure_put_to, ObjectPage, ObjectStore, StoredObject, Tags, MAX_TAGS};
 pub use registry::{
     ExternalTask, ExternalTaskError, ExternalTaskQueue, ExternalTaskResult, ServiceRegistry,
 };

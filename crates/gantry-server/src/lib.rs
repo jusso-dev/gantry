@@ -24,6 +24,7 @@ pub mod seccomp;
 pub mod smtp_gateway;
 pub mod state;
 pub mod static_files;
+pub mod storage_scan;
 pub mod tip_sync;
 pub mod tls;
 

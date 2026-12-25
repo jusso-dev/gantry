@@ -225,35 +225,17 @@ impl ReleaseScan {
 impl GantryEngine {
     /// Scan a file that is about to cross a boundary.
     pub async fn scan_for_release(&self, req: ReleaseScanRequest) -> ReleaseScan {
-        let clearance = req
-            .clearance
-            .unwrap_or_else(|| self.markings().restricted().to_string());
-        let opts = IngressOptions {
-            filename: req.filename,
-            source: Some(req.source.clone()),
-            classification: Some(req.classification),
-            persist: PersistMode::Never,
-            timeout_secs: req.timeout_secs,
-            metadata: BTreeMap::new(),
-            excluded_services: match req.scope {
-                ScanScope::Full => Vec::new(),
-                ScanScope::LocalOnly => NON_GATING_SERVICES.iter().map(|s| s.to_string()).collect(),
-            },
-            wait_for_slot: true,
-        };
-        match self
-            .scan_ingress_for_user(req.bytes, opts, &req.actor, Some(&clearance))
-            .await
-        {
+        let source = req.source.clone();
+        match self.scan_without_a_trace(req).await {
             Ok(event) => {
                 let scan = ReleaseScan::from_event(&event);
                 if let Some(ref reason) = scan.hold_reason {
-                    warn!(source = %req.source, sha256 = %event.file.sha256, reason, "release scan held file");
+                    warn!(%source, sha256 = %event.file.sha256, reason, "release scan held file");
                 }
                 scan
             }
             Err(err) => {
-                warn!(source = %req.source, error = %err, "release scan failed");
+                warn!(%source, error = %err, "release scan failed");
                 let mut scan = ReleaseScan::not_run(format!(
                     "Malware scan failed ({err}); held fail-closed for manual review"
                 ));
@@ -267,6 +249,31 @@ impl GantryEngine {
                 scan
             }
         }
+    }
+
+    /// Scan a file, and keep nothing of it.
+    pub async fn scan_without_a_trace(
+        &self,
+        req: ReleaseScanRequest,
+    ) -> CoreResult<StrelkaScanEvent> {
+        let clearance = req
+            .clearance
+            .unwrap_or_else(|| self.markings().restricted().to_string());
+        let opts = IngressOptions {
+            filename: req.filename,
+            source: Some(req.source),
+            classification: Some(req.classification),
+            persist: PersistMode::Never,
+            timeout_secs: req.timeout_secs,
+            metadata: BTreeMap::new(),
+            excluded_services: match req.scope {
+                ScanScope::Full => Vec::new(),
+                ScanScope::LocalOnly => NON_GATING_SERVICES.iter().map(|s| s.to_string()).collect(),
+            },
+            wait_for_slot: true,
+        };
+        self.scan_ingress_for_user(req.bytes, opts, &req.actor, Some(&clearance))
+            .await
     }
 
     /// Work out which malware engines scanned the submission's root file, and why the scan does

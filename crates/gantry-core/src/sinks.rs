@@ -993,6 +993,7 @@ impl SinkEvent {
             "siem.",
             "signature.",
             "sso.",
+            "storage.",
             "submission.",
             "system.",
             "user.",

@@ -8,7 +8,7 @@ use base64::Engine as _;
 use gantry_core::{EngineConfig, GantryEngine, MailServer};
 use gantry_markings::Preset;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
-use gantry_server::{backup, health, master_key, tip_sync, BOOTSTRAP_PASSWORD_FILE};
+use gantry_server::{backup, health, master_key, storage_scan, tip_sync, BOOTSTRAP_PASSWORD_FILE};
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
     load_smtp_tls_acceptor, run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
@@ -762,6 +762,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         })
         .ok();
     let tip_handle = tip_sync::spawn_tip_sync(state.clone(), shutdown_tx.subscribe());
+    let storage_handle = storage_scan::spawn_storage_scans(state.clone(), shutdown_tx.subscribe());
     let scheduler_handle = spawn_connector_scheduler(
         state,
         connector_scheduler::DEFAULT_TICK,
@@ -813,6 +814,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
 
     let _ = scheduler_handle.await;
     let _ = tip_handle.await;
+    let _ = storage_handle.await;
 
     info!("Shutting down background housekeeping...");
     engine.stop_housekeeping().await;

@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use gantry_core::{
     claimed_file, is_claimed, is_partial_upload_name, is_too_large, local_name_for_remote,
-    remote_file_problem, resolve_mft_secret, RemoteMftObject, TOO_LARGE_PROBLEM,
+    remote_file_problem, resolve_mft_secret, ObjectStore, RemoteMftObject, MAX_MFT_OBJECT_BYTES,
+    MAX_MFT_SWEEP_ITEMS, TOO_LARGE_PROBLEM,
 };
 use gantry_models::{ConnectorKind, MftEndpointConfig, TransferConnector};
 use serde_json::{json, Value};
@@ -90,8 +91,7 @@ pub(crate) async fn pull_remote_files(
         notes: Vec::new(),
     };
     match conn.kind {
-        ConnectorKind::S3 => pull.pull_s3().await?,
-        ConnectorKind::AzureBlob => pull.pull_azure().await?,
+        ConnectorKind::S3 | ConnectorKind::AzureBlob => pull.pull_objects().await?,
         ConnectorKind::Sharepoint => pull.pull_sharepoint().await?,
         ConnectorKind::Sftp | ConnectorKind::Smb => pull.pull_file_server().await?,
         ConnectorKind::WatchedFolder | ConnectorKind::ScheduledPull => {}
@@ -281,52 +281,26 @@ impl Pull<'_> {
         }
     }
 
-    async fn pull_s3(&mut self) -> Result<()> {
-        let http = &self.state.oidc_http;
-        let mft = self.mft;
-        let secret = resolve_mft_secret(mft)?.unwrap_or_default();
-        let secret = secret.as_str();
+    async fn pull_objects(&mut self) -> Result<()> {
+        let (http, mft) = (&self.state.oidc_http, self.mft);
+        let store = ObjectStore::connect(http, self.conn.kind, mft).await?;
+        let from = &store;
         let wanted = self
-            .list_wanted(|token| async move {
-                gantry_core::s3_list_page(http, mft, secret, token.as_deref()).await
-            })
+            .list_wanted(
+                |after| async move { from.list(after.as_deref(), MAX_MFT_SWEEP_ITEMS).await },
+            )
             .await?;
 
         for file in wanted {
-            let fetched = gantry_core::s3_get_object(http, mft, secret, &file.remote_key).await;
-            if !self.stage(&file, fetched).await? {
+            let fetched = store.get(&file.remote_key, MAX_MFT_OBJECT_BYTES).await;
+            if !self
+                .stage(&file, fetched.map(|object| object.bytes))
+                .await?
+            {
                 continue;
             }
             if self.conn.delete_source_after_ingest {
-                let deleted = gantry_core::s3_delete_object(http, mft, secret, &file).await;
-                self.after_delete(&file, deleted)?;
-            } else {
-                self.mark_seen(&file)?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn pull_azure(&mut self) -> Result<()> {
-        let http = &self.state.oidc_http;
-        let mft = self.mft;
-        let secret = resolve_mft_secret(mft)?;
-        let auth = gantry_core::azure_blob_resolve_auth(http, mft, secret.as_deref()).await?;
-        let auth = &auth;
-        let wanted = self
-            .list_wanted(|marker| async move {
-                gantry_core::azure_blob_list_page(http, mft, auth, marker.as_deref()).await
-            })
-            .await?;
-
-        for file in wanted {
-            let fetched =
-                gantry_core::azure_blob_get_object(http, mft, auth, &file.remote_key).await;
-            if !self.stage(&file, fetched).await? {
-                continue;
-            }
-            if self.conn.delete_source_after_ingest {
-                let deleted = gantry_core::azure_blob_delete_object(http, mft, auth, &file).await;
+                let deleted = store.delete(&file.remote_key, file.etag.as_deref()).await;
                 self.after_delete(&file, deleted)?;
             } else {
                 self.mark_seen(&file)?;

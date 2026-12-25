@@ -11,6 +11,7 @@ pub mod openapi;
 pub mod search;
 pub mod service;
 pub mod signature;
+pub mod storage;
 pub mod submission;
 pub mod submit;
 pub mod system;
@@ -112,6 +113,27 @@ pub fn api_router() -> Router<AppState> {
             get(tip::export_submission_stix),
         )
         .route("/api/v4/intel/stix/alert/{id}", get(tip::export_alert_stix))
+        // Stores in the cloud whose files are scanned where they are
+        .route(
+            "/api/v4/storage",
+            get(storage::list_storage_scans).post(storage::add_storage_scan),
+        )
+        .route("/api/v4/storage/test", post(storage::test_storage_scan))
+        .route(
+            "/api/v4/storage/{id}",
+            get(storage::get_storage_scan)
+                .put(storage::change_storage_scan)
+                .delete(storage::delete_storage_scan),
+        )
+        .route("/api/v4/storage/{id}/run", post(storage::run_storage_scan))
+        .route(
+            "/api/v4/storage/{id}/stop",
+            post(storage::stop_storage_scan),
+        )
+        .route(
+            "/api/v4/storage/{id}/objects",
+            get(storage::list_storage_objects),
+        )
         // Cross-Domain Directional Policies, Quarantine & Human Approval (SoD)
         .route(
             "/api/v4/transfer/policy",

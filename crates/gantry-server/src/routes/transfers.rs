@@ -14,14 +14,15 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use gantry_core::{
-    attempt_controlled_decryption, deliver_status_callback, evaluate_directional_transfer,
-    evaluate_gatekeeper, evaluate_gatekeeper_with_cdr, inspect_file_markings_and_keywords,
-    inspect_rebuilt_file, pack_diode_bundle, remediation_steps_for_reasons,
-    resolve_confined_transfer_dir, sign_release_receipt, spawn_transfer_notification,
-    validate_callback_url, verify_and_unpack_diode_bundle, verify_signed_release_receipt,
-    ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest,
-    ReleaseScan, ReleaseScanRequest, ScanScope, SignedReleaseReceipt, TransferNotificationEvent,
-    TransferNotificationPayload, MAX_DIODE_PAYLOAD_BYTES,
+    attempt_controlled_decryption, azure_put_to, deliver_status_callback,
+    evaluate_directional_transfer, evaluate_gatekeeper, evaluate_gatekeeper_with_cdr,
+    inspect_file_markings_and_keywords, inspect_rebuilt_file, pack_diode_bundle,
+    remediation_steps_for_reasons, resolve_confined_transfer_dir, sign_release_receipt,
+    spawn_transfer_notification, validate_callback_url, verify_and_unpack_diode_bundle,
+    verify_signed_release_receipt, ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput,
+    ObjectStore, ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest, ScanScope,
+    SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
+    MAX_DIODE_PAYLOAD_BYTES,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -3619,13 +3620,15 @@ async fn push_connector_release(
     let secret = gantry_core::resolve_mft_secret(mft)?;
     match kind {
         ConnectorKind::S3 => {
+            let store = ObjectStore::connect(http, kind, mft).await?;
             let key = format!("{}/{out_name}", prefix.trim_matches('/'));
-            gantry_core::s3_put_object(http, mft, &secret.unwrap_or_default(), &key, out_bytes)
+            store
+                .put(key.trim_start_matches('/'), out_bytes.to_vec())
                 .await
         }
         ConnectorKind::AzureBlob => {
-            let auth = gantry_core::azure_blob_resolve_auth(http, mft, secret.as_deref()).await?;
-            gantry_core::azure_blob_put_object(http, mft, &auth, prefix, out_name, out_bytes).await
+            let store = ObjectStore::connect(http, kind, mft).await?;
+            azure_put_to(&store, prefix, out_name, out_bytes.to_vec()).await
         }
         ConnectorKind::Sharepoint => {
             let tok = gantry_core::sharepoint_acquire_token(http, mft, &secret.unwrap_or_default())
