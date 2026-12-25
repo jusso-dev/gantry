@@ -156,3 +156,10 @@ path = "fuzz_targets/qr_codes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ai_models"
+path = "fuzz_targets/ai_models.rs"
+test = false
+doc = false
+bench = false

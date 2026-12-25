@@ -21,8 +21,8 @@ use gantry_server::{
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::outbound_proxy::use_outbound_proxy;
 use gantry_services::{
-    BinaryInspectorService, ExtractService, HiddenTextAnalyzerService, ProactiveDlpService,
-    QrCodeReaderService, ScriptDocAnalyzerService, VulnSbomService,
+    BinaryInspectorService, ExtractService, HiddenTextAnalyzerService, ModelInspectorService,
+    ProactiveDlpService, QrCodeReaderService, ScriptDocAnalyzerService, VulnSbomService,
 };
 use gantry_store::{DataDirLock, Storage};
 use rand::rand_core::UnwrapErr;
@@ -165,6 +165,16 @@ fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
         eprintln!("Backed up to {}", directory.display());
         eprintln!("The keys are not in it. Keep gantry.master.key and agency_signing_key.pem somewhere else.");
+        return Ok(());
+    }
+
+    if let Some(path) = &cfg.check_model {
+        std::process::exit(gantry_server::check_model::check(path)?);
+    }
+    if let Some(path) = &cfg.convert_model {
+        let converted = gantry_services::ai_models::on_disk::convert(path);
+        let (to, tensors) = converted.map_err(|why| anyhow::anyhow!(why))?;
+        println!("{}: {tensors} tensors, and no code", to.display());
         return Ok(());
     }
 
@@ -443,6 +453,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         )));
         reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
             QrCodeReaderService::new(),
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            ModelInspectorService::new(),
         )));
         reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
             HiddenTextAnalyzerService::new(),

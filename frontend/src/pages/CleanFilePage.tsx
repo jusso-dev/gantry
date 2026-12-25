@@ -33,7 +33,7 @@ type ReportTab = 'summary' | 'xml' | 'json';
 const FALLBACK_POLICIES = ['default', 'strict', 'permissive'];
 
 const ACCEPTED_EXTENSIONS =
-  '.docx,.docm,.xlsx,.xlsm,.pptx,.pptm,.dotx,.dotm,.xltx,.xltm,.potx,.potm,.ppsx,.ppsm,.vsdx,.vsdm,.vstx,.vstm,.vssx,.vssm,.odt,.ods,.odp,.doc,.xls,.ppt,.msg,.rtf,.pdf,.epub,.html,.htm,.xhtml,.xml,.svg,.svgz,.jpg,.jpeg,.png,.gif,.bmp,.webp,.tif,.tiff,.ico,.qoi,.tga,.pnm,.ppm,.zip,.tar,.gz,.tgz,.7z,.bz2,.xz,.zst,.eml,.ics,.vcf,.csv,.tsv,.json,.txt,.md,.log';
+  '.docx,.docm,.xlsx,.xlsm,.pptx,.pptm,.dotx,.dotm,.xltx,.xltm,.potx,.potm,.ppsx,.ppsm,.vsdx,.vsdm,.vstx,.vstm,.vssx,.vssm,.odt,.ods,.odp,.doc,.xls,.ppt,.msg,.rtf,.pdf,.epub,.html,.htm,.xhtml,.xml,.svg,.svgz,.jpg,.jpeg,.png,.gif,.bmp,.webp,.tif,.tiff,.ico,.qoi,.tga,.pnm,.ppm,.zip,.tar,.gz,.tgz,.7z,.bz2,.xz,.zst,.eml,.ics,.vcf,.csv,.tsv,.json,.txt,.md,.log,.pt,.pth,.ckpt,.pkl,.bin,.safetensors,.gguf,.onnx,.npy,.npz';
 
 function normalizePolicyList(raw: unknown): CdrPolicy[] {
   if (Array.isArray(raw)) return raw as CdrPolicy[];

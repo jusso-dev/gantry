@@ -1,5 +1,7 @@
 pub mod digests;
 pub mod magic;
+mod models;
+pub mod pickle;
 pub mod ssdeep;
 pub mod text;
 
@@ -15,6 +17,7 @@ pub use magic::{
     identify_binary, identify_closed_container, open_zip_validated, validate_zip_bytes, TypeMatch,
     MAX_ZIP64_EXTENSIBLE_DATA_SIZE, MAX_ZIP_CENTRAL_DIRECTORY_SIZE,
 };
+pub use models::{identify_model, identify_model_archive};
 pub use ssdeep::compute_ssdeep;
 pub use text::{identify_text, is_likely_text};
 
@@ -51,6 +54,15 @@ pub fn identify_bytes(data: &[u8]) -> IdentifyResult {
 pub fn identify_bytes_with_name(data: &[u8], filename: Option<&str>) -> IdentifyResult {
     let digests = compute_digests(data);
     let mut type_match = identify_binary(data).unwrap_or_else(|| identify_text(data, filename));
+    // Language models come with templates, which look like the text that they make.
+    let is_template = filename.is_some_and(|name| name.to_ascii_lowercase().ends_with(".jinja"))
+        && matches!(
+            type_match.file_type.split('/').next(),
+            Some("text" | "code")
+        );
+    if is_template {
+        type_match = TypeMatch::new("code/jinja", "text/plain", "Jinja template");
+    }
     if type_match.file_type == "unknown" {
         if let Some(found) = magic::identify_after_other_bytes(data) {
             type_match = found;

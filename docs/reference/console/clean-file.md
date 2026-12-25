@@ -147,7 +147,7 @@ Copy buttons change to `Copied` for 1.6 seconds after a click.
 | `Summary` / `XML report` / `JSON report` | Tabs | `Summary` is selected after each run | — | Switch the panel. |
 | Copy (SHA-256), `Copy XML`, `Copy JSON` | Copy buttons | — | — | Copy to the clipboard. |
 
-**Extensions the browse dialog accepts** (66): `.docx .docm .xlsx .xlsm .pptx .pptm .dotx .dotm .xltx .xltm .potx .potm .ppsx .ppsm .vsdx .vsdm .vstx .vstm .vssx .vssm .odt .ods .odp .doc .xls .ppt .msg .rtf .pdf .epub .html .htm .xhtml .xml .svg .svgz .jpg .jpeg .png .gif .bmp .webp .tif .tiff .ico .qoi .tga .pnm .ppm .zip .tar .gz .tgz .7z .bz2 .xz .zst .eml .ics .vcf .csv .tsv .json .txt .md .log`.
+**Extensions the browse dialog accepts** (76): `.docx .docm .xlsx .xlsm .pptx .pptm .dotx .dotm .xltx .xltm .potx .potm .ppsx .ppsm .vsdx .vsdm .vstx .vstm .vssx .vssm .odt .ods .odp .doc .xls .ppt .msg .rtf .pdf .epub .html .htm .xhtml .xml .svg .svgz .jpg .jpeg .png .gif .bmp .webp .tif .tiff .ico .qoi .tga .pnm .ppm .zip .tar .gz .tgz .7z .bz2 .xz .zst .eml .ics .vcf .csv .tsv .json .txt .md .log .pt .pth .ckpt .pkl .bin .safetensors .gguf .onnx .npy .npz`.
 
 The server identifies the file from its content and name (`gantry_identify::identify_bytes_with_name`), not from this list. Any type can be dropped; types no engine handles come back `Unsupported`.
 

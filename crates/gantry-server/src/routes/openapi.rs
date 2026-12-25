@@ -1424,6 +1424,14 @@ fn component_schemas() -> Value {
                     "properties": {
                         "hidden_ai_instructions": { "$ref": "#/components/schemas/PolicyAction" }
                     }
+                },
+                "model": {
+                    "type": "object",
+                    "properties": {
+                        "pickles": { "$ref": "#/components/schemas/PolicyAction" },
+                        "chat_templates": { "$ref": "#/components/schemas/PolicyAction" },
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
                 }
             }
         },

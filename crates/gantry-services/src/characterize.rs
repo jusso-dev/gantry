@@ -44,7 +44,8 @@ fn compute_fixed_buckets(data: &[u8], num_buckets: usize) -> Vec<f64> {
 }
 
 fn is_inherently_compressed_type(file_type: &str) -> bool {
-    let is_media = ["audio/", "video/", "font/"]
+    // The numbers of an AI model look random.
+    let is_media = ["audio/", "video/", "font/", "model/"]
         .iter()
         .any(|kind| file_type.starts_with(kind));
     is_media

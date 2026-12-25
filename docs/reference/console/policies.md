@@ -194,6 +194,18 @@ Subtitle: "Text that nobody sees, in PDFs, Office documents, web pages, and emai
 
 `Sanitise` takes out white, tiny, or invisible text that tells an AI what to do, and messages spelled with invisible characters. Other hidden text stays. If the text cannot be taken out, the file is blocked.
 
+#### `AI Models`
+
+Subtitle: "PyTorch, safetensors, GGUF, ONNX, NumPy, and Keras files."
+
+| Label | Key | Risk | Server default D / S / P |
+| --- | --- | --- | --- |
+| `Models That Can Run Code` | `model.pickles` | High | s / d / s |
+| `Manipulated Chat Templates` | `model.chat_templates` | High | s / d / s |
+| `Notes in Models` | `model.metadata` | Low | a / s / a |
+
+`Sanitise` converts models that can run code to safetensors, and blocks those that cannot be converted. It takes bad templates out of GGUF models, and notes on who made a model out of all kinds. See [AI models](../../AI_MODELS.md).
+
 ### `Archives (ZIP)`
 
 Subtitle: "Recursive unpacking limits, Zip Slip containment, manifest generation, and nested member rules." The header reads `10 controls`.

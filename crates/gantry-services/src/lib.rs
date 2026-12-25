@@ -1,4 +1,5 @@
 pub mod ai_instructions;
+pub mod ai_models;
 pub mod binary_inspector;
 mod bitcoin;
 pub mod cdr;
@@ -18,6 +19,7 @@ pub mod icap_av;
 mod lockfiles;
 pub mod mde;
 pub mod metadefender_core;
+mod model_inspector;
 pub mod net_guard;
 mod office_pictures;
 pub mod office_text;
@@ -105,6 +107,7 @@ pub use metadefender_core::{
     check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
     MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
 };
+pub use model_inspector::ModelInspectorService;
 pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use qr_code_reader::QrCodeReaderService;
@@ -159,6 +162,7 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(ScriptDocAnalyzerService::new()),
         Arc::new(QrCodeReaderService::new()),
         Arc::new(HiddenTextAnalyzerService::new()),
+        Arc::new(ModelInspectorService::new()),
         Arc::new(ProactiveDlpService::new()),
         Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
@@ -422,7 +426,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 20);
+        assert_eq!(services.len(), 21);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {

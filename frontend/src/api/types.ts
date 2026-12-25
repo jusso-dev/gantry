@@ -691,6 +691,12 @@ export interface TextPolicy {
   hidden_ai_instructions: PolicyAction;
 }
 
+export interface ModelPolicy {
+  pickles: PolicyAction;
+  chat_templates: PolicyAction;
+  metadata: PolicyAction;
+}
+
 export type ArchiveDisallowedAction = PolicyAction;
 
 export interface ArchivePolicy {
@@ -729,6 +735,7 @@ export interface CdrPolicy {
   images: ImagePolicy;
   image?: ImagePolicy;
   text: TextPolicy;
+  model: ModelPolicy;
   archive: ArchivePolicy;
   sys: CdrSysPolicy;
   updated_at?: string;

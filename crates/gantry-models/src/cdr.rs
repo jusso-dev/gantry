@@ -451,6 +451,42 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         risk_level: "high",
         description: "Instructions for an AI in text that nobody sees",
     },
+    // AI models (7101..=7119)
+    CdrCatalogueEntry {
+        id: 7101,
+        code: "MODEL-PICKLE",
+        category: "model.pickles",
+        risk_level: "high",
+        description: "AI model in a format that can run code when it is opened",
+    },
+    CdrCatalogueEntry {
+        id: 7102,
+        code: "MODEL-TEMPLATE",
+        category: "model.chat_templates",
+        risk_level: "high",
+        description: "Chat template of a language model that runs code or works against the user",
+    },
+    CdrCatalogueEntry {
+        id: 7103,
+        code: "MODEL-METADATA",
+        category: "model.metadata",
+        risk_level: "low",
+        description: "Notes on who made an AI model, and how",
+    },
+    CdrCatalogueEntry {
+        id: 7104,
+        code: "MODEL-MALFORMED",
+        category: "model.structure",
+        risk_level: "high",
+        description: "AI model that is damaged, or has something in it that nothing describes",
+    },
+    CdrCatalogueEntry {
+        id: 7105,
+        code: "MODEL-REBUILT",
+        category: "model.structure",
+        risk_level: "low",
+        description: "AI model written again, or converted to safetensors",
+    },
     // Engine / System (9001..=9019)
     CdrCatalogueEntry {
         id: 9001,
@@ -892,6 +928,32 @@ impl Default for TextPolicyRules {
     }
 }
 
+/// What to do about AI models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPolicyRules {
+    /// Models that can run code when they are opened, such as those that PyTorch saves. `Sanitise` keeps
+    /// the weights and converts them to safetensors, and refuses the file if that cannot be done.
+    #[serde(default = "default_sanitise")]
+    pub pickles: PolicyAction,
+    /// Templates in a language model that run code, wait for certain words, or tell the model to work
+    /// against its user. `Sanitise` takes them out.
+    #[serde(default = "default_sanitise")]
+    pub chat_templates: PolicyAction,
+    /// Who made a model, and how.
+    #[serde(default = "default_allow")]
+    pub metadata: PolicyAction,
+}
+
+impl Default for ModelPolicyRules {
+    fn default() -> Self {
+        Self {
+            pickles: PolicyAction::Sanitise,
+            chat_templates: PolicyAction::Sanitise,
+            metadata: PolicyAction::Allow,
+        }
+    }
+}
+
 /// Named enterprise CDR policy governing all supported pure-Rust CDR engines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CdrPolicy {
@@ -916,6 +978,8 @@ pub struct CdrPolicy {
     pub archive: ArchivePolicyRules,
     #[serde(default)]
     pub text: TextPolicyRules,
+    #[serde(default)]
+    pub model: ModelPolicyRules,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
     /// Ephemeral caller-supplied candidate passwords used only in memory to decrypt
@@ -947,6 +1011,7 @@ impl CdrPolicy {
             image: ImagePolicyRules::default(),
             archive: ArchivePolicyRules::default(),
             text: TextPolicyRules::default(),
+            model: ModelPolicyRules::default(),
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
         }
@@ -1014,6 +1079,11 @@ impl CdrPolicy {
             },
             text: TextPolicyRules {
                 hidden_ai_instructions: PolicyAction::Disallow,
+            },
+            model: ModelPolicyRules {
+                pickles: PolicyAction::Disallow,
+                chat_templates: PolicyAction::Disallow,
+                metadata: PolicyAction::Sanitise,
             },
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
@@ -1084,6 +1154,7 @@ impl CdrPolicy {
             text: TextPolicyRules {
                 hidden_ai_instructions: PolicyAction::Allow,
             },
+            model: ModelPolicyRules::default(),
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
         }

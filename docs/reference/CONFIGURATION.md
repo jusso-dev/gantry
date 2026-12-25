@@ -479,7 +479,7 @@ Source: `crates/gantry-server/src/cdr_sandbox.rs`, `crates/gantry-server/src/sec
 
 ### `--cdr-sandbox` / `GANTRY_CDR_SANDBOX`
 
-- On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.
+- On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ModelInspector`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.
 - Off: parsing runs inside the server process. The start-up log shows `sandbox_mode="disabled (in-process)"`.
 - To turn it off: `--cdr-sandbox=false` or `GANTRY_CDR_SANDBOX=false`.
 - The setting also applies to CDR in the ICAP server, the SMTP gateway, Gatekeeper evaluation, the `/api/v4/file/disarm` routes and MCP tools.
@@ -499,7 +499,7 @@ Example: `GANTRY_CDR_SANDBOX=false` (development only)
 
 ## 8. One-shot command-line modes
 
-These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--backup`, `--verify-backup`, `--restore`, `--change-master-key`, `--healthcheck`.
+These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--backup`, `--check-model`, `--convert-model`, `--verify-backup`, `--restore`, `--change-master-key`, `--healthcheck`.
 
 | Flag | Value | Exit codes | Description |
 | :--- | :--- | :--- | :--- |
@@ -508,6 +508,8 @@ These flags run a task and exit instead of starting the server. They have no env
 | `--backup <DIRECTORY>` | Directory for backups | `0` complete; `1` failed | Backs up `--data-dir` into a new directory under this one while Gantry runs, and prints what is in it as JSON. The keys are not included. See `docs/BACKUP_AND_DR.md`. |
 | `--verify-backup <BACKUP>` | One backup | `0` can be restored; `1` cannot | Compares every file of the backup with its digest, and checks its database and audit log. Changes nothing. |
 | `--restore <BACKUP>` | One backup | `0` restored; `1` failed | Checks the backup and restores it into `--data-dir`, which must be empty except for the two key files. |
+| `--check-model <PATH>` | An AI model, or a folder | `0` nothing found; `2` something found, or a file could not be checked | Says what each AI model is and what it can do, without running it. There is no limit on the size. See [AI models](../AI_MODELS.md). |
+| `--convert-model <FILE>` | A PyTorch model | `0` converted; `1` failed | Writes the weights next to the model as `.safetensors`, which cannot hold code. Does not replace a file. |
 | `--change-master-key <FILE>` | File with the new key | `0` done; `1` failed | Encrypts everything in `--data-dir` with another master key. Gantry must be stopped. See [Changing the master key](#changing-the-master-key). |
 | `--sandbox-selftest` | (none) | `0` on success; non-zero on failure | Applies the worker sandbox and runs a small CDR job. With `--sandbox-selftest-probe=<open|socket|exec>`, then attempts that forbidden action; on Linux with seccomp the process is expected to be killed. Fails with an error if the probe was not killed. |
 | `--help`, `-h` | (none) | `0` | Built-in clap help. Hidden flags are not listed. |

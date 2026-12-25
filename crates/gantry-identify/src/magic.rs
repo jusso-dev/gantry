@@ -544,7 +544,12 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
         return Some(found);
     }
 
-    // 14. POSIX TAR (checked after unambiguous offset-0 binary signatures, with header checksum verification)
+    // 14. AI models
+    if let Some(found) = crate::models::identify_model(data) {
+        return Some(found);
+    }
+
+    // 15. POSIX TAR (checked after unambiguous offset-0 binary signatures, with header checksum verification)
     if is_valid_posix_tar_header(data) {
         return Some(TypeMatch::new(
             "archive/tar",
@@ -962,6 +967,7 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
         let mut has_jar_manifest = false;
         let mut has_content_types = false;
         let mut mimetype_index: Option<usize> = None;
+        let mut names = Vec::new();
 
         // Inspect ALL central directory entry names (central directory size is already bounded
         // to <= 16 MiB by `validate_zip_bytes`) so markers hidden after 4096 entries are caught.
@@ -998,6 +1004,7 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
             } else if name == "mimetype" && mimetype_index.is_none() {
                 mimetype_index = Some(i);
             }
+            names.push(raw_name.into_owned());
         }
 
         // Read ODF `mimetype` using bounded decompression rather than trusting header declared_size.
@@ -1103,6 +1110,9 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
                 "application/java-archive",
                 "Java archive data (JAR)",
             );
+        }
+        if let Some(model) = crate::models::identify_model_archive(&names) {
+            return model;
         }
         if has_content_types {
             return TypeMatch::new(

@@ -377,7 +377,7 @@ export const PAGES: DocPage[] = [
         id: 'malicious-file-assurance',
         heading: 'How Gantry contains hostile files',
         paragraphs: [
-          'Every document, image, archive and binary parser is written in memory-safe Rust and no uploaded file is ever executed. With the sandbox on (`GANTRY_CDR_SANDBOX=true`, the default), CDR (`--cdr-worker`) and the seven untrusted parsers `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp` and `VulnSbom` (`--parser-worker`) run in short-lived child processes:',
+          'Every document, image, archive and binary parser is written in memory-safe Rust and no uploaded file is ever executed. With the sandbox on (`GANTRY_CDR_SANDBOX=true`, the default), CDR (`--cdr-worker`) and the seven untrusted parsers `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ModelInspector`, `ProactiveDlp` and `VulnSbom` (`--parser-worker`) run in short-lived child processes:',
         ],
         bullets: [
           'Cleared environment: workers receive only `PATH`, temporary-directory variables and `RUST_LOG`. No server secrets, API keys or tokens are inherited.',
@@ -427,7 +427,7 @@ GANTRY_API_KEY="gnt_..." python3 scripts/cdr-gauntlet.py --url https://gantry.ex
         heading: 'Why CDR and multi-engine analysis together?',
         paragraphs: [
           'Antivirus signatures and heuristics detect known and suspicious threats, but new weaponised documents can still get past static scanners. CDR assumes every file is untrusted: it parses the file structure (PDF object graphs, OOXML parts, image pixels, HTML/SVG trees, archives), removes active content such as macros, JavaScript, embedded objects, DDE formulas and hidden metadata, and rebuilds a clean file.',
-          'Pairing CDR with the 20 built-in analysis services (including pure-Rust YARA, Proactive DLP, CycloneDX SBOM/CVE inspection and connectors for ClamAV and Microsoft Defender) gives you both forensic visibility and a safe file to deliver. Connector services such as ClamAV or VirusTotal do nothing until configured, and leave no trace when they are not.',
+          'Pairing CDR with the 21 built-in analysis services (including pure-Rust YARA, Proactive DLP, CycloneDX SBOM/CVE inspection and connectors for ClamAV and Microsoft Defender) gives you both forensic visibility and a safe file to deliver. Connector services such as ClamAV or VirusTotal do nothing until configured, and leave no trace when they are not.',
         ],
         table: {
           headers: ['Stage', 'Services'],
@@ -437,7 +437,7 @@ GANTRY_API_KEY="gnt_..." python3 scripts/cdr-gauntlet.py --url https://gantry.ex
             {
               cells: [
                 'CORE',
-                '`Characterize`, `BinaryInspector`, `FrankenStrings`, `YaraScanner`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp`, `VulnSbom`, `ClamAV`, `IcapMultiAv`, `MetaDefenderCore`, `MicrosoftDefender`',
+                '`Characterize`, `BinaryInspector`, `FrankenStrings`, `YaraScanner`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ModelInspector`, `ProactiveDlp`, `VulnSbom`, `ClamAV`, `IcapMultiAv`, `MetaDefenderCore`, `MicrosoftDefender`',
               ],
             },
             { cells: ['SECONDARY', '`MetaDefender`, `VirusTotal`, `CapeSandbox`, `MicrosoftDefenderCloud`'] },

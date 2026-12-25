@@ -208,9 +208,9 @@ With `deep_scan`, the file is not dropped. Every other service still runs and it
 
 ## 5. Service reference
 
-Source: `builtin_services()` in `crates/gantry-services/src/lib.rs` line 87, which returns **20** services, and each service's `spec()`.
+Source: `builtin_services()` in `crates/gantry-services/src/lib.rs` line 87, which returns **21** services, and each service's `spec()`.
 
-All built-in services are native (in-process); none is an "external worker" in the Assemblyline sense. When the server runs with `GANTRY_CDR_SANDBOX=true` (the default), `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp`, `VulnSbom` and `CdrSanitizer` are executed in a resource-limited child process. Their specs and scoring are unchanged.
+All built-in services are native (in-process); none is an "external worker" in the Assemblyline sense. When the server runs with `GANTRY_CDR_SANDBOX=true` (the default), `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ModelInspector`, `ProactiveDlp`, `VulnSbom` and `CdrSanitizer` are executed in a resource-limited child process. Their specs and scoring are unchanged.
 
 | # | Service | Stage | Accepts (regex on file type) | Rejects | Timeout (s) | What it does | Can score | External dependency |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -223,17 +223,18 @@ All built-in services are native (in-process); none is an "external worker" in t
 | 7 | `ScriptDocAnalyzer` | CORE | `code/.*\|document/pdf\|document/office/.*\|document/odt/.*\|image/svg\|text/.*\|archive/apk\|archive/jar\|archive/zip` | `empty\|metadata/.*` | 45 | PDF active-content keywords, HTML/JavaScript obfuscation, script execution patterns, Office/ODF/RTF macro and DDE indicators. | Yes: `SCR-1..6` | None |
 | 8 | `QrCodeReader` | CORE | `image/.*\|document/.*\|text/.*\|code/(html\|xml\|hta)\|meta/.*` | `empty\|metadata/.*` | 45 | Reads QR codes and reports where they lead. | Yes: `QR-1..3` | None |
 | 9 | `HiddenTextAnalyzer` | CORE | `document/.*\|text/.*\|code/(html\|xml\|hta\|json)\|image/svg\|archive/zip` | `empty\|metadata/.*` | 45 | Finds text that nobody sees, and instructions for an AI. | Yes: `HID-1..3` | None |
-| 10 | `ProactiveDlp` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 15 | Secrets, financial identifiers, government IDs, PII and custom rules, with checksum and context validation. | Yes: `DLP-1..3` | None |
-| 11 | `VulnSbom` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 20 | Builds a CycloneDX 1.5 SBOM from manifests, archives and PE version info, and matches components to advisories. | Yes: `VULN-1`, `VULN-2`; `VULN-3` is 0 | Optional: `GANTRY_OSV_BUNDLE_PATH` (offline bundle), `GANTRY_OSV_ONLINE=true` (OSV.dev) |
-| 12 | `ClamAV` | CORE | `.*` | `empty` | 30 | Streams the file to `clamd` over TCP (`zINSTREAM`). | Yes: `CLAMAV-1`, `CLAMAV-2` | `GANTRY_CLAMD_ADDR` or `CLAMD_ADDR` |
-| 13 | `IcapMultiAv` | CORE | `.*` | `empty` | 45 | Sends the file to one or more RFC 3507 ICAP antivirus servers in parallel and applies a consensus quorum. | Yes: `ICAPAV-1..3` | `GANTRY_ICAP_AV_ENDPOINTS` |
-| 14 | `MetaDefenderCore` | CORE | `.*` | `empty` | 45 | Submits the file to an on-premises OPSWAT MetaDefender Core and applies a consensus quorum. | Yes: `MDCORE-1..3` | `GANTRY_METADEFENDER_CORE_URL` |
-| 15 | `MicrosoftDefender` | CORE | `.*` | `empty` | 45 | Runs the local Microsoft Defender command-line scanner (`mdatp` or `MpCmdRun`). | Yes: `MDE-1`, `MDE-2` | `GANTRY_MDE_LOCAL_CMD` |
-| 16 | `MetaDefender` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against OPSWAT MetaDefender Cloud v4. | Yes: `MD-1`, `MD-2` | `GANTRY_METADEFENDER_API_KEY` (or service param `api_key`) |
-| 17 | `VirusTotal` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against VirusTotal v3. | Yes: `VT-1`, `VT-2` | `GANTRY_VT_API_KEY` (or service param `api_key`) |
-| 18 | `CapeSandbox` | SECONDARY | `.*` | `empty` | 120 | Looks up (optionally submits) the file in a CAPEv2 sandbox and maps its `malscore`. | Yes: `CAPE-1`, `CAPE-2` | `GANTRY_CAPE_URL` (or service param `url`) |
-| 19 | `MicrosoftDefenderCloud` | SECONDARY | `.*` | `empty\|metadata/.*` | 20 | Hash lookup against the Microsoft Defender for Endpoint API plus tenant prevalence. | Yes: `MDE-CLOUD-1..3` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
-| 20 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` |4) |
+| 10 | `ModelInspector` | CORE | `model/.*\|code/(json\|jinja)` | `empty\|metadata/.*` | 60 | Says what an AI model is, and whether it can run code or works against its user. | Yes: `MDL-1..4` | None |
+| 11 | `ProactiveDlp` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 15 | Secrets, financial identifiers, government IDs, PII and custom rules, with checksum and context validation. | Yes: `DLP-1..3` | None |
+| 12 | `VulnSbom` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 20 | Builds a CycloneDX 1.5 SBOM from manifests, archives and PE version info, and matches components to advisories. | Yes: `VULN-1`, `VULN-2`; `VULN-3` is 0 | Optional: `GANTRY_OSV_BUNDLE_PATH` (offline bundle), `GANTRY_OSV_ONLINE=true` (OSV.dev) |
+| 13 | `ClamAV` | CORE | `.*` | `empty` | 30 | Streams the file to `clamd` over TCP (`zINSTREAM`). | Yes: `CLAMAV-1`, `CLAMAV-2` | `GANTRY_CLAMD_ADDR` or `CLAMD_ADDR` |
+| 14 | `IcapMultiAv` | CORE | `.*` | `empty` | 45 | Sends the file to one or more RFC 3507 ICAP antivirus servers in parallel and applies a consensus quorum. | Yes: `ICAPAV-1..3` | `GANTRY_ICAP_AV_ENDPOINTS` |
+| 15 | `MetaDefenderCore` | CORE | `.*` | `empty` | 45 | Submits the file to an on-premises OPSWAT MetaDefender Core and applies a consensus quorum. | Yes: `MDCORE-1..3` | `GANTRY_METADEFENDER_CORE_URL` |
+| 16 | `MicrosoftDefender` | CORE | `.*` | `empty` | 45 | Runs the local Microsoft Defender command-line scanner (`mdatp` or `MpCmdRun`). | Yes: `MDE-1`, `MDE-2` | `GANTRY_MDE_LOCAL_CMD` |
+| 17 | `MetaDefender` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against OPSWAT MetaDefender Cloud v4. | Yes: `MD-1`, `MD-2` | `GANTRY_METADEFENDER_API_KEY` (or service param `api_key`) |
+| 18 | `VirusTotal` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against VirusTotal v3. | Yes: `VT-1`, `VT-2` | `GANTRY_VT_API_KEY` (or service param `api_key`) |
+| 19 | `CapeSandbox` | SECONDARY | `.*` | `empty` | 120 | Looks up (optionally submits) the file in a CAPEv2 sandbox and maps its `malscore`. | Yes: `CAPE-1`, `CAPE-2` | `GANTRY_CAPE_URL` (or service param `url`) |
+| 20 | `MicrosoftDefenderCloud` | SECONDARY | `.*` | `empty\|metadata/.*` | 20 | Hash lookup against the Microsoft Defender for Endpoint API plus tenant prevalence. | Yes: `MDE-CLOUD-1..3` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
+| 21 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar\|model/.*` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` |4) |
 
 Notes:
 
@@ -245,7 +246,7 @@ Notes:
 
 ## 6. Heuristic reference
 
-This section lists all **57 heuristics registered by the 20 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
+This section lists all **61 heuristics registered by the 21 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
 
 The "Signature keys" column lists the keys the heuristic records in its `signatures` map. These are the names to use for a `signature` safelist entry (section 10.3).
 
@@ -286,6 +287,10 @@ The heuristic definitions also carry a `filetype` field. It is descriptive only;
 | `HID-2` | Hidden Instructions for an AI | HiddenTextAnalyzer | 500 | 500 | T1564, T1027 | the same, and `asks_for_verdict`, `asks_for_action` |
 | `HID-3` | Message in Invisible Characters | HiddenTextAnalyzer | 300 | 300 | T1027 | — |
 | `HID-4` | Text under a Box | HiddenTextAnalyzer | 50 | 50 | — | — |
+| `MDL-1` | AI Model That Runs Code | ModelInspector | 1000 | 1000 | T1059.006, T1195 | — |
+| `MDL-2` | AI Model That Can Run Code | ModelInspector | 300 | 300 | T1059.006 | — |
+| `MDL-3` | AI Model with a Manipulated Template | ModelInspector | 500 | 500 | T1565 | — |
+| `MDL-4` | Damaged AI Model | ModelInspector | 100 | 100 | T1027 | — |
 | `DLP-1` | Proactive DLP: Secrets / Credentials Detected | ProactiveDlp | 450 | 450 | T1552.001 | DLP rule IDs (secret category) |
 | `DLP-2` | Proactive DLP: Regulated PII / Financial Data Detected | ProactiveDlp | 300 | 300 | T1005 | DLP rule IDs (financial, government ID, PII) |
 | `DLP-3` | Proactive DLP: Custom Policy Match | ProactiveDlp | 200 | 200 | T1005 | custom rule IDs and `DLP-INSPECTION-LIMIT` |
@@ -342,7 +347,7 @@ Source: `crates/gantry-services/src/characterize.rs`.
 
 | ID | Trigger |
 | --- | --- |
-| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`, `document/office/visio`, `document/odt/*`, `document/epub`, `document/pdf`, `archive/zstd`, `archive/cabinet`, `archive/lz4`, `archive/lzip`, `archive/lzma`, `archive/rpm`, `archive/dmg`, `image/tiff`, `image/avif`, `image/heif`, `image/icon`, `image/jp2`, `audio/*`, `video/*`, `font/*`. Encrypted files and other compressed formats are not exempt. |
+| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`, `document/office/visio`, `document/odt/*`, `document/epub`, `document/pdf`, `model/*`, `archive/zstd`, `archive/cabinet`, `archive/lz4`, `archive/lzip`, `archive/lzma`, `archive/rpm`, `archive/dmg`, `image/tiff`, `image/avif`, `image/heif`, `image/icon`, `image/jp2`, `audio/*`, `video/*`, `font/*`. Encrypted files and other compressed formats are not exempt. |
 | `CHAR-2` | Any of: the file name contains a Unicode bidirectional control character (U+202A..U+202E, U+2066..U+2069, U+061C, U+200E, U+200F); a double extension where the second-last part is `pdf doc docx xls xlsx ppt pptx txt jpg png` and the last is `exe scr com bat cmd ps1 vbs vbe js jse wsf hta pif cpl msi jar lnk url`; or the extension contradicts the detected type (table below). Trailing dots and spaces are stripped first. |
 
 Extension expectations for `CHAR-2` (the detected type must start with one of the listed prefixes; types `unknown` and `empty` are never flagged):
@@ -464,7 +469,20 @@ All other text that nobody sees is listed without a score, because newsletters a
 
 **What is not recognised:** orders in other words or languages, or encoded, for example in Base64; text that something else on a web page or a slide covers; white letters in older Office files; and fonts that show other letters than the file has. A file without a finding can still try to mislead an AI.
 
-### 6.11 ProactiveDlp (`DLP-*`)
+### 6.11 ModelInspector (`MDL-*`)
+
+Reads PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow, and NumPy files without running them, and the `config.json`, `tokenizer_config.json`, and `.jinja` files next to them. [AI models](../AI_MODELS.md) explains the formats.
+
+| Heuristic | When |
+| --- | --- |
+| `MDL-1` | A pickle imports something that runs commands, opens files, or talks to the network (`os`, `subprocess`, `builtins.eval`, and the like), a chat template reaches into Python, or an ONNX model refers to a file outside of its folder. |
+| `MDL-2` | A pickle imports something that is not on the list of what is known to be harmless, works out what it imports, or cannot be followed to its end. A Keras model has layers with code or foreign classes, a TensorFlow or ONNX model has operations that use files or run Python, a model is a TorchScript program, or `config.json` asks for Python files (`auto_map`). |
+| `MDL-3` | A chat template compares what people write with ordinary words, or tells the model to ignore its instructions. |
+| `MDL-4` | The file is damaged, has bytes that nothing describes, or lists a tensor twice. |
+
+The section **What This Model Is** has no score. It lists the format and what the file says about the model.
+
+### 6.12 ProactiveDlp (`DLP-*`)
 
 Source: `crates/gantry-services/src/dlp.rs` (`build_dlp_service_output`, line 3503). See section 8 for rules.
 
@@ -474,7 +492,7 @@ Source: `crates/gantry-services/src/dlp.rs` (`build_dlp_service_output`, line 35
 
 Findings with action `allow` are discarded and never score. Severity and the action taken (detect, redact, block) do not change the score.
 
-### 6.12 VulnSbom (`VULN-*`)
+### 6.13 VulnSbom (`VULN-*`)
 
 Source: `crates/gantry-services/src/sbom_vuln.rs`.
 
@@ -485,15 +503,15 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`.
 - With the sandbox on, the worker lists the components, and the server looks them up. If the bundle cannot be read or OSV.dev cannot be asked, the result says so.
 - `VULN-3` (0) marks the SBOM section.
 
-### 6.13 External engines
+### 6.14 External engines
 
 `CLAMAV-*`, `ICAPAV-*`, `MDCORE-*`, `MDE-*`, `MD-*`, `VT-*`, `CAPE-*` and `MDE-CLOUD-*` are described in section 11.
 
-### 6.14 CdrSanitizer (`CDR-*`)
+### 6.15 CdrSanitizer (`CDR-*`)
 
 See section 9. Each of `CDR-1`, `CDR-2` and `CDR-3` fires at most once per file, whatever the number of items.
 
-### 6.15 `BL-TAG` (dispatcher)
+### 6.16 `BL-TAG` (dispatcher)
 
 Added by the dispatcher after any service's result contains a tag whose `(tag type, value)` matches an enabled, unexpired, visible badlist tag entry. Scores +1000, cannot be cancelled by any safelist, and is added **once per service result** that carried such a tag. If FrankenStrings and ScriptDocAnalyzer both tag the same badlisted URL on one file, that file receives 2000 from `BL-TAG`.
 
@@ -668,6 +686,7 @@ Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantr
 - **OOXML:** external links (`OOXML-EXTREL`), hidden data and field codes are `CDR-2` items. Document properties (`OOXML-META`), comments, tracked changes, custom XML, internal links, fonts, pictures and signatures are listed but do not score.
 - **QR codes** stay, and `IMG-QRCODE` lists what they say. `strict` paints over them.
 - **Hidden instructions for an AI** are taken out (`TEXT-AI-ORDERS`, `CDR-1`), and so are messages spelled with invisible characters. Other hidden text stays, because white letters are often meant to be read on a dark background, and nothing in the text says so. If the orders cannot be taken out, the file is blocked. `strict` blocks it in any case.
+- **AI models:** pickles are converted to safetensors. `MODEL-PICKLE` scores as `CDR-1` if the pickle has code that is not known to be harmless, and is only listed otherwise. Chat templates that run code or work against the user are taken out (`MODEL-TEMPLATE`, `CDR-1`).
 - **Images:** metadata (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`) and saving the picture again (`IMG-REENCODE`) are listed but do not score.
 - **Web pages, drawings, and email:** style sheets (`HTML-LINK`, `HTML-STYLE` for `<style>`), the standard document type of SVG (`SVG-DOCTYPE`), and mail headers that show the route of a message (`EML-HEADER`) do not score. Scripts, event handlers, frames, and forwarding to another page do. In an email, what is found in the body or an attachment scores under its own code.
 - **Text formats:** comments, and writing XML, JSON, and text in a uniform way (`XML-COMMENT`, `XML-CANON`, `JSON-CANON`, `TXT-REBUILT`) do not score.
@@ -683,7 +702,7 @@ Other presets (`strict`, `permissive`) exist, but the pipeline service always us
 - A chart or table inside an OpenDocument file is rebuilt like the document around it. Other embedded objects are removed, and nothing in the document points to them any more.
 - Fields, such as a page number, a date, or the title on a cover page, are kept as the text that they show. Fields that load something or start a program (`DDE`, `LINK`, `INCLUDETEXT`, `INCLUDEPICTURE`) are removed in RTF files together with their text.
 
-### 9.3 Permanent catalogue (66 items)
+### 9.3 Permanent catalogue (71 items)
 
 The catalogue gives each finding a permanent numeric ID. The "Scores as" column shows how the code maps to a heuristic in the service.
 
@@ -749,6 +768,11 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 6012 | `ODF-MALFORMED` | odf.structure | high | Malformed OpenDocument archive or Zip Slip path rejected | CDR-1 (fallback) |
 | 6013 | `CDR-WATERMARK` | cdr.watermark | low | Sanitization provenance watermark applied to reconstructed artifact | CDR-1 (fallback); this code is never emitted |
 | 7001 | `TEXT-AI-ORDERS` | text.hidden_ai_instructions | high | Instructions for an AI in text that nobody sees | CDR-1 (fallback) |
+| 7101 | `MODEL-PICKLE` | model.pickles | high | AI model in a format that can run code when it is opened | CDR-1 (fallback); none if nothing in it is unknown |
+| 7102 | `MODEL-TEMPLATE` | model.chat_templates | high | Chat template of a language model that runs code or works against the user | CDR-1 (fallback) |
+| 7103 | `MODEL-METADATA` | model.metadata | low | Notes on who made an AI model, and how | None |
+| 7104 | `MODEL-MALFORMED` | model.structure | high | AI model that is damaged, or has something in it that nothing describes | CDR-1 (fallback) |
+| 7105 | `MODEL-REBUILT` | model.structure | low | AI model written again, or converted to safetensors | None |
 | 9001 | `SYS-TOOLARGE` | sys.limits | high | Input file exceeds maximum permitted byte size | CDR-1 (fallback) |
 | 9002 | `SYS-ZEROBYTES` | sys.limits | medium | Input file is zero bytes | CDR-1 (fallback) |
 | 9003 | `SYS-STREAMBOMB` | sys.limits | high | Decompression stream bomb or expansion ratio limit exceeded | CDR-1 (fallback) |

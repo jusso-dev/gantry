@@ -9,8 +9,8 @@ use base64::Engine as _;
 use chrono::Utc;
 use gantry_models::{
     cdr_catalogue, ApiEnvelope, ArchivePolicyRules, CdrAnalysisReport, CdrCatalogueEntry,
-    CdrOutcome, CdrPolicy, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules, PdfPolicyRules,
-    PolicyAction, SysPolicyLimits, TextPolicyRules,
+    CdrOutcome, CdrPolicy, HtmlSvgPolicyRules, ImagePolicyRules, ModelPolicyRules,
+    OoxmlPolicyRules, PdfPolicyRules, PolicyAction, SysPolicyLimits, TextPolicyRules,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -236,6 +236,16 @@ struct TextPolicyInput {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct ModelPolicyInput {
+    #[serde(default)]
+    pickles: Option<PolicyAction>,
+    #[serde(default)]
+    chat_templates: Option<PolicyAction>,
+    #[serde(default)]
+    metadata: Option<PolicyAction>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ArchivePolicyInput {
     #[serde(default)]
     recursive_cdr: Option<bool>,
@@ -290,6 +300,8 @@ pub struct CdrPolicyInput {
     archive: Option<ArchivePolicyInput>,
     #[serde(default)]
     text: Option<TextPolicyInput>,
+    #[serde(default)]
+    model: Option<ModelPolicyInput>,
 }
 
 fn merge_policy_input(
@@ -406,6 +418,13 @@ fn merge_policy_input(
             .unwrap_or(base.text.hidden_ai_instructions),
     };
 
+    let models = input.model.unwrap_or_default();
+    let model = ModelPolicyRules {
+        pickles: models.pickles.unwrap_or(base.model.pickles),
+        chat_templates: models.chat_templates.unwrap_or(base.model.chat_templates),
+        metadata: models.metadata.unwrap_or(base.model.metadata),
+    };
+
     let archive = match input.archive {
         Some(a) => {
             let on_disallowed_member = match a.on_disallowed_member {
@@ -456,6 +475,7 @@ fn merge_policy_input(
         image,
         archive,
         text,
+        model,
         updated_at: Utc::now(),
         decryption_passwords: Vec::new(),
     })

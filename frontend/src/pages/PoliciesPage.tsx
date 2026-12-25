@@ -19,6 +19,7 @@ import type {
   CdrSysPolicy,
   HtmlSvgPolicy,
   ImagePolicy,
+  ModelPolicy,
   TextPolicy,
   OoxmlPolicy,
   PdfPolicy,
@@ -253,6 +254,27 @@ const TEXT_RULES: Array<RuleDefinition<keyof TextPolicy>> = [
     label: 'Hidden Instructions for an AI',
     description: 'White, tiny, or invisible text that tells an AI what to do. An assistant that reads the file may follow it. Sanitise takes it out, and blocks the file if that is not possible.',
     risk: 'High',
+  },
+];
+
+const MODEL_RULES: Array<RuleDefinition<keyof ModelPolicy>> = [
+  {
+    key: 'pickles',
+    label: 'Models That Can Run Code',
+    description: 'PyTorch models and other Python pickles, which can run code when they are opened. Sanitise keeps the weights, converts them to safetensors, and blocks the file if that is not possible.',
+    risk: 'High',
+  },
+  {
+    key: 'chat_templates',
+    label: 'Manipulated Chat Templates',
+    description: 'Templates in language models that run code, wait for certain words, or tell the model to work against its user. Sanitise takes them out.',
+    risk: 'High',
+  },
+  {
+    key: 'metadata',
+    label: 'Notes in Models',
+    description: 'Who made the model, from what, and how it was trained.',
+    risk: 'Low',
   },
 ];
 
@@ -762,6 +784,7 @@ export function PoliciesPage() {
       ...HTML_SVG_RULES.map((r) => draft.html_svg[r.key]),
       ...IMAGE_RULES.map((r) => draft.images[r.key]),
       ...TEXT_RULES.map((r) => draft.text[r.key]),
+      ...MODEL_RULES.map((r) => draft.model[r.key]),
       draft.archive.executables,
       draft.archive.unsafe_entry_paths ?? 'sanitise',
     ];
@@ -1078,7 +1101,19 @@ export function PoliciesPage() {
               }
             />
 
-            {/* Category 6: Archives (ZIP) */}
+            {/* Category 6: AI models */}
+            <PolicyMatrixSection
+              title="AI Models"
+              subtitle="PyTorch, safetensors, GGUF, ONNX, NumPy, and Keras files."
+              rules={MODEL_RULES}
+              values={draft.model}
+              disabled={!isAdmin}
+              onRuleChange={(key, action) =>
+                updateDraft((p) => ({ ...p, model: { ...p.model, [key]: action } }))
+              }
+            />
+
+            {/* Category 7: Archives (ZIP) */}
             <section className="g-surface overflow-hidden">
               <div className="g-panel-header">
                 <div>

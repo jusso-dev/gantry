@@ -259,6 +259,15 @@ pub struct ServerConfig {
     #[arg(long, value_name = "BACKUP")]
     pub restore: Option<PathBuf>,
 
+    /// Check an AI model, or every one in a folder, without running it, and exit (`0` if nothing was
+    /// found, `2` if something was). There is no limit on the size.
+    #[arg(long, value_name = "PATH")]
+    pub check_model: Option<PathBuf>,
+
+    /// Write the weights of a PyTorch model next to it as safetensors, which cannot hold code, and exit.
+    #[arg(long, value_name = "FILE")]
+    pub convert_model: Option<PathBuf>,
+
     /// Encrypt everything in `--data-dir` with the master key in this file, and exit. If there is no
     /// such file, a new key is made. Gantry must be stopped.
     #[arg(long, value_name = "FILE")]

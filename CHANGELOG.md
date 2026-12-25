@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **AI models are checked before anybody opens them.** PyTorch saves models as Python pickles, which run what is in them. Gantry reads PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow, and NumPy files without running them, says what a model is, and finds those that run code, are manipulated, or are damaged (`MDL-1` to `MDL-4`). See [AI models](docs/AI_MODELS.md).
+- **CDR converts models that can run code to safetensors,** which cannot. The weights stay the same, number for number. Policies have a new group, **AI Models**.
+- **`gantry --check-model` and `--convert-model`** do the same on disk, for models of any size.
 - **Text for an AI:** assistants can ask Gantry for the text of a file, and get what a person sees of it (`read_file_text` in the MCP server, `POST /api/v4/text`, and the **Text** tab of a file). Hidden text is left out and counted, sensitive data is blacked out, orders to an AI are pointed out, and files above a marking are refused. See the [guide](docs/AI_TEXT.md).
 - **Names that were blacked out badly are found.** If somebody painted a box over text in a PDF, the text is still in the file, and everybody who gets it can copy it. The scanner reports that as `HID-4`.
 - **Hunt: try a YARA rule on files that came before.** A new signature only looks at new files. A hunt runs rules over the files of submissions and transfers that Gantry still has, and shows which match, the text around what matched, and whether the file went out. It opens archives, and says what it could not search. People see only what they may see anyway: files within their clearance, and their own transfers. Rules can be tried from the Signatures page before they are deployed, and a hunt can be saved as a signature.

@@ -8,6 +8,7 @@ pub mod file_name;
 mod html_svg;
 mod image;
 mod markdown;
+mod model;
 mod odf;
 mod ole2;
 mod ooxml;
@@ -1427,6 +1428,36 @@ fn clean_with_matching_engine(
         );
     }
 
+    // Models are found by what is in them. Some are ZIP archives.
+    let model = if model::is_model(file_type) {
+        Some(file_type.to_string())
+    } else {
+        gantry_identify::identify_model(bytes).map(|found| found.file_type)
+    };
+    if let Some(model) = model {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected mismatched file name: the content is an AI model",
+            );
+        }
+        return model::protect_model(
+            bytes,
+            &model,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
     let ext_is_ooxml = matches_any_ext(
         &lower_name,
         &[
@@ -2248,7 +2279,7 @@ impl GantryService for CdrSanitizerService {
             "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, ODF, PDF, RTF, Email, CSV, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, and recursive ZIP archives.",
             "Sanitization",
             ServiceStage::Post,
-            "document/office/.*|document/odt/.*|document/pdf|document/rtf|document/email|text/csv|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip|archive/apk|archive/jar",
+            "document/office/.*|document/odt/.*|document/pdf|document/rtf|document/email|text/csv|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip|archive/apk|archive/jar|model/.*",
             Some("empty|metadata/.*"),
             60,
             false,

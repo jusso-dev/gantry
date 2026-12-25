@@ -3183,6 +3183,7 @@ fn is_sync_cpu_bound_native_service(service_name: &str) -> bool {
             | "ScriptDocAnalyzer"
             | "QrCodeReader"
             | "HiddenTextAnalyzer"
+            | "ModelInspector"
             | "ProactiveDlp"
             | "CdrSanitizer"
     )

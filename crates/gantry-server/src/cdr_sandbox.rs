@@ -3,7 +3,7 @@
 //!
 //! When `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`, enabled by default) is active, untrusted
 //! document/image/archive CDR reconstruction AND untrusted triage parsers (`Extract`,
-//! `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp`, `VulnSbom`) run inside short-lived
+//! `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ModelInspector`, `ProactiveDlp`, `VulnSbom`) run inside short-lived
 //! child processes of the `gantry` binary with:
 //! - cleared environment (zero inherited secrets),
 //! - OS `setrlimit` caps (`RLIMIT_CORE=0`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, Linux `RLIMIT_AS`),
@@ -24,9 +24,9 @@ use gantry_models::{
 };
 use gantry_services::{
     add_configured_advisories, assess_bytes_sbom_vuln, BinaryInspectorService, ExtractService,
-    GantryService, HiddenTextAnalyzerService, NoopListLookup, ProactiveDlpService,
-    QrCodeReaderService, SbomVulnReport, ScriptDocAnalyzerService, ServiceOutput, ServiceRequest,
-    StaticSignatureProvider, VulnSbomService,
+    GantryService, HiddenTextAnalyzerService, ModelInspectorService, NoopListLookup,
+    ProactiveDlpService, QrCodeReaderService, SbomVulnReport, ScriptDocAnalyzerService,
+    ServiceOutput, ServiceRequest, StaticSignatureProvider, VulnSbomService,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -713,6 +713,9 @@ pub fn run_parser_worker_stdio() -> anyhow::Result<()> {
         "HiddenTextAnalyzer" => ParserWorkerResponse::ServiceOutput(
             HiddenTextAnalyzerService::new().execute_sync(&req)?,
         ),
+        "ModelInspector" => {
+            ParserWorkerResponse::ServiceOutput(ModelInspectorService::new().execute_sync(&req)?)
+        }
         "ProactiveDlp" => {
             ParserWorkerResponse::ServiceOutput(ProactiveDlpService::new().execute_sync(&req)?)
         }

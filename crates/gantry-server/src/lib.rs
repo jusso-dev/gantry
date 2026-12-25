@@ -4,6 +4,7 @@ mod audit_detail;
 pub mod auth;
 pub mod backup;
 pub mod cdr_sandbox;
+pub mod check_model;
 mod client_ip;
 pub mod config;
 pub(crate) mod connector_pull;

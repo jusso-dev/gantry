@@ -135,3 +135,7 @@ for target in ("cdr", "scan", "markings", "dlp", "unpack"):
 (seeds / "icap/form").write_bytes(icap % len(http) + http + b"%x\r\n%s\r\n0; ieof\r\n\r\n" % (len(form), form))
 (seeds / "icap/json").write_bytes(icap % len(json_http) + json_http + b"%x\r\n%s\r\n0; ieof\r\n\r\n" % (len(json), json))
 print("wrote", sum(1 for f in seeds.rglob("*") if f.is_file()), "seeds")
+(seeds / "ai_models").mkdir(parents=True, exist_ok=True)
+for model in (HERE / "../crates/gantry-services/tests/fixtures/ai_models").iterdir():
+    if model.suffix != ".py":
+        (seeds / "ai_models" / model.name).write_bytes(model.read_bytes())
