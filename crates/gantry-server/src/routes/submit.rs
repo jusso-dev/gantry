@@ -116,7 +116,7 @@ struct JsonSubmitRequest {
     url: Option<String>,
     #[serde(default)]
     content: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "filename")]
     name: Option<String>,
     #[serde(default)]
     params: Option<SubmissionParamsPatch>,

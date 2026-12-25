@@ -82,8 +82,9 @@ export function WorkflowsPage() {
       name: name.trim(),
       query: query.trim(),
       labels,
-      priority: priority || null,
-      status: status || null,
+      // Empty clears it. `null` would keep the old one.
+      priority: priority || '',
+      status: status || '',
       enabled,
     };
 

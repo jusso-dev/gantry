@@ -102,7 +102,7 @@ The tab badge is the sum of all report items plus the archive member count. Pane
 
 1. **`Archive manifest`.** Shown only when the report includes `archive_manifest`. Subtitle "Rebuilt entries, path normalisations, and blocked members."; the header shows `<n> rebuilt` and `<n> failed`.
    - Left list, **`Rebuilt entries`**: one row per member showing the member name, file type and size if present, and `Path normalised: <original>` when the name was changed. If the list is empty it reads `No rebuilt archive entries.`
-   - Right list, **`Failed or disallowed entries`**: one row per member showing the name, outcome, `Original path: <original>`, the reason, and `Placeholder written: <name>` if present. If the list is empty it reads `No failed or blocked archive entries.`
+   - Right list, **`Failed or disallowed entries`**: one row per member showing the name, outcome, `Original path: <original>` and the reason. If the list is empty it reads `No failed or blocked archive entries.`
    - If both lists are empty, the panel shows `Archive manifest recorded no member entries.` instead.
 2. **`Archive members`.** Shown only when there are members. Subtitle "Recursive reconstruction results per archive entry."; the header shows `<n> files`. Columns: `Member path`, `Engine / type`, `Outcome`, `Size (orig → clean)`, `Sanitised / issues`.
 3. Five item tables, always shown. Each has the columns `ID` (`#<item_id>`, or `—` when it is 0), `Code`, `Severity` (coloured dot: high/critical, medium/warn/warning, low, other), `Location`, `Description`, `Count` (`×<n>`), and `Action` (the action taken, in title case).
@@ -134,7 +134,7 @@ Copy buttons change to `Copied` for 1.6 seconds after a click.
 | `Manage policies` | Link button | — | — | Navigates to `/manage/policies`. |
 | `Policy` | Select | Every policy name from `GET /api/v4/cdr/policy/` in server order (built-ins first, then by name). If the list is empty or the request fails: `default`, `strict`, `permissive`. **Default: `default`**; if the server list has no `default`, the first policy. | — | Sent as the `policy` query parameter. Each change makes the page fetch the policy list again (the loader depends on the selected policy). Changing it does **not** clear an existing result. |
 | `Inspect rules` | Link | — | — | Opens `/manage/policies?policy=<selected>`. |
-| Drop zone | Click, Enter/Space, or drag-and-drop | Text `Drop a file here, or click to browse` and `PDF, Office, Visio, OLE2, EPUB, HTML/SVG, images, and ZIP/7z/TAR archives (85 extensions).` Once a file is chosen: its name, then `<size> · <browser MIME or application/octet-stream>`. | Single file; only the first dropped file is used. The browse dialog is limited to 66 extensions (see below); drag-and-drop is not filtered. | Choosing a file clears any previous result and resets the pipeline. |
+| Drop zone | Click, Enter/Space, or drag-and-drop | Text `Drop a file here, or click to browse` and `PDF, Office, Visio, OLE2, EPUB, HTML/SVG, email, images, and ZIP/7z/TAR archives.` Once a file is chosen: its name, then `<size> · <browser MIME or application/octet-stream>`. | Single file; only the first dropped file is used. The browse dialog is limited to 66 extensions (see below); drag-and-drop is not filtered. | Choosing a file clears any previous result and resets the pipeline. |
 | `File password (optional)` | Password input, placeholder `Enter document or archive password`, autocomplete off | Empty | The UI trims it and sends it only if non-empty. The backend ignores passwords longer than 256 characters (no error). | Sent as the multipart field `password`. The server holds it in memory only (`decryption_passwords`, never serialised). Help text: `Used only in memory to unlock password-protected PDF, ZIP, or 7z files; never stored.` |
 | Show/hide password | Icon button (`Show file password` / `Hide file password`) | Hidden | — | Switches the input between `password` and `text`. |
 | `Clear` | Button, visible only when a file is selected | — | Disabled while processing | Clears the file, result, pipeline and elapsed time. The password is **not** cleared. |
@@ -249,15 +249,6 @@ On any request error the pipeline resets and a red toast shows the server messag
 | Result | The outcome report and a toast. Toasts disappear after 4.5 seconds. |
 | Policy list unavailable | Silent. The select offers `default`, `strict` and `permissive`, and no policy description line is shown. If one of those names does not exist on the server, running returns 404. |
 | Permission denied | Not applicable to session users; any authenticated user can run CDR. An API key without `W` gets 403. |
-
-## Known issues observed in the code
-
-1. **The extension count is wrong.** The drop-zone hint says "85 extensions" but `ACCEPTED_EXTENSIONS` lists 66 (`CleanFilePage.tsx:37, 719`).
-2. **`Archive members` always shows `0 B → 0 B` in the `Size (orig → clean)` column.** `ArchiveMemberReport` has no size fields (`crates/gantry-models/src/cdr.rs`), so the server defaults both to 0 (`routes/cdr.rs:145-148`). The `action_taken` suffix in the `Outcome` cell never appears either (`CleanFilePage.tsx:419-423`).
-3. **Some manifest details never appear.** `ArchiveManifestEntry` only carries `filename`, `original_filename`, `outcome` and `reason`. So `Placeholder written: …`, and the file type and size in `Rebuilt entries`, are never shown (`CleanFilePage.tsx:276-285, 345-349`).
-4. **Changing `Policy` re-fetches the policy list and keeps the old result.** The old report stays on screen under the previous policy's name until you run again (`CleanFilePage.tsx:464-481`).
-5. **Over-long passwords fail silently.** The backend ignores passwords over 256 characters without an error (`routes/cdr.rs:776-777`); the UI has no length limit.
-6. **`Test in Clean File` on the Policies page does not pre-select the policy**, while `Inspect rules` here does deep-link to it.
 
 ## Related API endpoints
 

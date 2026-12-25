@@ -2181,6 +2181,8 @@ fn process_mime_entity(
             outcome: CdrOutcome::Clean,
             sanitised_count: 0,
             issue_count: 0,
+            original_size: decoded.len(),
+            sanitized_size: decoded.len(),
         });
         if entity_modified {
             return Ok((serialize_message(&kept_headers, parsed.body), true));
@@ -2214,6 +2216,8 @@ fn process_mime_entity(
                 outcome: CdrOutcome::Disallowed,
                 sanitised_count: 0,
                 issue_count: 1,
+                original_size: decoded.len(),
+                sanitized_size: 0,
             });
             return Err(());
         }
@@ -2230,6 +2234,8 @@ fn process_mime_entity(
                 outcome: CdrOutcome::Sanitised,
                 sanitised_count: 1,
                 issue_count: 0,
+                original_size: decoded.len(),
+                sanitized_size: 0,
             });
             set_or_replace_header(
                 &mut kept_headers,
@@ -2272,6 +2278,8 @@ fn process_mime_entity(
         outcome: child_report.outcome,
         sanitised_count: child_report.sanitisation_items.len(),
         issue_count: child_report.issue_items.len(),
+        original_size: child_report.original_size,
+        sanitized_size: child_report.sanitized_size,
     });
 
     match child_report.outcome {

@@ -44,12 +44,3 @@ One page per screen in the web console. Each lists who can use it, the layout, e
 | | [Account and API keys](console/account.md) | `/account` |
 
 Exact routes for every page are listed in [Navigation and app shell](console/navigation.md).
-
-## Known issues found while writing this manual
-
-Writing every flow from the code surfaced behaviour that contradicts the console labels or the guides. Each reference page notes the issues for its area. The most significant are tracked here so they can be fixed in code:
-
-- **`GANTRY_ADMIN_PASSWORD` has no `gantry-admin` default in current code:** if unset on a loopback bind, a random password is written to `bootstrap-admin-password.txt` in the data directory; on any other bind Gantry refuses to start. Older text describing a `gantry-admin` default is out of date.
-- **SSO cannot be started from the browser:** the sign-in page has no SSO button, and the authorise endpoint returns JSON instead of redirecting.
-
-See each page for the full list and source references.

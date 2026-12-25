@@ -9,6 +9,7 @@ import {
   Search,
   UserCheck,
   X,
+  Download,
 } from 'lucide-react';
 import { alertApi } from '../api/client';
 import type { Alert, AlertPriority, AlertStatistics, AlertStatus } from '../api/types';
@@ -21,6 +22,7 @@ import { VerdictBadge } from '../components/VerdictBadge';
 import { Field } from '../components/Field';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../hooks/useConfirm';
+import { useLiveReload } from '../hooks/useLiveReload';
 
 const STATUSES: AlertStatus[] = ['ASSESS', 'TRIAGED', 'MALICIOUS', 'NON-MALICIOUS'];
 const PRIORITIES: AlertPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
@@ -127,6 +129,8 @@ export function AlertsPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useLiveReload('alert', load);
 
   // Open alert from ?id=... query parameter
   useEffect(() => {
@@ -644,6 +648,15 @@ export function AlertsPage() {
                   <VerdictBadge score={activeAlert.score ?? activeAlert.al?.score ?? 0} />
                   <ClassificationBadge classification={activeAlert.classification} />
                 </div>
+                <a
+                  href={`/api/v4/intel/stix/alert/${encodeURIComponent(activeAlert.alert_id)}`}
+                  download={`gantry-alert-${activeAlert.alert_id}.stix.json`}
+                  className="g-btn-secondary h-7! px-2.5! text-xs! ml-auto"
+                  title="For threat intelligence platforms (STIX 2.1)"
+                >
+                  <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  STIX
+                </a>
                 <button
                   type="button"
                   onClick={() => void handleClaim(activeAlert)}
@@ -657,12 +670,13 @@ export function AlertsPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Field label="Status" compact>
                   <select
-                    value={activeAlert.status || 'ASSESS'}
+                    value={activeAlert.status || ''}
                     onChange={(e) =>
                       void handleSetStatus(activeAlert.alert_id, e.target.value as AlertStatus)
                     }
                     className="g-input text-xs"
                   >
+                    {!activeAlert.status && <option value="">Not set</option>}
                     {STATUSES.map((s) => (
                       <option key={s} value={s}>
                         {s}
@@ -672,12 +686,13 @@ export function AlertsPage() {
                 </Field>
                 <Field label="Priority" compact>
                   <select
-                    value={activeAlert.priority || 'MEDIUM'}
+                    value={activeAlert.priority || ''}
                     onChange={(e) =>
                       void handleSetPriority(activeAlert.alert_id, e.target.value as AlertPriority)
                     }
                     className="g-input text-xs"
                   >
+                    {!activeAlert.priority && <option value="">Not set</option>}
                     {PRIORITIES.map((p) => (
                       <option key={p} value={p}>
                         {p}

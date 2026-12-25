@@ -233,6 +233,9 @@ interface WatchedFolderConnector {
   last_error: string | null;
   /** Remote server settings. Not editable here, but kept so that saving does not erase them. */
   mft_config: unknown;
+  /** Kept as they are: this page does not show them. */
+  retention_days: number | null;
+  retention_purpose: string | null;
 }
 
 interface ConnectorRunResult {
@@ -323,6 +326,8 @@ function makeEmptyConnectorDraft(defaultCls: string): WatchedFolderConnector {
     files_quarantined: 0,
     last_error: null,
     mft_config: null,
+    retention_days: null,
+    retention_purpose: null,
   };
 }
 
@@ -636,6 +641,8 @@ function normalizeConnector(raw: unknown, defaultCls = 'TLP:CLEAR'): WatchedFold
     files_quarantined: asNumber(o.files_quarantined, 0),
     last_error: asNullableString(o.last_error),
     mft_config: o.mft_config ?? null,
+    retention_days: typeof o.retention_days === 'number' ? o.retention_days : null,
+    retention_purpose: asNullableString(o.retention_purpose),
   };
 }
 
@@ -2277,7 +2284,7 @@ function DirectionalTransferTab({
                   type="text"
                   value={callbackUrl}
                   onChange={(e) => setCallbackUrl(e.target.value)}
-                  placeholder="https://workflow.agency.internal/hooks/transfer"
+                  placeholder="https://workflow.agency.gov.au/hooks/transfer"
                   className="g-input font-mono text-xs"
                 />
               </Field>
@@ -3302,8 +3309,11 @@ function IdentityAndConnectorsTab({
   // ---- Section B Handlers ----
   const handleSaveConnector = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanId = connectorDraft.id.trim().toLowerCase();
-    if (!cleanId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
+    // One that was made through the API can have capitals. Changing them would make a second one.
+    const typedId = connectorDraft.id.trim();
+    const isExisting = connectors.some((c) => c.id === typedId);
+    const cleanId = isExisting ? typedId : typedId.toLowerCase();
+    if (!isExisting && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
       toast.error('Connector ID must use lowercase letters, digits, hyphens, or underscores.');
       return;
     }
@@ -3424,8 +3434,10 @@ function IdentityAndConnectorsTab({
 
   const handleSaveSsoProvider = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanId = ssoDraft.id.trim().toLowerCase();
-    if (!cleanId || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
+    const typedId = ssoDraft.id.trim();
+    const isExisting = ssoProviders.some((p) => p.id === typedId);
+    const cleanId = isExisting ? typedId : typedId.toLowerCase();
+    if (!isExisting && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
       toast.error('Provider ID must use lowercase letters, digits, hyphens, or underscores.');
       return;
     }

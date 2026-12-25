@@ -124,10 +124,6 @@ pub(crate) fn report_to_json(report: &CdrAnalysisReport) -> Value {
                     if let Some(cnt) = m_obj.get("sanitised_count").cloned() {
                         m_obj.insert("sanitisation_count".to_string(), cnt);
                     }
-                    m_obj.entry("original_size".to_string()).or_insert(json!(0));
-                    m_obj
-                        .entry("sanitized_size".to_string())
-                        .or_insert(json!(0));
                 }
             }
         }

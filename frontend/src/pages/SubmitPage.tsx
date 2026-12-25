@@ -52,6 +52,7 @@ export function SubmitPage() {
 
   // Service selection tree
   const [services, setServices] = useState<ServiceSpec[]>([]);
+  const [servicesFailed, setServicesFailed] = useState(false);
   const [selectedServices, setSelectedServices] = useState<Set<string>>(() => new Set());
   const [filePassword, setFilePassword] = useState('');
   const [showFilePassword, setShowFilePassword] = useState(false);
@@ -64,9 +65,7 @@ export function SubmitPage() {
         setServices(list);
         setSelectedServices(new Set(list.filter((s) => s.enabled).map((s) => s.name)));
       })
-      .catch(() => {
-        // non-fatal
-      });
+      .catch(() => setServicesFailed(true));
   }, []);
 
   const groupedServices = useMemo(() => {
@@ -540,7 +539,9 @@ export function SubmitPage() {
               })}
               {groupedServices.length === 0 && (
                 <p className="px-4 py-6 text-xs text-[var(--color-muted)]">
-                  Loading pipeline services…
+                  {servicesFailed
+                    ? 'The list of services could not be loaded. You can submit anyway: every service that is on will run.'
+                    : 'Loading pipeline services…'}
                 </p>
               )}
             </div>

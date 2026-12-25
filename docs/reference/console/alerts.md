@@ -159,7 +159,7 @@ After each drawer action the page re-fetches the alert (`GET /api/v4/alert/{id}/
    - Success: toast "Status updated to <STATUS>"; a status event is added to **Event audit log**.
 2. Choose a **Priority**.
    - Success: toast "Priority updated to <PRIORITY>"; a priority event is logged.
-   - Caveat: when an alert has no status or priority, the selects display `ASSESS` and `MEDIUM`. Choosing the value already displayed does not fire a change, so to store `MEDIUM` on an unset alert, first pick another value and then `MEDIUM` (or use the batch **Set Priority…**).
+   - An alert without a status or priority shows **Not set**. The list follows new and changed alerts by itself, at most every two seconds.
 
 ### Vote on the verdict
 
@@ -191,7 +191,7 @@ The page does not subscribe to the global event stream. New or changed alerts ap
 
 ### Export an alert as STIX
 
-Not available on this page. The API exposes `GET /api/v4/intel/stix/alert/{id}` (any signed-in user; `routes/tip.rs:464-466`), but no console control calls it.
+Open the alert and click **STIX**. The browser saves a STIX 2.1 bundle for threat intelligence platforms.
 
 ## States
 
@@ -216,4 +216,4 @@ Not available on this page. The API exposes `GET /api/v4/intel/stix/alert/{id}` 
 - `POST /api/v4/alert/label/{alert_id}/` — `{labels: [...]}` or `{label}` (auth: any signed-in user).
 - `DELETE /api/v4/alert/label/{alert_id}/{label}/` — remove a label (auth: any signed-in user).
 - `POST /api/v4/alert/batch/` — `{alert_ids, action: status|priority|label|add_label|labels|remove_label|ownership|verdict, value}`; maximum 200 IDs (auth: any signed-in user).
-- `GET /api/v4/intel/stix/alert/{id}` — STIX 2.1 bundle export; no console control (auth: any signed-in user).
+- `GET /api/v4/intel/stix/alert/{id}` — STIX 2.1 bundle export (auth: any signed-in user).

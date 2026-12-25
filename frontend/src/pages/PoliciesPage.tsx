@@ -27,6 +27,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/Modal';
 import { useConfirm } from '../hooks/useConfirm';
+import { NumberInput } from '../components/NumberInput';
 
 type RiskLevel = 'High' | 'Medium' | 'Low';
 
@@ -40,15 +41,6 @@ interface RuleDefinition<K extends string> {
 const BUILTIN_NAMES = new Set(['default', 'strict', 'permissive']);
 
 const BYTES_PER_MB = 1024 * 1024;
-
-const DEFAULT_SYS_LIMITS: CdrSysPolicy = {
-  max_input_bytes: 50 * BYTES_PER_MB,
-  max_stream_bytes: 64 * BYTES_PER_MB,
-  max_object_count: 50000,
-  max_expansion_ratio: 100,
-  timeout_secs: 30,
-  icap_malware_scan: true,
-};
 
 const PDF_RULES: Array<RuleDefinition<keyof PdfPolicy>> = [
   {
@@ -248,268 +240,33 @@ const IMAGE_RULES: Array<RuleDefinition<keyof ImagePolicy>> = [
   },
 ];
 
-function createDefaultPolicy(name = 'default'): CdrPolicy {
-  if (name === 'strict') {
-    return {
-      schema_version: 1,
-      name: 'strict',
-      description: 'Zero-trust high-assurance policy — disallows active threats and enforces strict archive bounds.',
-      builtin: true,
-      pdf: {
-        javascript: 'disallow',
-        actions: 'disallow',
-        acroform: 'sanitise',
-        embedded_files: 'disallow',
-        external_links: 'sanitise',
-        internal_hyperlinks: 'allow',
-        embedded_images: 'sanitise',
-        digital_signatures: 'sanitise',
-        value_outside_reasonable_limits: 'disallow',
-        metadata: 'sanitise',
-      },
-      ooxml: {
-        macros: 'disallow',
-        activex: 'disallow',
-        embedded_files: 'disallow',
-        external_links: 'sanitise',
-        internal_hyperlinks: 'allow',
-        dde: 'disallow',
-        field_codes: 'disallow',
-        embedded_images: 'sanitise',
-        embedded_fonts: 'sanitise',
-        review_comments: 'sanitise',
-        tracked_changes: 'sanitise',
-        hidden_data: 'sanitise',
-        digital_signatures: 'sanitise',
-        metadata: 'sanitise',
-      },
-      html_svg: {
-        scripts: 'disallow',
-        embedded_objects: 'disallow',
-        event_handlers: 'sanitise',
-        external_uris: 'sanitise',
-        xml_entities: 'disallow',
-      },
-      images: {
-        metadata: 'sanitise',
-        trailing_data: 'disallow',
-      },
-      archive: {
-        recursive: true,
-        max_depth: 3,
-        max_files: 100,
-        executables: 'disallow',
-        unsafe_entry_paths: 'disallow',
-        on_disallowed_member: 'disallow',
-        max_uncompressed_bytes: 128 * BYTES_PER_MB,
-        max_nested_archives: 8,
-        write_manifest: true,
-        write_placeholders: true,
-      },
-      sys: {
-        max_input_bytes: 25 * BYTES_PER_MB,
-        max_stream_bytes: 32 * BYTES_PER_MB,
-        max_object_count: 25000,
-        max_expansion_ratio: 50,
-        timeout_secs: 20,
-        icap_malware_scan: true,
-      },
-    };
-  }
-
-  if (name === 'permissive') {
-    return {
-      schema_version: 1,
-      name: 'permissive',
-      description: 'Balanced business continuity policy — sanitises active scripts/macros while preserving links and metadata.',
-      builtin: true,
-      pdf: {
-        javascript: 'sanitise',
-        actions: 'sanitise',
-        acroform: 'allow',
-        embedded_files: 'sanitise',
-        external_links: 'allow',
-        internal_hyperlinks: 'allow',
-        embedded_images: 'allow',
-        digital_signatures: 'allow',
-        value_outside_reasonable_limits: 'sanitise',
-        metadata: 'allow',
-      },
-      ooxml: {
-        macros: 'sanitise',
-        activex: 'sanitise',
-        embedded_files: 'sanitise',
-        external_links: 'allow',
-        internal_hyperlinks: 'allow',
-        dde: 'sanitise',
-        field_codes: 'sanitise',
-        embedded_images: 'allow',
-        embedded_fonts: 'allow',
-        review_comments: 'allow',
-        tracked_changes: 'allow',
-        hidden_data: 'allow',
-        digital_signatures: 'allow',
-        metadata: 'allow',
-      },
-      html_svg: {
-        scripts: 'sanitise',
-        embedded_objects: 'sanitise',
-        event_handlers: 'sanitise',
-        external_uris: 'allow',
-        xml_entities: 'sanitise',
-      },
-      images: {
-        metadata: 'allow',
-        trailing_data: 'sanitise',
-      },
-      archive: {
-        recursive: true,
-        max_depth: 5,
-        max_files: 500,
-        executables: 'sanitise',
-        unsafe_entry_paths: 'sanitise',
-        on_disallowed_member: 'sanitise',
-        max_uncompressed_bytes: 512 * BYTES_PER_MB,
-        max_nested_archives: 32,
-        write_manifest: true,
-        write_placeholders: true,
-      },
-      sys: {
-        max_input_bytes: 100 * BYTES_PER_MB,
-        max_stream_bytes: 128 * BYTES_PER_MB,
-        max_object_count: 100000,
-        max_expansion_ratio: 150,
-        timeout_secs: 45,
-        icap_malware_scan: true,
-      },
-    };
-  }
-
-  return {
-    schema_version: 1,
-    name,
-    description: 'Recommended enterprise CDR baseline — sanitises active content across all formats while preserving business fidelity.',
-    builtin: BUILTIN_NAMES.has(name),
-    pdf: {
-      javascript: 'sanitise',
-      actions: 'sanitise',
-      acroform: 'sanitise',
-      embedded_files: 'sanitise',
-      external_links: 'sanitise',
-      internal_hyperlinks: 'allow',
-      embedded_images: 'allow',
-      digital_signatures: 'sanitise',
-      value_outside_reasonable_limits: 'sanitise',
-      metadata: 'sanitise',
-    },
-    ooxml: {
-      macros: 'sanitise',
-      activex: 'sanitise',
-      embedded_files: 'sanitise',
-      external_links: 'sanitise',
-      internal_hyperlinks: 'allow',
-      dde: 'sanitise',
-      field_codes: 'sanitise',
-      embedded_images: 'allow',
-      embedded_fonts: 'allow',
-      review_comments: 'sanitise',
-      tracked_changes: 'sanitise',
-      hidden_data: 'sanitise',
-      digital_signatures: 'sanitise',
-      metadata: 'sanitise',
-    },
-    html_svg: {
-      scripts: 'sanitise',
-      embedded_objects: 'sanitise',
-      event_handlers: 'sanitise',
-      external_uris: 'sanitise',
-      xml_entities: 'sanitise',
-    },
-    images: {
-      metadata: 'sanitise',
-      trailing_data: 'sanitise',
-    },
-    archive: {
-      recursive: true,
-      max_depth: 4,
-      max_files: 256,
-      executables: 'disallow',
-      unsafe_entry_paths: 'sanitise',
-      on_disallowed_member: 'sanitise',
-      max_uncompressed_bytes: 256 * BYTES_PER_MB,
-      max_nested_archives: 16,
-      write_manifest: true,
-      write_placeholders: true,
-    },
-    sys: { ...DEFAULT_SYS_LIMITS },
-  };
-}
-
-function normalizeOnDisallowedMember(raw: unknown, fallback: ArchiveDisallowedAction): ArchiveDisallowedAction {
-  if (typeof raw !== 'string') return fallback;
+function normalizeOnDisallowedMember(raw: string): ArchiveDisallowedAction {
   switch (raw.trim().toLowerCase()) {
     case 'sanitise':
     case 'sanitize':
     case 'remove':
       return 'sanitise';
-    case 'disallow':
-    case 'disallow_archive':
-    case 'block':
-      return 'disallow';
     case 'allow':
     case 'pass_through':
     case 'passthrough':
       return 'allow';
     default:
-      return fallback;
+      return 'disallow';
   }
 }
 
-function normalizePolicy(raw: Partial<CdrPolicy> & { name: string }): CdrPolicy {
-  const base = createDefaultPolicy(raw.name);
-  const rawOoxml = raw.ooxml ?? ({} as Partial<OoxmlPolicy>);
-  const rawImages = raw.images ?? raw.image ?? ({} as Partial<ImagePolicy>);
-  const rawArchive = raw.archive ?? ({} as Partial<CdrPolicy['archive']>);
-  const rawSys = raw.sys ?? ({} as Partial<CdrSysPolicy>);
-
+/** A policy as the page uses it. The server sends every setting, some also under an older name. */
+function fromServer(raw: CdrPolicy): CdrPolicy {
   return {
-    schema_version: raw.schema_version ?? base.schema_version ?? 1,
-    name: raw.name,
-    description: raw.description ?? base.description,
+    ...raw,
     builtin: raw.builtin ?? raw.is_builtin ?? BUILTIN_NAMES.has(raw.name),
-    updated_at: raw.updated_at,
-    pdf: { ...base.pdf, ...(raw.pdf ?? {}) },
-    ooxml: {
-      ...base.ooxml,
-      ...rawOoxml,
-      dde: rawOoxml.dde ?? rawOoxml.dde_connections ?? base.ooxml.dde,
-    },
-    html_svg: { ...base.html_svg, ...(raw.html_svg ?? {}) },
-    images: { ...base.images, ...rawImages },
+    images: raw.images ?? raw.image,
+    ooxml: { ...raw.ooxml, dde: raw.ooxml.dde ?? raw.ooxml.dde_connections },
     archive: {
-      ...base.archive,
-      ...rawArchive,
-      recursive: rawArchive.recursive ?? rawArchive.recursive_cdr ?? base.archive.recursive,
-      executables: rawArchive.executables ?? rawArchive.strip_executables ?? base.archive.executables,
-      on_disallowed_member: normalizeOnDisallowedMember(
-        rawArchive.on_disallowed_member,
-        base.archive.on_disallowed_member
-      ),
-      unsafe_entry_paths: rawArchive.unsafe_entry_paths ?? base.archive.unsafe_entry_paths,
-      max_uncompressed_bytes: rawArchive.max_uncompressed_bytes ?? base.archive.max_uncompressed_bytes,
-      max_nested_archives: rawArchive.max_nested_archives ?? base.archive.max_nested_archives,
-      write_manifest: rawArchive.write_manifest ?? base.archive.write_manifest,
-      write_placeholders: rawArchive.write_placeholders ?? base.archive.write_placeholders,
-    },
-    sys: {
-      max_input_bytes: rawSys.max_input_bytes ?? base.sys?.max_input_bytes ?? DEFAULT_SYS_LIMITS.max_input_bytes,
-      max_stream_bytes: rawSys.max_stream_bytes ?? base.sys?.max_stream_bytes ?? DEFAULT_SYS_LIMITS.max_stream_bytes,
-      max_object_count: rawSys.max_object_count ?? base.sys?.max_object_count ?? DEFAULT_SYS_LIMITS.max_object_count,
-      max_expansion_ratio:
-        rawSys.max_expansion_ratio ?? base.sys?.max_expansion_ratio ?? DEFAULT_SYS_LIMITS.max_expansion_ratio,
-      timeout_secs: rawSys.timeout_secs ?? base.sys?.timeout_secs ?? DEFAULT_SYS_LIMITS.timeout_secs,
-      icap_malware_scan:
-        rawSys.icap_malware_scan ?? base.sys?.icap_malware_scan ?? DEFAULT_SYS_LIMITS.icap_malware_scan,
+      ...raw.archive,
+      recursive: raw.archive.recursive ?? raw.archive.recursive_cdr,
+      executables: raw.archive.executables ?? raw.archive.strip_executables,
+      on_disallowed_member: normalizeOnDisallowedMember(raw.archive.on_disallowed_member),
     },
   };
 }
@@ -529,21 +286,6 @@ function buildSavePayload(policy: CdrPolicy): CdrPolicy {
       strip_executables: policy.archive.executables,
     },
   };
-}
-
-function normalizePolicyList(raw: unknown): CdrPolicy[] {
-  const arr = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === 'object'
-      ? (Array.isArray((raw as Record<string, unknown>).policies)
-          ? ((raw as Record<string, unknown>).policies as unknown[])
-          : Array.isArray((raw as Record<string, unknown>).items)
-            ? ((raw as Record<string, unknown>).items as unknown[])
-            : [])
-      : [];
-  return arr
-    .filter((p): p is Partial<CdrPolicy> & { name: string } => Boolean(p && typeof p === 'object' && 'name' in p))
-    .map((p) => normalizePolicy(p));
 }
 
 function RiskBadge({ risk }: { risk: RiskLevel | string }) {
@@ -749,6 +491,8 @@ export function PoliciesPage() {
   const [cloneSource, setCloneSource] = useState('default');
   const [creating, setCreating] = useState(false);
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   // Item ID Catalogue Modal
   const [catalogueOpen, setCatalogueOpen] = useState(false);
   const [catalogueLoading, setCatalogueLoading] = useState(false);
@@ -761,15 +505,8 @@ export function PoliciesPage() {
     async (preferredName?: string) => {
       setLoading(true);
       try {
-        const raw = await cdrApi.listPolicies();
-        let list = normalizePolicyList(raw);
-        if (list.length === 0) {
-          list = [
-            createDefaultPolicy('default'),
-            createDefaultPolicy('strict'),
-            createDefaultPolicy('permissive'),
-          ];
-        }
+        const list = (await cdrApi.listPolicies()).map(fromServer);
+        setLoadError(null);
         setPolicies(list);
 
         const targetName = preferredName || searchParams.get('policy') || selectedName;
@@ -780,17 +517,10 @@ export function PoliciesPage() {
           setDirty(false);
         }
       } catch (err) {
-        const fallback = [
-          createDefaultPolicy('default'),
-          createDefaultPolicy('strict'),
-          createDefaultPolicy('permissive'),
-        ];
-        setPolicies(fallback);
-        const found = fallback.find((p) => p.name === selectedName) ?? fallback[0];
-        setSelectedName(found.name);
-        setDraft(structuredClone(found));
-        setDirty(false);
-        toast.error(err instanceof Error ? err.message : 'Failed to load CDR policies from server');
+        // Nothing is shown in their place: saving made-up settings would replace the real ones.
+        setPolicies([]);
+        setDraft(null);
+        setLoadError(err instanceof Error ? err.message : 'Failed to load CDR policies from server');
       } finally {
         setLoading(false);
       }
@@ -884,7 +614,7 @@ export function PoliciesPage() {
     setSaving(true);
     try {
       const saved = await cdrApi.savePolicy(draft.name, buildSavePayload(draft));
-      const normalized = normalizePolicy(saved && saved.name ? saved : draft);
+      const normalized = fromServer(saved);
       setPolicies((prev) => {
         const idx = prev.findIndex((p) => p.name === normalized.name);
         if (idx >= 0) {
@@ -920,7 +650,7 @@ export function PoliciesPage() {
     setResetting(true);
     try {
       const reset = await cdrApi.resetPolicy(draft.name);
-      const normalized = normalizePolicy(reset && reset.name ? reset : createDefaultPolicy(draft.name));
+      const normalized = fromServer(reset);
       setPolicies((prev) => prev.map((p) => (p.name === normalized.name ? normalized : p)));
       setDraft(structuredClone(normalized));
       setDirty(false);
@@ -952,7 +682,7 @@ export function PoliciesPage() {
       toast.success(`Deleted custom policy "${nameToDelete}"`);
       const remaining = policies.filter((p) => p.name !== nameToDelete);
       setPolicies(remaining);
-      const next = remaining[0] ?? createDefaultPolicy('default');
+      const next = remaining[0];
       setSelectedName(next.name);
       setDraft(structuredClone(next));
       setDirty(false);
@@ -979,7 +709,7 @@ export function PoliciesPage() {
       return;
     }
 
-    const base = policies.find((p) => p.name === cloneSource) ?? createDefaultPolicy('default');
+    const base = policies.find((p) => p.name === cloneSource) ?? policies[0];
     const createdPolicy: CdrPolicy = {
       ...structuredClone(base),
       name: cleaned,
@@ -990,7 +720,7 @@ export function PoliciesPage() {
     setCreating(true);
     try {
       const saved = await cdrApi.savePolicy(cleaned, buildSavePayload(createdPolicy));
-      const normalized = normalizePolicy(saved && saved.name ? saved : createdPolicy);
+      const normalized = fromServer(saved);
       setPolicies((prev) => [...prev, normalized]);
       setSelectedName(normalized.name);
       setDraft(structuredClone(normalized));
@@ -1025,13 +755,12 @@ export function PoliciesPage() {
     };
   }, [draft]);
 
-  const sysLimits = draft?.sys ?? DEFAULT_SYS_LIMITS;
 
   const updateSys = (patch: Partial<CdrSysPolicy>) => {
     updateDraft((p) => ({
       ...p,
       sys: {
-        ...(p.sys ?? DEFAULT_SYS_LIMITS),
+        ...p.sys,
         ...patch,
       },
     }));
@@ -1060,7 +789,7 @@ export function PoliciesPage() {
             <BookOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
             Item ID Catalogue
           </button>
-          <Link to="/clean" className="g-btn-secondary">
+          <Link to={`/clean?policy=${encodeURIComponent(selectedName)}`} className="g-btn-secondary">
             <FileCheck2 className="w-3.5 h-3.5" strokeWidth={1.75} />
             Test in Clean File
           </Link>
@@ -1107,6 +836,13 @@ export function PoliciesPage() {
             <div className="p-6 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin text-[var(--color-accent)]" />
               Loading policies…
+            </div>
+          ) : loadError ? (
+            <div role="alert" className="p-4 space-y-3 text-xs">
+              <p className="text-[var(--verdict-critical)]">The policies could not be loaded: {loadError}</p>
+              <button type="button" onClick={() => void loadPolicies()} className="g-btn-secondary">
+                Try again
+              </button>
             </div>
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
@@ -1370,22 +1106,13 @@ export function PoliciesPage() {
                         Maximum nested archive depth before halting recursion (zip-bomb guard).
                       </p>
                     </div>
-                    <input
+                    <NumberInput
                       id="archive-max-depth"
-                      type="number"
                       disabled={!isAdmin}
                       min={1}
                       max={16}
                       value={draft.archive.max_depth}
-                      onChange={(e) =>
-                        updateDraft((p) => ({
-                          ...p,
-                          archive: {
-                            ...p.archive,
-                            max_depth: Math.max(1, Math.min(16, Number(e.target.value) || 1)),
-                          },
-                        }))
-                      }
+                      onChange={(value) => updateDraft((p) => ({ ...p, archive: { ...p.archive, max_depth: value } }))}
                       className="g-input w-20 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
@@ -1402,22 +1129,13 @@ export function PoliciesPage() {
                         Maximum member count processed per archive submission.
                       </p>
                     </div>
-                    <input
+                    <NumberInput
                       id="archive-max-files"
-                      type="number"
                       disabled={!isAdmin}
                       min={1}
                       max={5000}
                       value={draft.archive.max_files}
-                      onChange={(e) =>
-                        updateDraft((p) => ({
-                          ...p,
-                          archive: {
-                            ...p.archive,
-                            max_files: Math.max(1, Math.min(5000, Number(e.target.value) || 1)),
-                          },
-                        }))
-                      }
+                      onChange={(value) => updateDraft((p) => ({ ...p, archive: { ...p.archive, max_files: value } }))}
                       className="g-input w-24 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
@@ -1434,23 +1152,13 @@ export function PoliciesPage() {
                         Cumulative decompressed byte ceiling across all archive entries.
                       </p>
                     </div>
-                    <input
+                    <NumberInput
                       id="archive-max-uncompressed"
-                      type="number"
                       disabled={!isAdmin}
                       min={1}
                       max={4096}
-                      value={Math.max(1, Math.round((draft.archive.max_uncompressed_bytes ?? 256 * BYTES_PER_MB) / BYTES_PER_MB))}
-                      onChange={(e) => {
-                        const mb = Math.max(1, Math.min(4096, Number(e.target.value) || 1));
-                        updateDraft((p) => ({
-                          ...p,
-                          archive: {
-                            ...p.archive,
-                            max_uncompressed_bytes: mb * BYTES_PER_MB,
-                          },
-                        }));
-                      }}
+                      value={Math.max(1, Math.round(draft.archive.max_uncompressed_bytes / BYTES_PER_MB))}
+                      onChange={(value) => updateDraft((p) => ({ ...p, archive: { ...p.archive, max_uncompressed_bytes: value * BYTES_PER_MB } }))}
                       className="g-input w-24 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
@@ -1467,22 +1175,13 @@ export function PoliciesPage() {
                         Total nested archive containers unpacked within a single top-level archive.
                       </p>
                     </div>
-                    <input
+                    <NumberInput
                       id="archive-max-nested"
-                      type="number"
                       disabled={!isAdmin}
                       min={1}
-                      max={256}
-                      value={draft.archive.max_nested_archives ?? 16}
-                      onChange={(e) =>
-                        updateDraft((p) => ({
-                          ...p,
-                          archive: {
-                            ...p.archive,
-                            max_nested_archives: Math.max(1, Math.min(256, Number(e.target.value) || 1)),
-                          },
-                        }))
-                      }
+                      max={1000}
+                      value={draft.archive.max_nested_archives}
+                      onChange={(value) => updateDraft((p) => ({ ...p, archive: { ...p.archive, max_nested_archives: value } }))}
                       className="g-input w-24 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
@@ -1649,17 +1348,13 @@ export function PoliciesPage() {
                   <label htmlFor="sys-max-input" className="block text-xs font-semibold text-[var(--color-ink)]">
                     Max Input Size (MB)
                   </label>
-                  <input
+                  <NumberInput
                     id="sys-max-input"
-                    type="number"
                     disabled={!isAdmin}
                     min={1}
                     max={2048}
-                    value={Math.max(1, Math.round(sysLimits.max_input_bytes / BYTES_PER_MB))}
-                    onChange={(e) => {
-                      const mb = Math.max(1, Math.min(2048, Number(e.target.value) || 1));
-                      updateSys({ max_input_bytes: mb * BYTES_PER_MB });
-                    }}
+                    value={Math.max(1, Math.round(draft.sys.max_input_bytes / BYTES_PER_MB))}
+                    onChange={(value) => updateSys({ max_input_bytes: value * BYTES_PER_MB })}
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
@@ -1671,17 +1366,13 @@ export function PoliciesPage() {
                   <label htmlFor="sys-max-stream" className="block text-xs font-semibold text-[var(--color-ink)]">
                     Max Stream Size (MB)
                   </label>
-                  <input
+                  <NumberInput
                     id="sys-max-stream"
-                    type="number"
                     disabled={!isAdmin}
                     min={1}
                     max={2048}
-                    value={Math.max(1, Math.round(sysLimits.max_stream_bytes / BYTES_PER_MB))}
-                    onChange={(e) => {
-                      const mb = Math.max(1, Math.min(2048, Number(e.target.value) || 1));
-                      updateSys({ max_stream_bytes: mb * BYTES_PER_MB });
-                    }}
+                    value={Math.max(1, Math.round(draft.sys.max_stream_bytes / BYTES_PER_MB))}
+                    onChange={(value) => updateSys({ max_stream_bytes: value * BYTES_PER_MB })}
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
@@ -1693,18 +1384,13 @@ export function PoliciesPage() {
                   <label htmlFor="sys-max-objects" className="block text-xs font-semibold text-[var(--color-ink)]">
                     Max Objects
                   </label>
-                  <input
+                  <NumberInput
                     id="sys-max-objects"
-                    type="number"
                     disabled={!isAdmin}
-                    min={100}
-                    max={2000000}
-                    value={sysLimits.max_object_count}
-                    onChange={(e) =>
-                      updateSys({
-                        max_object_count: Math.max(100, Math.min(2000000, Number(e.target.value) || 100)),
-                      })
-                    }
+                    min={10}
+                    max={5000000}
+                    value={draft.sys.max_object_count}
+                    onChange={(value) => updateSys({ max_object_count: value })}
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
@@ -1716,18 +1402,13 @@ export function PoliciesPage() {
                   <label htmlFor="sys-max-expansion" className="block text-xs font-semibold text-[var(--color-ink)]">
                     Max Expansion Ratio
                   </label>
-                  <input
+                  <NumberInput
                     id="sys-max-expansion"
-                    type="number"
                     disabled={!isAdmin}
-                    min={2}
+                    min={1}
                     max={10000}
-                    value={sysLimits.max_expansion_ratio}
-                    onChange={(e) =>
-                      updateSys({
-                        max_expansion_ratio: Math.max(2, Math.min(10000, Number(e.target.value) || 2)),
-                      })
-                    }
+                    value={draft.sys.max_expansion_ratio}
+                    onChange={(value) => updateSys({ max_expansion_ratio: value })}
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
@@ -1739,18 +1420,13 @@ export function PoliciesPage() {
                   <label htmlFor="sys-timeout" className="block text-xs font-semibold text-[var(--color-ink)]">
                     Wall-Clock Timeout (secs)
                   </label>
-                  <input
+                  <NumberInput
                     id="sys-timeout"
-                    type="number"
                     disabled={!isAdmin}
                     min={1}
                     max={600}
-                    value={sysLimits.timeout_secs}
-                    onChange={(e) =>
-                      updateSys({
-                        timeout_secs: Math.max(1, Math.min(600, Number(e.target.value) || 1)),
-                      })
-                    }
+                    value={draft.sys.timeout_secs}
+                    onChange={(value) => updateSys({ timeout_secs: value })}
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
@@ -1764,7 +1440,7 @@ export function PoliciesPage() {
                   <input
                     type="checkbox"
                     disabled={!isAdmin}
-                    checked={sysLimits.icap_malware_scan}
+                    checked={draft.sys.icap_malware_scan}
                     onChange={(e) => updateSys({ icap_malware_scan: e.target.checked })}
                     className="mt-0.5"
                   />

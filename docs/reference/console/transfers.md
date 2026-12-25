@@ -537,16 +537,6 @@ Diode bundle packaging/ingest, structured-payload validation, signed release rec
 - **External shares, non-approver choosing a read-capable mode:** the form submits and the backend returns 403 (see Controls).
 - **Clearance:** items above your clearance are omitted from the quarantine and share lists; direct actions on them return `403 "Insufficient classification clearance"`.
 
-### Known issues observed in the code
-
-These are behaviours of the current code, not intended usage:
-
-1. **Urgent override checkbox is offered to non-admin approvers**, but any review with it ticked fails with 403.
-2. **Partial-quorum approvals show a "approved and released" toast** even though the item stays `pending_review` until enough distinct approvers have approved.
-3. **Callback URL placeholder uses a forbidden host.** `*.internal` hosts are always rejected by the backend.
-4. **Editing a connector can drop fields.** The page keeps `mft_config` and the connector's kind, but `retention_days` and `retention_purpose` are lost on save.
-5. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
-
 ## Related API endpoints
 
 | Method | Path | Auth | Used by |

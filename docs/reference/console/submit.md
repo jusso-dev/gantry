@@ -97,7 +97,7 @@ Selection behaviour on the server (`gantry-core/src/dispatcher.rs:1959-1990`):
 - Services whose classification the submission does not dominate are skipped.
 - **An empty selection (after None) means "no filter": every enabled service runs**, not none.
 
-If the service list fails to load, the panel stays on "Loading pipeline services…" with no error message, and the submission is sent with an empty selection (so all enabled services run).
+If the service list fails to load, the panel says so. You can submit anyway: every service that is on will run.
 
 ### Start analysis
 

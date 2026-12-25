@@ -129,6 +129,12 @@ export function SearchPage() {
   };
 
   const applyFacet = (field: string, value: string) => {
+    // Which kind of record it is, not a field of the records.
+    if (field === 'index') {
+      setActiveIndex(value);
+      setSearchParams({ q: activeQuery, index: value });
+      return;
+    }
     const clause = `${field}:"${value}"`;
     const nextQ = activeQuery && activeQuery !== '*' ? `${activeQuery} AND ${clause}` : clause;
     setQueryInput(nextQ);

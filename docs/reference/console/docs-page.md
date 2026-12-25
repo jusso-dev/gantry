@@ -112,7 +112,3 @@ Links into the console go through the sign-in page when you are signed out, and 
 ## Related API endpoints
 
 None. The page uses only the session state that `AuthProvider` already loaded (`GET /api/v4/user/whoami/`) to choose between **Open console** and **Sign in**.
-
-## Known content issues
-
-- The **Positioning, integrations & assurance** page's primary action **View System & Sandbox Status** links to `/manage/status` (`docsData.ts:181`). That route does not exist, so the console redirects to Overview. The System status page is `/status`.

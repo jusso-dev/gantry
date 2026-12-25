@@ -279,11 +279,6 @@ export const PAGES: DocPage[] = [
             { cells: ['`Wall-Clock Timeout (secs)`', '1–600', '30', '1–600', 'Time budget to rebuild one file.'] },
           ],
         },
-        callout: {
-          tone: 'warn',
-          title: 'Number fields clamp on every keystroke',
-          body: 'Clearing a field snaps it to its minimum, and a value briefly below the minimum while typing (such as the first digit of `500` in `Max Objects`) is replaced by the minimum. Select the existing number and overtype it, or use the spinner arrows.',
-        },
       },
       {
         id: 'create-modal',
@@ -465,19 +460,6 @@ export const PAGES: DocPage[] = [
             { cells: ['Non-administrator', 'Read-only banner; write buttons hidden; every control disabled.'] },
             { cells: ['Unsaved edits', '`Unsaved Changes` badge. Nothing warns before switching policy or leaving the page.'] },
           ],
-        },
-      },
-      {
-        id: 'known-issues',
-        heading: 'Known issues',
-        bullets: [
-          'The client-side fallback presets differ from the server presets. For example the fallback `strict` uses 25 MiB input, `max_files` 100 and `Field Codes` Disallow, where the server uses 100 MiB, 64 and Sanitise; the fallback `default` uses `max_files` 256 and 64 MiB streams, where the server uses 64 and 50 MiB. Fields missing from a server response are also filled from these fallbacks.',
-          'UI number ranges are narrower than the backend: `Max Nested Archives` UI max 256 (backend 1000), `Max Objects` UI 100–2,000,000 (backend 10–5,000,000), `Max Expansion Ratio` UI min 2 (backend 1). Values stored outside the UI range through the API are clamped once someone edits them.',
-        ],
-        callout: {
-          tone: 'warn',
-          title: 'Do not save after a failed policy load',
-          body: 'If the list request fails, the page shows client-side fallback values. Clicking `Save Policy` then writes those fallback values over the stored policy. Reload the page and confirm the policies loaded before saving.',
         },
       },
       {
@@ -1112,15 +1094,6 @@ export const PAGES: DocPage[] = [
             body: 'Click the bin, then **Delete workflow**. Success: toast `Deleted workflow "<name>"`. Changes it already made to alerts are kept.',
           },
         ],
-      },
-      {
-        id: 'known-issues',
-        heading: 'Known issues',
-        callout: {
-          tone: 'warn',
-          title: 'Priority and status cannot be cleared from the console',
-          body: 'On edit, **No change** sends `null`, which the server treats as "not supplied" and keeps the old priority or status. To clear one, delete and recreate the workflow, or call the API with an empty string.',
-        },
       },
       {
         id: 'states',

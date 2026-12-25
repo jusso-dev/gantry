@@ -159,7 +159,7 @@ struct JsonIngestRequest {
     content: Option<String>,
     #[serde(default)]
     content_base64: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "filename")]
     name: Option<String>,
     #[serde(default)]
     source: Option<String>,
@@ -344,7 +344,7 @@ pub async fn ingest(
                             timeout_secs = Some(t);
                         }
                     }
-                    "name" => filename = Some(trimmed.to_string()),
+                    "name" | "filename" => filename = Some(trimmed.to_string()),
                     "classification" => classification_raw = Some(trimmed.to_string()),
                     "profile" => profile_name = Some(trimmed.to_string()),
                     _ => {}

@@ -242,7 +242,7 @@ The built-in profiles are seeded at server start with `INSERT OR IGNORE`:
 | Payload textarea | Textarea, 4 rows, placeholder `Paste sample text, CSV, HTML, email headers, or lockfile manifest...` | The `Formula + PII CSV` content | Must not be blank, otherwise toast `Paste sample text or switch to file upload.` | Sent as multipart part `bin` (`application/octet-stream`). |
 | `Select file` | Button opening a hidden `<input type="file">` (no `accept` filter) | — | — | Sets the file. The drop area then shows the name and `{size} · Ready for evaluation`. Before a file is chosen it shows "Choose a file to evaluate" and "PDF, Office, CSV, RTF, EML, HTML, SVG, images, ZIP, lockfiles, or binaries". |
 | `Clear` | Button (upload mode, after a file is chosen) | — | — | Clears the file. |
-| `Run evaluation` | Button. Reads `Evaluating...` and is disabled while running. | — | Upload mode with no file: toast `Select a file to evaluate through the Gatekeeper pipeline.` | `POST /api/v4/gatekeeper/evaluate?profile={p}&name={filename}` (`AuthUser`) as `multipart/form-data` with the fields `bin`, `profile` and `name`. The UI does not send `classification` or `run_scan`. See [Run an evaluation](#flow-run-a-gatekeeper-evaluation) for the outcome toasts. |
+| `Run evaluation` | Button. Reads `Evaluating...` and is disabled while running. | — | Upload mode with no file: toast `Select a file to evaluate through the Gatekeeper pipeline.` | `POST /api/v4/gatekeeper/evaluate?profile={p}&name={filename}` (`AuthUser`) as `multipart/form-data` with the fields `bin`, `profile`, `name` and `run_scan`. The UI does not send `classification` or `run_scan`. See [Run an evaluation](#flow-run-a-gatekeeper-evaluation) for the outcome toasts. |
 | `Download clean output` / `Download redacted output` | Button in the verdict banner | Label is `redacted` when `decision.redacted` is true, otherwise `clean` | Shown only when `decision.allowed` is true (verdict Allow or Sanitize) and the server returned `output_base64` | Decodes the base64 in the browser and downloads it. The response has no filename field, so the file keeps the name that was submitted. With an `Allow` verdict, this is the working copy of the input, which may be the original bytes or CDR output. |
 
 ### DLP tab
@@ -328,8 +328,7 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
    - The profile references a missing policy: 404 `CDR policy '{name}' not found` or `DLP policy '{name}' not found`.
    - Empty upload: 400 `Gatekeeper evaluate payload cannot be empty`.
    - Payload above `max_file_size` (100 MiB by default): 413 `Payload size {n} bytes exceeds maximum allowed {max} bytes`.
-   - Payload above 10 MiB: 413 `Payload size {n} bytes exceeds default inline Gatekeeper scan limit (10485760 bytes); pass run_scan=true to scan larger payloads`. The console cannot send `run_scan`, so files between 10 MiB and 100 MiB cannot be evaluated from this page.
-   - Classification not accessible to the user: 403. The console sends no classification, so the system's unrestricted marking is used.
+      - Classification not accessible to the user: 403. The console sends no classification, so the system's unrestricted marking is used.
    - Network failure: the browser error text, or `Network error — unable to reach Gantry server`.
    - Server error: `Internal server error` (the server hides details for 5xx responses).
 
@@ -419,7 +418,7 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 2. Read the result:
    - **No API key configured** (`GANTRY_METADEFENDER_API_KEY` / `GANTRY_METADEFENDER_APIKEY` unset): `Not configured`, with the note "No MetaDefender Cloud API key is configured. Gatekeeper profiles, DLP, CDR, SBOM/CVE checks, local badlist lookups, and threat feed imports run locally without external requests."
    - **Configured, admin:** a live probe runs. Results are cached for 60 seconds, and failures for 15 seconds. The panel shows `Connected` with the tier, optional `Private scan`, and the five quota bars. On failure it shows `Unreachable` with an amber banner "MetaDefender status check failed".
-   - **Configured, non-admin:** the cached snapshot is shown if there is one. Error text in it is replaced with "MetaDefender status check failed". Without a cache entry, the server returns a placeholder (`reachable: false`, `license_type: "unknown"`, zero quotas). The panel then shows `Unreachable · Tier: unknown` with empty bars, even if the service is healthy.
+   - **Configured, non-admin:** the cached snapshot is shown if there is one. Error text in it is replaced with "MetaDefender status check failed". Without a cache entry, the server returns a placeholder (`reachable: false`, `license_type: "unknown"`, zero quotas). The panel then shows `Configured · Tier: unknown` with empty bars, even if the service is healthy.
 3. Click `Check` to refresh. For non-admins this never triggers a live probe.
 4. **Failure path:** if the request itself fails, the panel shows "MetaDefender status unavailable ({error}). Local engines, badlist, YARA, and offline OSV checks remain active."
 

@@ -45,7 +45,7 @@ Hidden entirely when the submission has no ATT&CK IDs, heuristics or tags (`Subm
 | Group | Source | Display and limits |
 | --- | --- | --- |
 | **MITRE ATT&CK** | `heuristic.attack_ids` and `heuristic.attack[].attack_id` from every result section | One chip per technique; label is the ID, or `<id> <pattern>` when the pattern is known. |
-| **Heuristics** | `section.heuristic` from every result section | De-duplicated by heuristic ID, keeping the highest score; sorted by score descending; **only the first 14 are shown** and there is no control to see more (`SubmissionDetailPage.tsx:365`). Chip text: `+<score> <heur_id> · <name>`, score coloured by verdict tier. |
+| **Heuristics** | `section.heuristic` from every result section | De-duplicated by heuristic ID, keeping the highest score; sorted by score descending; the first 14 are shown, and **Show all N** shows the rest. Chip text: `+<score> <heur_id> · <name>`, score coloured by verdict tier. |
 | **Extracted IOCs** | `section.tags` (`<tag type>: <value>`) | Capped at 60 tags overall (`:275`). The first 14 are shown; a **Show all N** / **Show fewer** toggle appears when there are more than 14. |
 
 Selecting a chip toggles a highlight. Highlights are additive (several chips can be active) and are expanded through a link map built from the server-provided `summary.map` and from which file produced each heuristic, technique and tag (`SubmissionDetailPage.tsx:201-278`, `context/HighlightContext.tsx`). Highlighted files in the file tree get an accent background and left border; matching result sections in the inspector get an accent border and background.

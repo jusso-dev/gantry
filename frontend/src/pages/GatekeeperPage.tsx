@@ -740,6 +740,8 @@ function GatekeeperProfilesTab({
       fd.append('bin', blob, filename);
       fd.append('profile', evalProfileName);
       fd.append('name', filename);
+      // Without it, the server refuses files over 10 MiB.
+      fd.append('run_scan', 'true');
 
       const raw = await apiRequest<unknown>(
         `/api/v4/gatekeeper/evaluate?profile=${encodeURIComponent(evalProfileName)}&name=${encodeURIComponent(filename)}`,
@@ -2770,7 +2772,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       ? 'Not configured'
                       : mdStatus.reachable
                         ? 'Connected'
-                        : 'Unreachable'
+                        : mdStatus.license_type === 'unknown'
+                          ? 'Configured'
+                          : 'Unreachable'
                   }
                   tone={
                     !mdStatus.configured

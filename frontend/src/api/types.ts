@@ -696,11 +696,11 @@ export interface ArchivePolicy {
   executables: PolicyAction;
   strip_executables?: PolicyAction;
   on_disallowed_member: ArchiveDisallowedAction;
-  unsafe_entry_paths?: PolicyAction;
-  max_uncompressed_bytes?: number;
-  max_nested_archives?: number;
-  write_manifest?: boolean;
-  write_placeholders?: boolean;
+  unsafe_entry_paths: PolicyAction;
+  max_uncompressed_bytes: number;
+  max_nested_archives: number;
+  write_manifest: boolean;
+  write_placeholders: boolean;
 }
 
 export interface CdrSysPolicy {
@@ -724,7 +724,7 @@ export interface CdrPolicy {
   images: ImagePolicy;
   image?: ImagePolicy;
   archive: ArchivePolicy;
-  sys?: CdrSysPolicy;
+  sys: CdrSysPolicy;
   updated_at?: string;
 }
 

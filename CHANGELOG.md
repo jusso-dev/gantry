@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Submissions and alerts can be exported as STIX 2.1 from their pages.
 - **The mail gateway shows what it does:** how many messages it delivered, changed, and held, on the status page, in `/metrics`, and at `GET /api/v4/system/smtp`.
 - **Accounts can be changed on the Users page:** name, email, clearance, roles, password, and whether they are active. The second factor of somebody who lost their device can be reset there too. Before, the page could only create and delete accounts, and making somebody an approver or auditor took the API.
 - **Syslog over TLS and Splunk sinks can be added on the status page.** Before, that took the API or environment variables. TLS is the default, and the form says that UDP and TCP are not encrypted. Deleting a sink asks first.
@@ -95,6 +96,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The policies page made up settings if it could not load them,** and saving then replaced the real policy. It now says that they could not be loaded.
+- **Editing a watched folder dropped its retention period,** and a connector or provider whose ID has capitals was saved as a second one.
+- **Filtering submissions by verdict only looked at the page that was shown.** It now finds all of them. Clicking a kind of record in the search results opens that kind, instead of finding nothing.
+- A workflow can go back to not changing the status or priority. Before, "No change" kept the old value.
+- Alerts appear on the alerts page by themselves. While many files are submitted, open consoles ask the server for new data once every two seconds, not for every event.
+- Numbers in policies can be typed: they are corrected when you leave the field, not while you type.
+- The report on a cleaned archive shows the size of each file before and after. It always said 0 B.
+- The test bench of Gatekeeper takes files over 10 MiB, all heuristics of a submission can be shown, and choosing another policy on the Clean file page removes the report about the last one.
 - **Deleting a built-in Gatekeeper profile stopped everything that used it** until the next start, for example all mail. Deleting a built-in profile, directional policy, or DLP policy through the API now brings back how it was shipped. Deleting something that does not exist gives 404 and is not recorded as a success.
 - A scan through ingest can take the 300 seconds that the caller may ask for. Requests were cut off after 120.
 - Files that are too large give 413, not 400. A misspelt profile is reported before the file is scanned. Messages that announce that they are too large are refused before they are sent.

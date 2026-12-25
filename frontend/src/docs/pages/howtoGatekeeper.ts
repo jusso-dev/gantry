@@ -462,10 +462,7 @@ export const PAGES: DocPage[] = [
         id: 'issues',
         heading: 'Known issues',
         bullets: [
-          'Files over 10 MiB cannot be evaluated from the test bench because the console cannot send `run_scan=true`.',
           'The DLP tab has no controls to create or edit DLP policies.',
-          'Non-admins may see MetaDefender as `Unreachable · Tier: unknown` when no cached admin probe exists.',
-          'The TLP:RED banner says lookups use the local badlist and cache, but the server returns `Blocked Tlp` without checking them.',
         ],
       },
       {
@@ -626,7 +623,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'warn',
           title: 'Behaviour to be aware of',
-          body: 'With an unset alert, the drawer shows `ASSESS` and `MEDIUM`; choosing the value already shown does nothing, so pick another value first (or use batch **Set Priority…**). The page does not listen to the live event stream: new alerts appear only after **Refresh**, a filter change or a drawer action. Removed labels, ownership changes and votes add no visible detail to the audit log. There is no STIX export control; use `GET /api/v4/intel/stix/alert/{id}`.',
+          body: 'Removed labels, ownership changes and votes add no visible detail to the history of an alert. `STIX` in the drawer exports it for threat intelligence platforms.',
         },
         bullets: [
           'Loading: no spinner; the table keeps its previous rows.',
@@ -799,12 +796,7 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'issues',
-        heading: 'States and known issues',
-        callout: {
-          tone: 'warn',
-          title: 'Facet clicks on All return nothing',
-          body: 'Clicking an `index` facet value on **All** adds `index:"<value>"` to the query. No record stores an `index` property, so the search returns no results and does not switch tabs. Use the index tabs instead.',
-        },
+        heading: 'States',
         bullets: [
           'Loading: header reads **Searching…** and the list shows **Executing query…**.',
           'No facets (every tab except All): "No facet aggregations for this query. Try filtering by index tab or Lucene field."',

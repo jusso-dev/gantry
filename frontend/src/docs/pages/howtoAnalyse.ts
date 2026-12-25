@@ -730,23 +730,6 @@ export const PAGES: DocPage[] = [
           '`POST /api/v4/cdr/protect/?policy=<name>&format=json`: run CDR (any signed-in user; API keys need `W`). The API also accepts `format=xml` or `format=binary`, `name`, a per-request policy (`policy_json` part or `X-Gantry-Policy-Json` header), the `X-File-Password` header and raw-body uploads with `X-Filename`. The console uses none of these.',
         ],
       },
-      {
-        id: 'known-issues',
-        heading: 'Known issues',
-        callout: {
-          tone: 'warn',
-          title: 'Some displayed details are wrong or missing',
-          body: 'These are defects in the current console, not configuration problems.',
-        },
-        bullets: [
-          'The drop-zone hint says "85 extensions", but the browse dialog accepts 66.',
-          '`Archive members` always shows `0 B → 0 B` in `Size (orig → clean)`, because the server does not send member sizes.',
-          '`Placeholder written: …` and the file type and size in `Rebuilt entries` never appear, because the manifest does not carry them.',
-          'Changing `Policy` keeps the old report on screen under the previous policy’s name until you run again.',
-          'Passwords over 256 characters are ignored without an error.',
-          '`Test in Clean File` on the Policies page does not pre-select the policy, although `Inspect rules` here does link to it.',
-        ],
-      },
     ],
   },
 
@@ -1063,15 +1046,6 @@ export const PAGES: DocPage[] = [
           '`POST /api/v4/submit/`: multipart (files, with a `json` params part and optional `password`) or JSON (`sha256`, `url` or `content`). Also accepts an `X-File-Password` header. Any signed-in user; API keys need `W`; 100 MiB body limit.',
         ],
       },
-      {
-        id: 'known-issues',
-        heading: 'Known issues',
-        callout: {
-          tone: 'warn',
-          title: 'Behaviour to be aware of',
-          body: 'If the service list fails to load, the panel stays on "Loading pipeline services…" with no error, and the submission is sent with an empty selection, so every enabled service runs. The classification options are fixed TLP values and do not follow the server’s marking preset.',
-        },
-      },
     ],
   },
 
@@ -1218,15 +1192,6 @@ export const PAGES: DocPage[] = [
           '`DELETE /api/v4/submission/{sid}/`: delete (administrator or the submission owner).',
           '`GET /api/v4/ws/events` (WebSocket, opened by the app shell): live reload trigger.',
         ],
-      },
-      {
-        id: 'known-issues',
-        heading: 'Known issues',
-        callout: {
-          tone: 'warn',
-          title: 'The verdict filter only filters the current page',
-          body: 'Verdict buttons filter the 20 rows already loaded, so a page can show fewer rows, or none, while other pages still contain matches. Use a field query such as `max_score:>=500` in the search field instead. The `Delete submission` button is shown to users who cannot delete.',
-        },
       },
     ],
   },
@@ -1652,7 +1617,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'warn',
           title: 'Display limits',
-          body: 'Only the first 14 heuristics are shown in the detection summary, with no way to see more. `Badlist` and `Safelist` are shown only to administrators. The inspector’s verdict badge sums service scores and can differ from the file’s score in the tree. The progress bar does not show real progress.',
+          body: '`Badlist` and `Safelist` are shown only to administrators. The inspector’s verdict badge sums service scores and can differ from the file’s score in the tree. The progress bar does not show real progress.',
         },
       },
     ],

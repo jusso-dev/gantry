@@ -280,10 +280,12 @@ function buildSummaryFromFull(full: SubmissionFull | null): ExtractedSummary {
 }
 
 const DEFAULT_VISIBLE_IOCS = 14;
+const DEFAULT_VISIBLE_HEURISTICS = 14;
 
 function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
   const { isHighlighted, toggleHighlight, clearHighlights, hasHighlights } = useHighlight();
   const [showAllTags, setShowAllTags] = useState(false);
+  const [showAllHeuristics, setShowAllHeuristics] = useState(false);
 
   if (
     summary.attacks.length === 0 &&
@@ -364,7 +366,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
               Heuristics
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
-              {summary.heuristics.slice(0, 14).map((h) => {
+              {summary.heuristics.slice(0, showAllHeuristics ? undefined : DEFAULT_VISIBLE_HEURISTICS).map((h) => {
                 const key = `heuristic__${h.id}`;
                 const active = isHighlighted(key);
                 const vStyle = VERDICT_STYLE[scoreToVerdict(h.score)];
@@ -398,6 +400,15 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
                   </button>
                 );
               })}
+              {summary.heuristics.length > DEFAULT_VISIBLE_HEURISTICS && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllHeuristics((shown) => !shown)}
+                  className="g-btn-ghost h-6 px-2 text-[11px] text-[var(--color-accent)]"
+                >
+                  {showAllHeuristics ? 'Show fewer' : `Show all ${summary.heuristics.length}`}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -725,14 +736,25 @@ export function SubmissionDetailPage() {
                 <Download className="w-3.5 h-3.5" />
                 Ontology
               </button>
-              <button
-                type="button"
-                onClick={() => setDeleteOpen(true)}
-                className="g-btn-danger h-8 px-2.5 text-xs"
+              <a
+                href={`/api/v4/intel/stix/submission/${encodeURIComponent(sub.sid)}`}
+                download={`gantry-${sub.sid}.stix.json`}
+                className="g-btn-secondary h-8 px-2.5 text-xs"
+                title="For threat intelligence platforms (STIX 2.1)"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete
-              </button>
+                <Download className="w-3.5 h-3.5" />
+                STIX
+              </a>
+              {(isAdmin || sub.params?.submitter === user?.username) && (
+                <button
+                  type="button"
+                  onClick={() => setDeleteOpen(true)}
+                  className="g-btn-danger h-8 px-2.5 text-xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete
+                </button>
+              )}
             </div>
           </div>
 

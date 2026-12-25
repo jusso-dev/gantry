@@ -390,7 +390,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Transfers: quarantine, submit & shares',
     summary:
-      'Every control on the Quarantine, Policies & submit and External shares tabs of the Transfers page (`/transfers`), with defaults, validation, user flows, states and known issues. The Folders & identity tab has its own page.',
+      'Every control on the Quarantine, Policies & submit and External shares tabs of the Transfers page (`/transfers`), with defaults, validation, user flows and states. The Folders & identity tab has its own page.',
     primaryAction: { label: 'Open Transfers', to: '/transfers' },
     sections: [
       {
@@ -932,21 +932,6 @@ export const PAGES: DocPage[] = [
         ],
       },
       {
-        id: 'known-issues',
-        heading: 'Known issues',
-        callout: {
-          tone: 'warn',
-          title: 'Current behaviour that differs from the labels',
-          body: 'These are defects in the current code, documented so you are not surprised by them.',
-        },
-        bullets: [
-          'The Urgent override checkbox is only shown to administrators.',
-          'A partial-quorum approval shows "approved and released" although the item stays `pending_review` until enough distinct approvers approve. The page does not show the approval count.',
-          'The Callback URL placeholder uses a `.internal` host, which the server always rejects.',
-          'See the Folders & identity page for TOTP, watched-folder and identity-provider issues.',
-        ],
-      },
-      {
         id: 'api',
         heading: 'Related API endpoints',
         table: {
@@ -988,7 +973,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Transfers: folders & identity',
     summary:
-      'Every control on the Folders & identity tab of Transfers: TOTP two-factor authentication, watched-folder connectors, and single sign-on, with flows, states and known issues.',
+      'Every control on the Folders & identity tab of Transfers: TOTP two-factor authentication, watched-folder connectors, and single sign-on, with flows and states.',
     primaryAction: { label: 'Open Transfers', to: '/transfers' },
     sections: [
       {
@@ -1249,20 +1234,6 @@ export const PAGES: DocPage[] = [
             title: 'Try it',
             body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log, under `auth.oidc.authorize` if the provider’s page never opened and `auth.oidc.callback` if it did.',
           },
-        ],
-      },
-      {
-        id: 'known-issues',
-        heading: 'Known issues',
-        callout: {
-          tone: 'warn',
-          title: 'Defects in the current code',
-          body: 'Plan around these until they are fixed.',
-        },
-        bullets: [
-          'Editing a connector drops fields the form does not show (`mft_config`, `retention_days`, `retention_purpose`) and rewrites any kind other than `scheduled_pull` (for example `sftp`, `s3`) to `watched_folder`.',
-          'No automatic connector polling was found; sweeps run only via Sweep now or the API.',
-          'Upper-case connector or provider IDs created through the API are lower-cased on save, creating a new record instead of updating the original.',
         ],
       },
       {

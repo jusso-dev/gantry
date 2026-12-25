@@ -1101,6 +1101,11 @@ pub struct ArchiveMemberReport {
     pub outcome: CdrOutcome,
     pub sanitised_count: usize,
     pub issue_count: usize,
+    #[serde(default)]
+    pub original_size: usize,
+    /// 0 if the member was removed.
+    #[serde(default)]
+    pub sanitized_size: usize,
 }
 
 /// Single entry inside an archive rebuild `manifest.json`.

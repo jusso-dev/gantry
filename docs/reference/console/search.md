@@ -47,7 +47,7 @@ At most 40 results are shown. There is no paging and no sort control.
 
 Only the **All** tab returns facets from the server: a facet named `index` with the number of matches in each index. Each facet shows up to 8 values with counts. Other tabs show "No facet aggregations for this query. Try filtering by index tab or Lucene field."
 
-Clicking a facet value adds `<facet>:"<value>"` to the query (joined with `AND`) and runs it. On **All**, clicking `index` → `alert` produces `index:"alert"`. `index` is not a column in any index, so the clause compiles to a substring test on the stored JSON property `$.index` (`query.rs:855`). No stored record type has that property, so a facet click on **All** returns no results and does not switch index. Use the index tabs instead.
+Clicking a value of the `index` facet opens that index. Clicking a value of another facet adds `<facet>:"<value>"` to the query (joined with `AND`) and runs it.
 
 ## Controls reference
 

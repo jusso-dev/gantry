@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Ban,
   CheckCircle2,
@@ -271,18 +271,6 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
                         <span className="font-medium text-[var(--color-ink)] truncate" title={name}>
                           {name}
                         </span>
-                        <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--color-muted)]">
-                          {entry.file_type && <span>{entry.file_type}</span>}
-                          {typeof entry.sanitized_size === 'number' ? (
-                            <span className="tabular-nums">
-                              {bytesToSize(entry.sanitized_size)}
-                            </span>
-                          ) : typeof entry.size === 'number' ? (
-                            <span className="tabular-nums">
-                              {bytesToSize(entry.size)}
-                            </span>
-                          ) : null}
-                        </div>
                       </div>
                       {renamed && orig && (
                         <div className="flex items-center gap-1.5 text-[11px] text-[var(--verdict-suspicious)]">
@@ -339,11 +327,6 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
                       {entry.reason && (
                         <div className="text-[11px] text-[var(--color-ink-2)] leading-snug">
                           {entry.reason}
-                        </div>
-                      )}
-                      {entry.placeholder && (
-                        <div className="text-[11px] text-[var(--color-muted)]">
-                          Placeholder written: <span className="font-medium text-[var(--color-ink-2)]">{entry.placeholder}</span>
                         </div>
                       )}
                     </li>
@@ -415,11 +398,6 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
                       />
                       {meta.label}
                     </span>
-                    {m.action_taken && (
-                      <span className="ml-2 text-[11px] text-[var(--color-muted)]">
-                        {m.action_taken}
-                      </span>
-                    )}
                   </td>
                   <td className="px-4 py-2.5 text-right text-[11px] tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                     {bytesToSize(m.original_size)} → {bytesToSize(m.sanitized_size)}
@@ -448,7 +426,8 @@ export function CleanFilePage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [policies, setPolicies] = useState<CdrPolicy[]>([]);
-  const [selectedPolicy, setSelectedPolicy] = useState('default');
+  const [searchParams] = useSearchParams();
+  const [selectedPolicy, setSelectedPolicy] = useState(searchParams.get('policy') || 'default');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [filePassword, setFilePassword] = useState('');
@@ -465,14 +444,12 @@ export function CleanFilePage() {
       const list = normalizePolicyList(raw);
       if (list.length > 0) {
         setPolicies(list);
-        if (!list.some((p) => p.name === selectedPolicy)) {
-          setSelectedPolicy(list[0].name);
-        }
+        setSelectedPolicy((name) => (list.some((p) => p.name === name) ? name : list[0].name));
       }
     } catch {
       // Fallback policy names remain usable if policy list endpoint is temporarily unavailable
     }
-  }, [selectedPolicy]);
+  }, []);
 
   useEffect(() => {
     void loadPolicies();
@@ -637,7 +614,11 @@ export function CleanFilePage() {
             <select
               id="cdr-policy-select"
               value={selectedPolicy}
-              onChange={(e) => setSelectedPolicy(e.target.value)}
+              onChange={(e) => {
+                setSelectedPolicy(e.target.value);
+                // The report on the page is about the other policy.
+                setResponse(null);
+              }}
               className="g-input h-8 w-auto min-w-[160px] text-xs font-medium"
             >
               {policyNames.map((name) => (
@@ -714,7 +695,7 @@ export function CleanFilePage() {
                   Drop a file here, or click to browse
                 </p>
                 <p className="text-xs text-[var(--color-muted)]">
-                  PDF, Office, Visio, OLE2, EPUB, HTML/SVG, images, and ZIP/7z/TAR archives (85 extensions).
+                  PDF, Office, Visio, OLE2, EPUB, HTML/SVG, email, images, and ZIP/7z/TAR archives.
                 </p>
               </div>
             )}

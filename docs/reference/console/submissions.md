@@ -34,7 +34,7 @@ Click a row to open `/submission/<sid>`.
 | **Classification** | Classification badge |
 | **State** | **Analyzing**, **Error**, **Completed**, or **Completed (<n> err)** |
 | **Submitted** | Relative time; hover for the full timestamp |
-| **Actions** | **Resubmit** (circular-arrow icon) and **Delete submission** (bin icon) |
+| **Actions** | **Resubmit** (circular-arrow icon) and **Delete submission** (bin icon; only on your own submissions, or for administrators) |
 
 Order: newest first (server default `created DESC`). The page has no sort controls.
 
@@ -49,7 +49,7 @@ Order: newest first (server default `created DESC`). The page has no sort contro
 | **Refresh** | button | — | Failure: toast with the message or `Failed to load submissions` | Reloads the current page. |
 | **Submit file** | link | — | — | `/submit` |
 | Search field | text + **Enter** | empty (`*`) | Bad Lucene syntax: error toast (e.g. `unexpected token at position …`). Queries over 4096 bytes or 256 tokens are rejected. | Goes back to page 1 and calls `GET /api/v4/submission/?query=<text>&offset=0&rows=20`. A plain word matches anywhere in the stored submission record. Field queries use the submission index fields (see [search.md](search.md#searchable-fields)). |
-| Verdict filter | button group | **All** | — | **Filters only the 20 rows already loaded, in the browser.** **Malicious** includes Critical. The total and page count do not change, so a page can show fewer than 20 rows, or none, while other pages still contain matches. To filter the whole list, type a field query such as `max_score:>=500`. |
+| Verdict filter | button group | **All** | — | Asks the server for submissions with that verdict, together with the text of the search field. **Malicious** includes highly malicious. |
 | Row | click | — | — | `/submission/<sid>` |
 | **Resubmit** | icon button | — | Errors as toast (see flow) | `POST /api/v4/submission/<sid>/resubmit/` |
 | **Delete submission** | icon button | — | — | Opens the delete confirmation. |

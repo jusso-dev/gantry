@@ -9,6 +9,7 @@ import { useToast } from '../context/ToastContext';
 import type { VerdictDistributionData } from '../components/Charts';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
+import { useLiveReload } from '../hooks/useLiveReload';
 
 const VERDICT_TIERS: Array<{ key: VerdictKey; label: string; colorVar: string }> = [
   { key: 'highly_malicious', label: 'Critical', colorVar: 'var(--verdict-critical)' },
@@ -53,14 +54,7 @@ export function DashboardPage() {
     void loadAll();
   }, [loadAll]);
 
-  // Live WebSocket refresh from Layout's global stream
-  useEffect(() => {
-    const handler = () => {
-      void loadAll();
-    };
-    window.addEventListener('gantry:ws-event', handler);
-    return () => window.removeEventListener('gantry:ws-event', handler);
-  }, [loadAll]);
+  useLiveReload('any', loadAll);
 
   const verdictDistribution = useMemo<VerdictDistributionData>(() => {
     const dist: VerdictDistributionData = {

@@ -1501,7 +1501,7 @@ curl -sS -X POST "$GANTRY/api/v4/submit" \
 | `cdr` | bool | no | false | Must be `true` or `false`; anything else gives a plain-text 400 from the query extractor. |
 | `timeout_secs` | u64 | no | 30 | Takes precedence over `timeout`. Clamped to 1..=300. |
 | `timeout` | u64 | no | 30 | |
-| `name` | string | no | — | Filename. |
+| `name` or `filename` | string | no | — | Filename. |
 | `classification` | string | no | the caller's default marking | See [submit](#post-apiv4submit). |
 | `profile` | string | no | — | Gatekeeper profile name; lower-cased. |
 

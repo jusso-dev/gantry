@@ -1062,6 +1062,8 @@ pub(crate) fn protect_archive(
                         outcome: CdrOutcome::Sanitised,
                         sanitised_count: 1,
                         issue_count: 0,
+                        original_size: member_bytes.len(),
+                        sanitized_size: 0,
                     });
                     if policy.archive.write_placeholders {
                         let ph_name = dedup_archive_path(
@@ -1137,6 +1139,8 @@ pub(crate) fn protect_archive(
                         outcome: CdrOutcome::Disallowed,
                         sanitised_count: 0,
                         issue_count: 1,
+                        original_size: member_bytes.len(),
+                        sanitized_size: 0,
                     });
                     match policy.archive.on_disallowed_member {
                         PolicyAction::Disallow => {
@@ -1260,6 +1264,8 @@ pub(crate) fn protect_archive(
                         outcome: CdrOutcome::Clean,
                         sanitised_count: 0,
                         issue_count: 0,
+                        original_size: member_bytes.len(),
+                        sanitized_size: member_bytes.len(),
                     });
                     let out_name = dedup_archive_path(&effective_name, &seen_output_lower);
                     seen_output_lower.insert(out_name.to_ascii_lowercase());
@@ -1307,6 +1313,8 @@ pub(crate) fn protect_archive(
             outcome: child_report.outcome,
             sanitised_count: child_report.sanitisation_items.len(),
             issue_count: child_report.issue_items.len(),
+            original_size: child_report.original_size,
+            sanitized_size: child_report.sanitized_size,
         });
 
         for nested in child_report.archive_members {
@@ -1317,6 +1325,8 @@ pub(crate) fn protect_archive(
                 outcome: nested.outcome,
                 sanitised_count: nested.sanitised_count,
                 issue_count: nested.issue_count,
+                original_size: nested.original_size,
+                sanitized_size: nested.sanitized_size,
             });
         }
 
@@ -2409,6 +2419,8 @@ pub(crate) fn protect_tar_archive(
                         engine: "tar-archive-cdr".to_string(),
                         sanitised_count: 0,
                         issue_count: 1,
+                        original_size: 0,
+                        sanitized_size: 0,
                     });
                 }
                 continue;
@@ -2629,6 +2641,8 @@ pub(crate) fn protect_tar_archive(
                     engine: "tar-archive-cdr".to_string(),
                     sanitised_count: 0,
                     issue_count: 1,
+                    original_size: member_bytes.len(),
+                    sanitized_size: 0,
                 });
                 continue;
             }
@@ -2684,12 +2698,15 @@ pub(crate) fn protect_tar_archive(
                     engine: child_report.engine,
                     sanitised_count: child_report.sanitisation_items.len(),
                     issue_count: child_report.issue_items.len(),
+                    original_size: child_report.original_size,
+                    sanitized_size: child_report.sanitized_size,
                 });
             }
             (CdrOutcome::Unsupported, _)
                 if is_safe_plain_text_member(&ident.file_type, &target_path, &member_bytes) =>
             {
                 seen_output_lower.insert(target_path.to_ascii_lowercase());
+                let size = member_bytes.len();
                 rebuilt_entries.push((target_path.clone(), member_bytes));
                 manifest.rebuilt.push(ArchiveManifestEntry {
                     filename: target_path.clone(),
@@ -2704,6 +2721,8 @@ pub(crate) fn protect_tar_archive(
                     engine: "tar-archive-cdr".to_string(),
                     sanitised_count: 0,
                     issue_count: 0,
+                    original_size: size,
+                    sanitized_size: size,
                 });
             }
             (outcome, _) => {
@@ -2757,6 +2776,8 @@ pub(crate) fn protect_tar_archive(
                         engine: child_report.engine,
                         sanitised_count: child_report.sanitisation_items.len(),
                         issue_count: child_report.issue_items.len().max(1),
+                        original_size: member_bytes.len(),
+                        sanitized_size: 0,
                     });
                 }
             }

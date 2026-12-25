@@ -224,12 +224,7 @@ Every server preset uses the same `sys` limits (`SysPolicyLimits::default()`). T
 
 ### Number-field behaviour
 
-All numeric inputs clamp **on every keystroke** (`Math.max(min, Math.min(max, Number(value) || min))`):
-
-- Clearing a field snaps it straight back to its minimum.
-- Typing a value that is briefly below the minimum while you type (for example the first digit of `500` in `Max Objects`) is replaced by the minimum.
-
-To enter a value, select the existing number and overtype it, or use the spinner arrows. The browser's `min` and `max` attributes never produce a validation message here, because the value is always already clamped.
+A number that is out of range is corrected when you leave the field.
 
 ### `Create Custom CDR Policy` modal
 
@@ -361,8 +356,7 @@ This is the same as flow 2, except the header shows `Custom Policy` and the seco
 | State | What the user sees |
 | --- | --- |
 | Loading | The rail shows a spinner and `Loading policies…`. The workspace is empty until a draft is set. |
-| Server returns an empty list | The page substitutes three **client-side** presets (`default`, `strict`, `permissive`) from `createDefaultPolicy` in `PoliciesPage.tsx`. The server normally seeds the built-ins at start-up, so this should be rare. |
-| List request fails | The same client-side presets are shown, plus a red toast with the error or `Failed to load CDR policies from server`. Their values differ from the server presets; see Known issues. |
+| List request fails | `The policies could not be loaded: …` and **Try again**. Nothing can be edited until they are loaded. |
 | Non-administrator | Read-only banner. `New Policy`, `Save Policy`, `Reset to Defaults` and `Delete` are hidden. Every input, toggle, select and segmented button is disabled. |
 | Unsaved edits | `Unsaved Changes` badge. Nothing warns before switching policy or leaving the page. |
 | Toasts | They disappear after 4.5 seconds and can be dismissed. |
@@ -377,23 +371,6 @@ This is the same as flow 2, except the header shows `Custom Policy` and the seco
 - **Clamping:** numeric values are silently clamped to the backend ranges in the tables above. Out-of-range values are clamped, not rejected (apart from `max_expansion_ratio` below 1, which is rejected).
 - **`schema_version`:** at least 1.
 - **Response:** the stored policy, plus the compatibility aliases `builtin`, `images`, `ooxml.dde`, `archive.recursive` and `archive.executables`.
-
-### Known issues observed in the code
-
-1. **The client-side fallback presets do not match the server presets.** For example:
-   - The fallback `strict` sets `sys.max_input_bytes` to 25 MiB, `max_files` to 100 and `field_codes` to Disallow.
-   - The server `strict` uses 100 MiB, 64 and Sanitise.
-   - The fallback `default` uses `max_files` 256 and `max_stream_bytes` 64 MiB; the server uses 64 and 50 MiB.
-
-   See `PoliciesPage.tsx:249-442` and `crates/gantry-models/src/cdr.rs:880-1025`. If the list request fails and an administrator clicks `Save Policy`, the fallback values are written over the stored policy.
-2. `normalizePolicy` fills fields missing from a server response with those same fallback values (`PoliciesPage.tsx:464-509`), not the server defaults.
-3. The UI's number ranges are narrower than the backend's:
-   - `Max Nested Archives`: UI maximum 256, backend 1000.
-   - `Max Objects`: UI 100–2,000,000, backend 10–5,000,000.
-   - `Max Expansion Ratio`: UI minimum 2, backend 1.
-
-   A policy stored outside the UI range through the API is shown clamped once someone edits it (`PoliciesPage.tsx:1430, 1655-1656, 1678`).
-6. The keystroke clamping on number fields makes some values hard to type (`PoliciesPage.tsx:1340, 1372, 1400, 1437, 1615, 1637, 1660, 1683, 1706`).
 
 ## Related API endpoints
 

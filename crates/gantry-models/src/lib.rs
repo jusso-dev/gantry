@@ -336,6 +336,8 @@ mod tests {
                 outcome: CdrOutcome::Sanitised,
                 sanitised_count: 1,
                 issue_count: 0,
+                original_size: 10,
+                sanitized_size: 9,
             }],
             archive_manifest: Some(ArchiveManifest {
                 rebuilt: vec![ArchiveManifestEntry {

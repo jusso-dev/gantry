@@ -11,24 +11,24 @@ import {
 } from 'lucide-react';
 import { submissionApi } from '../api/client';
 import type { Submission } from '../api/types';
-import { scoreToVerdict } from '../lib/verdict';
 import { deletedMessage, formatRelativeTime, formatTimestamp } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { ConfirmModal } from '../components/Modal';
 import { ScorePill, SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
+import { useLiveReload } from '../hooks/useLiveReload';
 
 type VerdictFilter = 'all' | 'malicious' | 'suspicious' | 'info' | 'safe';
 
 const PAGE_SIZE = 20;
 
-const VERDICT_FILTERS: Array<{ id: VerdictFilter; label: string }> = [
+const VERDICT_FILTERS: Array<{ id: VerdictFilter; label: string; clause?: string }> = [
   { id: 'all', label: 'All' },
-  { id: 'malicious', label: 'Malicious' },
-  { id: 'suspicious', label: 'Suspicious' },
-  { id: 'info', label: 'Info' },
-  { id: 'safe', label: 'Safe' },
+  { id: 'malicious', label: 'Malicious', clause: 'max_score:>=500' },
+  { id: 'suspicious', label: 'Suspicious', clause: 'max_score:[100 TO 499]' },
+  { id: 'info', label: 'Info', clause: 'max_score:[0 TO 99]' },
+  { id: 'safe', label: 'Safe', clause: 'max_score:<0' },
 ];
 
 export function SubmissionsPage() {
@@ -49,9 +49,11 @@ export function SubmissionsPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    const clause = VERDICT_FILTERS.find((f) => f.id === verdictFilter)?.clause;
+    const query = [activeQuery && `(${activeQuery})`, clause].filter(Boolean).join(' AND ');
     try {
       const res = await submissionApi.list({
-        query: activeQuery || undefined,
+        query: query || undefined,
         offset,
         rows: PAGE_SIZE,
       });
@@ -62,24 +64,13 @@ export function SubmissionsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeQuery, offset, toast]);
+  }, [activeQuery, verdictFilter, offset, toast]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  useEffect(() => {
-    const onWs = () => void load();
-    window.addEventListener('gantry:ws-event', onWs);
-    return () => window.removeEventListener('gantry:ws-event', onWs);
-  }, [load]);
-
-  const filteredItems = items.filter((sub) => {
-    if (verdictFilter === 'all') return true;
-    const v = scoreToVerdict(sub.max_score ?? 0);
-    if (verdictFilter === 'malicious') return v === 'malicious' || v === 'highly_malicious';
-    return v === verdictFilter;
-  });
+  useLiveReload('submission', load);
 
   const handleResubmit = async (e: React.MouseEvent, sid: string) => {
     e.stopPropagation();
@@ -175,7 +166,11 @@ export function SubmissionsPage() {
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setVerdictFilter(opt.id)}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setOffset(0);
+                    setVerdictFilter(opt.id);
+                  }}
                   className={`px-2.5 py-1 rounded-[3px] text-xs font-medium whitespace-nowrap transition-[background-color,color] ${
                     active
                       ? 'bg-[var(--color-paper-3)] text-[var(--color-ink)]'
@@ -204,7 +199,7 @@ export function SubmissionsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
-              {filteredItems.map((sub) => (
+              {items.map((sub) => (
                 <tr
                   key={sub.sid}
                   onClick={() => navigate(`/submission/${sub.sid}`)}
@@ -255,20 +250,22 @@ export function SubmissionsPage() {
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={(e) => handleDeleteClick(e, sub.sid)}
-                        title="Delete submission"
-                        aria-label={`Delete ${sub.sid}`}
-                        className="g-btn-ghost h-7 w-7 px-0 hover:text-[var(--verdict-critical)]"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {(isAdmin || sub.params?.submitter === user?.username) && (
+                        <button
+                          type="button"
+                          onClick={(e) => handleDeleteClick(e, sub.sid)}
+                          title="Delete submission"
+                          aria-label={`Delete ${sub.sid}`}
+                          className="g-btn-ghost h-7 w-7 px-0 hover:text-[var(--verdict-critical)]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
               ))}
-              {!loading && filteredItems.length === 0 && (
+              {!loading && items.length === 0 && (
                 <tr>
                   <td
                     colSpan={8}

@@ -22,6 +22,8 @@ async fn a_file_without_a_marking_gets_the_default_of_whoever_sent_it() {
     let (status, text) = server.call(&boss, "post", "/api/v4/ingest", &file).await;
     assert_eq!(status, 200, "{text}");
     assert_eq!(reply(&text)["classification"], "TLP:RED");
+    // Transfers and the Gatekeeper call it `filename`, so that has to work here too.
+    assert_eq!(reply(&text)["file"]["name"], "a.txt");
     let snippet = json!({ "content": "aGVsbG8=", "name": "a.txt" });
     let (status, text) = server.call(&boss, "post", "/api/v4/submit", &snippet).await;
     assert_eq!(status, 200, "{text}");

@@ -999,6 +999,8 @@ pub(crate) fn protect_7z_archive(
                     outcome: CdrOutcome::Sanitised,
                     sanitised_count: 1,
                     issue_count: 0,
+                    original_size: member_bytes.len(),
+                    sanitized_size: 0,
                 });
                 manifest.failed.push(ArchiveManifestEntry {
                     filename: effective_name,
@@ -1027,6 +1029,8 @@ pub(crate) fn protect_7z_archive(
             outcome: sub_rep.outcome,
             sanitised_count: sub_rep.sanitisation_items.len(),
             issue_count: sub_rep.issue_items.len(),
+            original_size: sub_rep.original_size,
+            sanitized_size: sub_rep.sanitized_size,
         });
 
         match sub_rep.outcome {

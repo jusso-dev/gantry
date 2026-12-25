@@ -63,8 +63,8 @@ Title **Delete Triage Workflow**, message "Permanently delete workflow `<name>`?
 | **Workflow Name** | text | Empty. Placeholder `Auto-escalate Ransomware` | Blank: toast "Workflow name and query are required." Server: `Workflow 'name' is required`. | `name` (trimmed) |
 | **Match Query (Lucene)** | text | `score:>=500`. Placeholder `score:>=800 AND yara:ransom*` | Blank: same toast. The server checks the syntax against the **alert** index; errors such as `unexpected token at position …` appear as a toast. | `query` (trimmed). See [search.md](search.md#searchable-fields) (Alerts row). Other paths fall back to the stored alert JSON, e.g. `al.yara:*`. The placeholder field `yara:` is not an alert field. |
 | **Labels to Apply (comma-separated)** | text | `TRIAGED`. Placeholder `RANSOMWARE, ESCALATED` | — | `labels`: split on commas, trimmed, **converted to upper case**, blanks removed. An empty field sends `[]`, which on edit removes every label. |
-| **Set Priority** | select | Create: `HIGH`. Options: **No change** (`""`), `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | — | `priority`. **No change** sends `null`. |
-| **Set Status** | select | Create: `MALICIOUS`. Options: **No change** (`""`), `ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS` | — | `status`. **No change** sends `null`. |
+| **Set Priority** | select | Create: `HIGH`. Options: **No change** (`""`), `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | — | `priority`. **No change** clears it. |
+| **Set Status** | select | Create: `MALICIOUS`. Options: **No change** (`""`), `ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS` | — | `status`. **No change** clears it. |
 | **Workflow enabled for incoming alerts** | checkbox | ticked | — | `enabled` |
 | **Save workflow** | button | — | Admin rights removed after the page loaded: `Administrator privileges required`. Create with an existing ID: `Workflow '<id>' already exists` (the page never sends an ID). | Create: `POST /api/v4/workflow/`; the server assigns `wf-<uuid>` and records you as creator. Edit: `PUT /api/v4/workflow/<id>/`. |
 | **Cancel** | button | — | — | Closes without saving. |
@@ -73,7 +73,6 @@ Create defaults: a new workflow pre-fills `score:>=500`, label `TRIAGED`, priori
 
 Editing caveats:
 
-- On edit, choosing **No change** sends `null`. The server reads that as "not supplied" and **keeps the old priority or status** (`routes/workflow.rs:227-232`). So the console cannot clear a priority or status once set. Delete and recreate the workflow, or call the API with an empty string.
 - The page never sends `classification`. New workflows get the system's unrestricted marking; edits keep the existing one.
 - If an admin edits a workflow created by someone whose clearance the editor does not cover, the editor becomes its creator (`routes/workflow.rs:186-199`).
 
