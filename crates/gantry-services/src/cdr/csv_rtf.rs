@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 
+use super::calendar_text::strip_ansi_and_invisible;
 use super::text_encoding::{decode_utf16_strict, detect_bomless_utf16};
 use super::{is_timed_out, make_item, protect_bytes_with_depth, sha256_hex, ReportCollector};
 
@@ -565,13 +566,23 @@ pub(crate) fn protect_csv(
 
     // Decoding can reveal another kind of file, so what comes out gets every check that a new file
     // does. It has no NUL bytes left, so it is not decoded a second time.
-    let decoded = decode_csv_input(bytes).and_then(|decoded| {
-        let (text, _, encoding_changed, nul_stripped) = &decoded;
-        if text.is_empty() || !(*encoding_changed || *nul_stripped > 0) {
+    let mut unseen = 0;
+    let decoded = decode_csv_input(bytes).and_then(|mut decoded| {
+        // A terminal acts on some characters, and others hide text or change its order.
+        let (clean, bidi, invisible, control) = strip_ansi_and_invisible(&decoded.0);
+        unseen = bidi + invisible + control;
+        let before = std::mem::replace(&mut decoded.0, clean);
+        // The check of text that was only decoded strips it too.
+        let new_text = match &decoded {
+            (_, _, encoding_changed, nuls) if *encoding_changed || *nuls > 0 => &before,
+            (clean, ..) if unseen > 0 => clean,
+            _ => return Ok(decoded),
+        };
+        if new_text.is_empty() {
             return Ok(decoded);
         }
         let (report, _) = protect_bytes_with_depth(
-            text.as_bytes(),
+            new_text.as_bytes(),
             file_type,
             filename,
             policy,
@@ -637,6 +648,21 @@ pub(crate) fn protect_csv(
             safe_name,
             format!("Stripped {nul_stripped} embedded NUL byte(s) from CSV input"),
             "medium",
+        );
+    }
+
+    if unseen > 0 {
+        let _ = collector.apply_count(
+            PolicyAction::Sanitise,
+            6005,
+            "CSV-CTRL-BIDI",
+            "csv.control_chars",
+            safe_name,
+            format!(
+                "Stripped {unseen} terminal escape, direction, or invisible character(s) from CSV"
+            ),
+            "high",
+            unseen,
         );
     }
 

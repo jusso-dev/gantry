@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **Terminal codes are taken out of tables too.** A CSV file kept the characters that make a terminal clear its screen, rename its window, or hide text from whoever looks at the file there. Text files lost them already. So do characters that change the direction of text or that nobody sees, now also in text files with HTML tags in them.
+- **XML with characters that XML does not allow is refused,** like other broken XML. It was delivered, although programs that keep to the standard cannot read it.
 - **The token of an Azure managed identity is only sent to Azure Blob Storage.** A connector with a mistyped address sent it to whoever was there.
 - **Words split by newer kinds of invisible characters are recognised.** Tag characters, further variation selectors, and fillers in the middle of `PROTECTED` or of a card number hid it from the checks. A marking that is spelled entirely with invisible characters is found as well.
 - **Sensitive data in Word files, PDFs, and older Office files is found if it is split by invisible characters or written in other letters,** such as wide digits. This was only so for text files and web pages.
@@ -131,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **A broken terminal code no longer takes the rest of a text file with it.** Cleaning deleted everything after one that has no end.
 - **RTF files in other languages are read right.** Cyrillic, Greek, Chinese, and other letters that such a file writes as numbers came out as wrong ones, so a rule or a marking in that language never matched. The same goes for text files in Windows-1252.
 - **The Signatures page counts matches.** The **Hits** column always said 0.
 - **S3 and Azure objects whose names start with a slash can be pulled.** Connectors asked for the name without it, which is another object. "Folders" with something in them are not passed over any more.

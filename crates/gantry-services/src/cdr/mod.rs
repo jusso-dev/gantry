@@ -2021,17 +2021,37 @@ fn clean_with_matching_engine(
         } else {
             "extension / metadata"
         };
-        return html_svg::protect_html_svg(
-            bytes,
-            file_type,
-            filename,
-            &safe_name,
-            &original_sha256,
-            false,
-            det_method,
-            policy,
-            started,
-        );
+        let as_page = |bytes: &[u8]| {
+            html_svg::protect_html_svg(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                false,
+                det_method,
+                policy,
+                started,
+            )
+        };
+        // Text with a tag in it still opens as text. What is cut out can join up into a tag, so this
+        // comes first.
+        if !is_web_page && file_name::is_plain_text(&lower_name, false) {
+            let (first, text) = calendar_text::protect_plain_text(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+            );
+            if let Some(text) = text.filter(|_| first.outcome == CdrOutcome::Sanitised) {
+                let (report, out) = as_page(&text);
+                return (after(first, report), out);
+            }
+        }
+        return as_page(bytes);
     }
 
     if suits_name("xml-cdr", "")

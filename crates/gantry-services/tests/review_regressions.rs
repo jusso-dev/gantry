@@ -329,3 +329,51 @@ fn empty_archive_members_are_kept_and_odd_input_does_not_panic() {
         CdrOutcome::Disallowed
     );
 }
+
+#[test]
+fn a_terminal_gets_no_codes_from_text_tables_or_xml() {
+    const CODES: &str =
+        "\u{1b}]0;owned\u{7}\u{1b}[2J\u{1b}[31mred\u{1b}[0m \u{202e}abc\u{202c} z\u{200b}z\u{c}";
+    for (name, before, after) in [
+        ("a.txt", "x ", " y\n"),
+        ("a.csv", "name,note\r\nx,", "\r\n"),
+        ("a.tsv", "name\tnote\r\nx\t", "\r\n"),
+        // It looks like a page, but its name still opens it as text.
+        ("a.log", "<body>", "</body>\n"),
+        ("b.txt", "<script>x</script>", "<b>y</b>\n"),
+    ] {
+        let out = text(name, &format!("{before}{CODES}{after}"));
+        assert!(out.contains("red abc zz"), "{name} -> {out:?}");
+        assert!(!out.contains("owned") && !out.contains("[2J"), "{name}");
+        assert_eq!(cdr(name, out.as_bytes()).0, CdrOutcome::Clean, "{name}");
+    }
+    // The standard forbids them, so no program that keeps to it can read such a file.
+    for bad in ["a\u{1b}[2Jb", "a&#27;[2Jb"] {
+        let page = format!("<?xml version=\"1.0\"?><a b=\"{bad}\">x</a>");
+        assert_eq!(cdr("a.xml", page.as_bytes()).0, CdrOutcome::Disallowed);
+        let page = format!("<?xml version=\"1.0\"?><a>{bad}</a>");
+        assert_eq!(cdr("a.xml", page.as_bytes()).0, CdrOutcome::Disallowed);
+    }
+    let tabs = cdr("a.xml", b"<a b=\"1\">x\ty\nz</a>");
+    assert_ne!(tabs.0, CdrOutcome::Disallowed);
+}
+
+#[test]
+fn what_a_control_character_hides_in_a_table_is_found() {
+    // Without the character, this is a formula, and the other is a script.
+    let out = text("a.csv", "a,b\r\n1,\u{1b}=cmd|' /C calc'!A0\r\n");
+    assert!(!out.contains(",=cmd"), "{out:?}");
+    let page = "a,b\r\n1,<scr\u{1}ipt>alert(1)</script>\r\n";
+    assert_eq!(cdr("a.csv", page.as_bytes()).0, CdrOutcome::Disallowed);
+}
+
+#[test]
+fn a_terminal_code_without_an_end_takes_nothing_with_it() {
+    for name in ["a.txt", "a.csv"] {
+        let out = text(
+            name,
+            "one,two\n1,\u{1b}]0;title\n3,\u{1b}[31\n5,\u{1b}\n7,8\n",
+        );
+        assert_eq!(out, "one,two\n1,0;title\n3,\n5,\n7,8\n", "{name}");
+    }
+}

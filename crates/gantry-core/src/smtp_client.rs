@@ -59,6 +59,7 @@ pub struct MailServer {
     tls: Option<(TlsConnector, ServerName<'static>)>,
 }
 
+// TRUSTED: shows the address and whether mail is encrypted, in place of the TLS settings, which have no Debug; never called by verified directional/SSRF predicates.
 impl std::fmt::Debug for MailServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} (encrypted: {})", self.address, self.is_encrypted())

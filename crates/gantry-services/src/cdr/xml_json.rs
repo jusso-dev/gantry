@@ -528,6 +528,20 @@ pub(crate) fn protect_xml(
 
     collector.object_count = elements_seen.max(1);
 
+    let rebuilt = writer.into_inner().into_inner();
+    let is_forbidden = |b: &u8| *b < b' ' && !matches!(b, b'\t' | b'\n' | b'\r');
+    if !collector.disallowed && rebuilt.iter().any(is_forbidden) {
+        collector.record_issue(
+            6107,
+            "XML-MALFORMED",
+            "xml.structure",
+            safe_name,
+            "Malformed XML rejected fail-closed: a control character, which XML does not allow",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+    }
+
     if collector.disallowed {
         return (
             collector.into_report(
@@ -589,7 +603,6 @@ pub(crate) fn protect_xml(
     }
     let _ = pis_stripped;
 
-    let rebuilt = writer.into_inner().into_inner();
     if rebuilt.as_slice() != bytes && !collector.modified {
         collector.record_remedy(
             6112,

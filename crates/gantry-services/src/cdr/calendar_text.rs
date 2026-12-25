@@ -69,8 +69,18 @@ fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// Strip ANSI/VT100 CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and raw dangerous control chars.
-fn strip_ansi_and_invisible(input: &str) -> (String, u32, u32, u32) {
+/// Strip ANSI/VT100 CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and raw dangerous control chars. There is
+/// nothing left to strip from what comes out.
+pub(super) fn strip_ansi_and_invisible(input: &str) -> (String, u32, u32, u32) {
+    let is_kept = |c: char| {
+        !(c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+            && !is_bidi_control(c)
+            && !is_invisible_stego_char(c)
+            && !is_variation_selector(c)
+    };
+    if input.chars().all(is_kept) {
+        return (input.to_string(), 0, 0, 0);
+    }
     let mut out = String::with_capacity(input.len());
     let mut bidi_count = 0u32;
     let mut invisible_count = 0u32;
@@ -86,33 +96,32 @@ fn strip_ansi_and_invisible(input: &str) -> (String, u32, u32, u32) {
             if i < chars.len() {
                 match chars[i] {
                     '[' => {
-                        // CSI sequence: ESC [ <params> <final 0x40..=0x7E>
+                        // CSI sequence: ESC [ <params 0x20..=0x3F> <final 0x40..=0x7E>
                         i += 1;
-                        while i < chars.len() && !('@'..='~').contains(&chars[i]) {
+                        while i < chars.len() && (' '..='?').contains(&chars[i]) {
                             i += 1;
                         }
-                        if i < chars.len() {
+                        if i < chars.len() && ('@'..='~').contains(&chars[i]) {
                             i += 1;
                         }
                     }
                     ']' => {
-                        // OSC sequence: ESC ] ... (BEL or ESC \)
+                        // OSC sequence: ESC ] ... (BEL or ESC \). Without an end in its line, only
+                        // its start goes, so that it does not take the rest of the text with it.
                         i += 1;
-                        while i < chars.len() {
-                            if chars[i] == '\x07' {
-                                i += 1;
-                                break;
-                            }
-                            if chars[i] == '\x1B' && i + 1 < chars.len() && chars[i + 1] == '\\' {
-                                i += 2;
-                                break;
-                            }
-                            i += 1;
+                        let ends = |c: &char| matches!(c, '\x07' | '\x1B' | '\n' | '\r');
+                        let end = chars[i..].iter().position(ends).map(|n| i + n);
+                        match end.map(|end| (end, chars[end], chars.get(end + 1))) {
+                            Some((end, '\x07', _)) => i = end + 1,
+                            Some((end, '\x1B', Some('\\'))) => i = end + 2,
+                            _ => {}
                         }
                     }
-                    _ => {
+                    // The second character of a short sequence, but never the end of a line.
+                    ' '..='~' => {
                         i += 1;
                     }
+                    _ => {}
                 }
             }
             continue;
@@ -123,14 +132,18 @@ fn strip_ansi_and_invisible(input: &str) -> (String, u32, u32, u32) {
             continue;
         }
         // Zero-width joiners shape Persian and Indic text and hold emoji sequences together, so
-        // keep one that sits between two non-ASCII characters.
+        // keep one that sits between two non-ASCII characters which are kept too.
         let joins_text = matches!(ch, '\u{200C}' | '\u{200D}')
-            && i > 0
-            && [i.checked_sub(1), Some(i + 1)].into_iter().all(|n| {
-                n.and_then(|n| chars.get(n)).is_some_and(|c| {
-                    !c.is_ascii() && !is_invisible_stego_char(*c) && !is_bidi_control(*c)
-                })
-            });
+            && [out.chars().next_back(), chars.get(i + 1).copied()]
+                .into_iter()
+                .all(|c| {
+                    c.is_some_and(|c| {
+                        !c.is_ascii()
+                            && !c.is_control()
+                            && !is_invisible_stego_char(c)
+                            && !is_bidi_control(c)
+                    })
+                });
         if joins_text {
             out.push(ch);
             i += 1;
@@ -963,4 +976,51 @@ pub(crate) fn protect_plain_text(
         ),
         Some(out_bytes),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_ansi_and_invisible;
+
+    /// Files are cleaned again until nothing changes, so one that needs many rounds would take long.
+    #[test]
+    fn nothing_is_left_to_strip_the_second_time() {
+        const LETTERS: [char; 12] = [
+            'a', '[', ']', '\\', '\n', '\x07', '\x1B', '\u{85}', 'é', '\u{200D}', '\u{FE0F}',
+            '\u{202E}',
+        ];
+        for length in 1..=5u32 {
+            for mut n in 0..LETTERS.len().pow(length) {
+                let mut text = String::new();
+                for _ in 0..length {
+                    text.push(LETTERS[n % LETTERS.len()]);
+                    n /= LETTERS.len();
+                }
+                let once = strip_ansi_and_invisible(&text).0;
+                assert_eq!(
+                    strip_ansi_and_invisible(&once),
+                    (once.clone(), 0, 0, 0),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    once.matches('\n').count(),
+                    text.matches('\n').count(),
+                    "{text:?}"
+                );
+            }
+        }
+        // Emoji and Persian words keep the characters that join them.
+        for kept in ["👨\u{200D}👩\u{200D}👧", "می\u{200C}خواهم", "❤\u{FE0F}"] {
+            assert_eq!(strip_ansi_and_invisible(kept).0, kept);
+        }
+    }
+
+    #[test]
+    fn many_codes_without_an_end_do_not_take_long() {
+        for code in ["\x1B]", "\x1B[", "\x1B", "\x1B]a", "\x1B[1;"] {
+            let started = std::time::Instant::now();
+            strip_ansi_and_invisible(&code.repeat(1_000_000));
+            assert!(started.elapsed().as_secs() < 20, "{code:?}");
+        }
+    }
 }

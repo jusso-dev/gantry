@@ -789,6 +789,7 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `ARCH-UNSUPPORTED-DROPPED` | 5004 | CDR-1 (fallback) |
 | `ARCH-ZIPBOMB` | 5005, 9003 | CDR-1 |
 | `ARCH-ZIPSLIP` | 5001, 5002 | CDR-1 |
+| `CSV-CTRL-BIDI` | 6005 | CDR-1 (fallback) |
 | `CSV-ENCODING` | 6005 | CDR-1 (fallback) |
 | `CSV-MALFORMED` | 6005 | CDR-1 (fallback) |
 | `CSV-NUL` | 6005 | CDR-1 (fallback) |
