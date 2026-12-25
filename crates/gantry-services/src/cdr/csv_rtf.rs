@@ -1066,251 +1066,151 @@ fn parse_rtf_control_word(bytes: &[u8], pos: usize) -> Option<(String, Option<i6
     Some((word, param, i))
 }
 
-/// Safe non-executable RTF display/navigation field types whose `{\fldrslt ...}` visible text
-/// may be preserved as static text after stripping `{\*\fldinst ...}`.
-const SAFE_FLDRSLT_FIELD_KINDS: &[&str] = &[
-    "HYPERLINK",
-    "REF",
-    "PAGEREF",
-    "TOC",
-    "DATE",
-    "TIME",
-    "PAGE",
-    "NUMPAGES",
-    "SEQ",
-    "STYLEREF",
-];
-
-/// Keywords whose presence anywhere inside `\fldinst` forbids preserving `\fldrslt`.
+/// Instructions that load something or start a program. What such a field shows is dropped with it.
 const BLOCKED_FLDINST_TOKENS: &[&str] = &[
+    "DATABASE",
     "DDE",
     "DDEAUTO",
+    "EMBED",
+    "IMPORT",
     "INCLUDEPICTURE",
     "INCLUDETEXT",
-    "IMPORT",
     "LINK",
-    "EMBED",
     "OBJDATA",
-    "MACROBUTTON",
-    "GOTOBUTTON",
-    "DOCPROPERTY",
-    "FILENAME",
-    "AUTHOR",
-    "USERNAME",
-    "USERINITIALS",
-    "USERADDRESS",
 ];
 
-/// Given `bytes` positioned immediately after `\field` inside a `{\field ...}` group, scan to the
-/// matching closing `}` of the `\field` group. If the field is a safe display/navigation field
-/// (e.g. `HYPERLINK`, `REF`) AND its `{\fldrslt ...}` contains only benign static RTF (no nested
-/// active destinations, control words, or NUL bytes), returns `Some((after_close_pos, fldrslt_inner, kind))`.
-/// Otherwise returns `None` so the caller strips the entire `{\field ...}` group fail-closed.
-fn extract_safe_rtf_field_fldrslt(
+/// The part of a field that a reader sees.
+struct RtfFieldText {
+    /// What the field is for, such as `HYPERLINK` or `PAGE`.
+    kind: String,
+    /// Where that text starts, and the brace that closes the group it is in.
+    start: usize,
+    close: usize,
+    /// How many groups are open at the start, within the field.
+    open_groups: usize,
+    /// What follows the whole field.
+    end: usize,
+}
+
+/// Given the position after `\field` in a `{\field ...}` group, find the text that the field shows.
+///
+/// That is `{\fldrslt ...}` for nearly every kind. A button that runs a macro has it in the
+/// instruction, after the name of the macro. Returns `None` for fields that load something and for
+/// damaged ones, so that the caller strips the entire group.
+fn find_rtf_field_text(
     bytes: &[u8],
     after_field_word: usize,
     max_stream_bytes: u64,
-) -> Option<(usize, &[u8], &'static str)> {
+) -> Option<RtfFieldText> {
     let mut pos = after_field_word;
     let mut depth: usize = 1; // already inside `{\field ...}`
-    let mut fldinst_slice: Option<&[u8]> = None;
-    let mut fldrslt_slice: Option<&[u8]> = None;
+    let mut instruction: Option<(usize, usize)> = None;
+    let mut result: Option<(usize, usize)> = None;
+    // The child group that is open: whether it is the instruction, and where its content starts.
+    let mut child: Option<(bool, usize)> = None;
+    // The letters of the instruction, where they are, and how deep.
+    let mut letters: Vec<(char, usize, usize)> = Vec::new();
 
-    // Track direct child group (`depth == 2`) spans
-    let mut child_kind: Option<u8> = None; // 1 = fldinst, 2 = fldrslt
-    let mut child_body_start: usize = 0;
-
-    while pos < bytes.len() && depth > 0 {
-        let b = bytes[pos];
-        if b == 0 {
-            return None;
-        }
-        if b == b'{' {
-            depth += 1;
-            if depth > MAX_RTF_DEPTH {
-                return None;
-            }
-            if depth == 2 {
-                // Peek whether this child group is `{\*\fldinst ...}`, `{\fldinst ...}`, or `{\fldrslt ...}`
-                let mut p = pos + 1;
-                if p + 1 < bytes.len() && bytes[p] == b'\\' && bytes[p + 1] == b'*' {
-                    p += 2;
+    while depth > 0 {
+        let in_instruction = depth >= 2 && matches!(child, Some((true, _)));
+        match *bytes.get(pos)? {
+            0 => return None,
+            b'{' => {
+                depth += 1;
+                if depth > MAX_RTF_DEPTH {
+                    return None;
                 }
-                if p < bytes.len() && bytes[p] == b'\\' {
-                    if let Some((w, _, w_end)) = parse_rtf_control_word(bytes, p) {
-                        if w == "fldinst" && fldinst_slice.is_none() {
-                            child_kind = Some(1);
-                            child_body_start = w_end;
-                        } else if w == "fldrslt" && fldrslt_slice.is_none() {
-                            child_kind = Some(2);
-                            child_body_start = w_end;
-                        } else {
-                            child_kind = None;
+                if depth == 2 {
+                    // `{\*\fldinst ...}`, `{\fldinst ...}`, or `{\fldrslt ...}`
+                    let mut word = pos + 1;
+                    if bytes[word..].starts_with(b"\\*") {
+                        word += 2;
+                    }
+                    child = match parse_rtf_control_word(bytes, word) {
+                        Some((w, _, end)) if w == "fldinst" => Some((true, end)),
+                        Some((w, _, end)) if w == "fldrslt" => Some((false, end)),
+                        _ => None,
+                    };
+                }
+                pos += 1;
+            }
+            b'}' => {
+                if depth == 2 {
+                    match child.take() {
+                        Some((true, start)) => instruction = instruction.or(Some((start, pos))),
+                        Some((false, start)) => result = result.or(Some((start, pos))),
+                        None => {}
+                    }
+                }
+                depth -= 1;
+                pos += 1;
+            }
+            b'\\' => match *bytes.get(pos + 1)? {
+                b'\'' => pos += 4,
+                next if next.is_ascii_alphabetic() => {
+                    let (word, param, end) = parse_rtf_control_word(bytes, pos)?;
+                    pos = end;
+                    if word == "bin" {
+                        let len = u64::try_from(param.unwrap_or(0)).ok()?;
+                        if len > max_stream_bytes {
+                            return None;
                         }
+                        pos = pos.checked_add(len as usize)?;
                     }
-                } else {
-                    child_kind = None;
                 }
-            }
-            pos += 1;
-            continue;
-        }
-        if b == b'}' {
-            if depth == 2 {
-                match child_kind {
-                    Some(1) => fldinst_slice = Some(&bytes[child_body_start..pos]),
-                    Some(2) => fldrslt_slice = Some(&bytes[child_body_start..pos]),
-                    _ => {}
+                _ => pos += 2,
+            },
+            letter => {
+                if in_instruction && instruction.is_none() {
+                    letters.push((letter as char, pos, depth - 2));
                 }
-                child_kind = None;
+                pos += 1;
             }
-            depth -= 1;
-            pos += 1;
-            continue;
         }
-        if b == b'\\' {
-            if pos + 1 >= bytes.len() {
-                return None;
-            }
-            let next = bytes[pos + 1];
-            if next == b'\'' {
-                pos = pos.saturating_add(4);
-                continue;
-            }
-            if next.is_ascii_alphabetic() {
-                let (w, param, w_end) = parse_rtf_control_word(bytes, pos)?;
-                let bin_len = if w == "bin" {
-                    let n = param.unwrap_or(0);
-                    if n < 0 || (n as u64) > max_stream_bytes {
-                        return None;
-                    }
-                    n as usize
-                } else {
-                    0
-                };
-                pos = w_end.checked_add(bin_len)?;
-                continue;
-            }
-            pos += 2;
-            continue;
-        }
-        pos += 1;
     }
 
-    if depth != 0 {
-        return None;
-    }
-
-    let inst_raw = fldinst_slice?;
-    let rslt_raw = fldrslt_slice?;
-
-    // Extract plain ASCII text from `fldinst` (skipping RTF control words & braces)
-    let mut inst_text = String::new();
-    let mut ip = 0usize;
-    while ip < inst_raw.len() {
-        let ch = inst_raw[ip];
-        if ch == b'{' || ch == b'}' {
-            ip += 1;
-        } else if ch == b'\\' {
-            if ip + 1 >= inst_raw.len() {
-                break;
-            }
-            let nx = inst_raw[ip + 1];
-            if nx == b'\'' {
-                ip = ip.saturating_add(4);
-            } else if nx.is_ascii_alphabetic() {
-                if let Some((_, _, end_p)) = parse_rtf_control_word(inst_raw, ip) {
-                    ip = end_p;
-                } else {
-                    return None;
-                }
+    let (_, instruction_close) = instruction?;
+    let text: String = letters.iter().map(|(letter, ..)| *letter).collect();
+    let text = text.to_ascii_uppercase();
+    let kind: String = text
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .take(32)
+        .collect();
+    let field = |start: usize, close: usize, open_groups: usize| {
+        Some(RtfFieldText {
+            kind: if kind.is_empty() {
+                "FIELD".to_string()
             } else {
-                ip += 2;
-            }
-        } else {
-            inst_text.push(ch as char);
-            ip += 1;
-        }
+                kind.clone()
+            },
+            start,
+            close,
+            open_groups,
+            end: pos,
+        })
+    };
+    if kind == "MACROBUTTON" {
+        // The name of the macro is the second word, and the rest is on the button.
+        let mut words = 0;
+        let mut in_word = false;
+        let shown = letters.iter().position(|(letter, ..)| {
+            let starts = !letter.is_ascii_whitespace() && !in_word;
+            in_word = !letter.is_ascii_whitespace();
+            words += usize::from(starts);
+            words == 3
+        });
+        let (_, start, open) = letters[shown?];
+        return field(start, instruction_close, open);
     }
-
-    let inst_upper = inst_text.trim().to_ascii_uppercase();
-    let first_word = inst_upper.split_whitespace().next().unwrap_or("");
-    let matched_kind = SAFE_FLDRSLT_FIELD_KINDS
-        .iter()
-        .copied()
-        .find(|&k| k == first_word)?;
-
-    // Reject if any blocked field keyword appears as a token in `fldinst`
-    for tok in inst_upper.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if BLOCKED_FLDINST_TOKENS.contains(&tok) {
-            return None;
-        }
-    }
-
-    // Verify `rslt_raw` contains zero dangerous RTF control words, ignorable destinations (`\*`),
-    // unbalanced braces, or NUL bytes before emitting it as static visible text.
-    let mut rp = 0usize;
-    let mut r_depth = 0usize;
-    while rp < rslt_raw.len() {
-        let ch = rslt_raw[rp];
-        if ch == 0 {
-            return None;
-        }
-        if ch == b'{' {
-            r_depth += 1;
-            if r_depth > MAX_RTF_DEPTH {
-                return None;
-            }
-            rp += 1;
-            continue;
-        }
-        if ch == b'}' {
-            if r_depth == 0 {
-                return None;
-            }
-            r_depth -= 1;
-            rp += 1;
-            continue;
-        }
-        if ch == b'\\' {
-            if rp + 1 >= rslt_raw.len() {
-                return None;
-            }
-            let nx = rslt_raw[rp + 1];
-            if nx == b'*' {
-                return None;
-            }
-            if nx == b'\'' {
-                if rp + 4 > rslt_raw.len()
-                    || !rslt_raw[rp + 2].is_ascii_hexdigit()
-                    || !rslt_raw[rp + 3].is_ascii_hexdigit()
-                {
-                    return None;
-                }
-                rp += 4;
-                continue;
-            }
-            if nx.is_ascii_alphabetic() {
-                let (w, _, end_p) = parse_rtf_control_word(rslt_raw, rp)?;
-                if DANGEROUS_RTF_DESTINATIONS.contains(&w.as_str())
-                    || DANGEROUS_RTF_CONTROL_WORDS.contains(&w.as_str())
-                    || w == "info"
-                {
-                    return None;
-                }
-                rp = end_p;
-                continue;
-            }
-            rp += 2;
-            continue;
-        }
-        rp += 1;
-    }
-    if r_depth != 0 {
+    // Any address can have these words in it, but only its text is kept.
+    let mut tokens = text.split(|c: char| !c.is_ascii_alphanumeric());
+    if kind != "HYPERLINK" && tokens.any(|token| BLOCKED_FLDINST_TOKENS.contains(&token)) {
         return None;
     }
-
-    Some((pos, rslt_raw, matched_kind))
+    let (start, close) = result?;
+    field(start, close, 0)
 }
 
 /// Pure-Rust RTF Content Disarm & Reconstruction engine.
@@ -1429,6 +1329,8 @@ pub(crate) fn protect_rtf(
     let mut token_count = 0usize;
     let mut root_closed = false;
     let mut prev_out_len = 0usize;
+    // For each field whose text is being rebuilt, where that ends and what follows the field.
+    let mut field_ends: Vec<(usize, usize)> = Vec::new();
 
     while pos < trimmed.len() {
         // The last token was dropped if it added nothing.
@@ -1553,7 +1455,8 @@ pub(crate) fn protect_rtf(
                 );
                 break;
             }
-            pos += 1;
+            let after = field_ends.pop_if(|(close, _)| *close == pos);
+            pos = after.map_or(pos + 1, |(_, end)| end);
             continue;
         }
 
@@ -1711,42 +1614,42 @@ pub(crate) fn protect_rtf(
                             break;
                         }
                     } else if word_lower == "field" {
-                        if let Some((after_field_close, fldrslt_inner, kind)) =
-                            extract_safe_rtf_field_fldrslt(
-                                trimmed,
-                                token_end,
-                                policy.sys.max_stream_bytes,
-                            )
+                        if let Some(field) =
+                            find_rtf_field_text(trimmed, token_end, policy.sys.max_stream_bytes)
                         {
-                            let action = if kind == "HYPERLINK" {
-                                policy.ooxml.external_links
-                            } else {
-                                policy.ooxml.field_codes
+                            let kind = &field.kind;
+                            let (action, code, level) = match kind.as_str() {
+                                "HYPERLINK" => (policy.ooxml.external_links, "RTF-LINK", "medium"),
+                                "MACROBUTTON" => (policy.ooxml.macros, "RTF-ACTIVE", "high"),
+                                // Page numbers, dates, and so on, which every long document has.
+                                _ => (policy.ooxml.field_codes, "RTF-FIELD", "low"),
                             };
                             if collector.apply(
                                 action,
                                 6006,
-                                if kind == "HYPERLINK" {
-                                    "RTF-LINK"
-                                } else {
-                                    "RTF-ACTIVE"
-                                },
+                                code,
                                 "rtf.active_content",
                                 format!("rtf/group/field/{kind}"),
                                 format!(
                                     "Flattened RTF \\field ({kind}) stripping \\fldinst while preserving visible \\fldrslt text"
                                 ),
-                                "medium",
+                                level,
                             ) {
                                 if let Some(frame) = stack.pop() {
                                     out.truncate(frame.out_start);
                                 }
-                                if !fldrslt_inner.is_empty() {
+                                // Carry on with the text that it shows, which is rebuilt like the
+                                // rest, and pass over what follows it in the field.
+                                for _ in 0..=field.open_groups {
+                                    stack.push(RtfGroupFrame {
+                                        out_start: out.len(),
+                                        ignorable: false,
+                                        saw_content: true,
+                                    });
                                     out.push(b'{');
-                                    out.extend_from_slice(fldrslt_inner);
-                                    out.push(b'}');
                                 }
-                                pos = after_field_close;
+                                field_ends.push((field.close, field.end));
+                                pos = field.start;
                                 continue;
                             }
                             if collector.disallowed {
@@ -2226,6 +2129,94 @@ Bob,100.00,-0.5e-2,@SUM(1+1),safe,\"-1+cmd|' /C whoami'!A0\"\r\n";
         );
         assert_eq!(rep2.outcome, CdrOutcome::Clean);
         assert_eq!(out2.as_deref(), Some(clean.as_slice()));
+    }
+
+    #[test]
+    fn what_an_rtf_field_shows_is_kept_unless_the_field_loads_something() {
+        let policy = CdrPolicy::preset_default();
+        let rebuilt = |field: &str| {
+            let rtf = format!("{{\\rtf1\\ansi before {field} after}}");
+            let protect = |rtf: &[u8]| {
+                let sha = sha256_hex(rtf);
+                protect_rtf(
+                    rtf,
+                    "document/rtf",
+                    "a.rtf",
+                    "a.rtf",
+                    &sha,
+                    &policy,
+                    Instant::now(),
+                )
+            };
+            let (report, clean) = protect(rtf.as_bytes());
+            let clean = clean.unwrap_or_else(|| panic!("{field}: {:?}", report.issue_items));
+            // There is nothing left to do the second time.
+            let again = protect(&clean);
+            assert_eq!(again.0.outcome, CdrOutcome::Clean, "{field}");
+            let items = report.sanitisation_items.into_iter();
+            let codes: Vec<String> = items.map(|item| item.code).collect();
+            let clean = String::from_utf8(clean).unwrap();
+            for gone in [
+                "fldinst",
+                "\\\\field",
+                "datafield",
+                "objdata",
+                "example.org",
+                "cmd",
+            ] {
+                assert!(!clean.contains(gone), "{gone}: {clean}");
+            }
+            assert!(
+                clean.contains("before") && clean.contains("after}"),
+                "{clean}"
+            );
+            (clean, codes.join(" "))
+        };
+        for (field, shown, code) in [
+            (
+                // As Word writes it.
+                "{\\field\\fldedit{\\*\\fldinst {\\hich\\f1  HYPERLINK \"}{\\b0 https://example.org/link/import}{\" }{{\\*\\datafield 00d0c9ea}}}{\\fldrslt {\\ul the {\\*\\bkmkstart a}page{\\*\\bkmkend a}}}}",
+                vec!["\\ul the ", "page"],
+                "RTF-LINK",
+            ),
+            (
+                "{\\field{\\*\\fldinst DOCVARIABLE name}{\\fldrslt Hon. J. Citizen}}",
+                vec!["{Hon. J. Citizen}"],
+                "RTF-FIELD",
+            ),
+            (
+                // Contents, which are a field for each line in one for all of them.
+                "{\\field{\\*\\fldinst TOC \\\\o}{\\fldrslt Chapter 1\\tab {\\field{\\*\\fldinst PAGEREF a}{\\fldrslt 12}}\\par Annex}}",
+                vec!["Chapter 1\\tab {12}\\par Annex"],
+                "RTF-FIELD RTF-FIELD",
+            ),
+            (
+                "{\\field{\\*\\fldinst {\\b MACROBUTTON Start Enter {\\i your} text}}{\\fldrslt }}",
+                vec!["Enter {\\i your} text"],
+                "RTF-ACTIVE",
+            ),
+            (
+                "{\\field{\\*\\fldinst REF a}{\\fldrslt see {\\object{\\*\\objdata 0105}}this}}",
+                vec!["see", "this"],
+                "RTF-FIELD RTF-ACTIVE",
+            ),
+        ] {
+            let (clean, codes) = rebuilt(field);
+            for part in shown {
+                assert!(clean.contains(part), "{part}: {clean}");
+            }
+            assert_eq!(codes, code, "{field}");
+        }
+        for field in [
+            "{\\field{\\*\\fldinst DDE a}{\\fldrslt hidden}}",
+            "{\\field{\\*\\fldinst IF 1 = 1 {\\field{\\*\\fldinst DDEAUTO cmd}}}{\\fldrslt hidden}}",
+            "{\\field{\\*\\fldinst INCLUDEPICTURE \"https://example.org/a\"}{\\fldrslt hidden}}",
+            "{\\field{\\fldrslt hidden}}",
+        ] {
+            let (clean, codes) = rebuilt(field);
+            assert!(!clean.contains("hidden"), "{clean}");
+            assert_eq!(codes, "RTF-ACTIVE", "{field}");
+        }
     }
 
     #[test]

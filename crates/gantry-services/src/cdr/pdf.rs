@@ -7,14 +7,13 @@ use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, Proc
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::image::{protect_image, SupportedImageFormat};
-use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
+use super::{is_timed_out, make_item, sha256_hex, ReportCollector, MIN_EXPANSION_FLOOR_BYTES};
 
 const MAX_PDF_DICT_OR_ARRAY_LEN: usize = 50_000;
 const MAX_PDF_DEPTH: usize = 64;
 const MAX_PDF_LOC_LEN: usize = 256;
 const MAX_PDF_REPORT_ITEMS: usize = 512;
 const MAX_PDF_FILTER_CHAIN: usize = 4;
-const MIN_PDF_STREAM_EXPANSION_FLOOR: u64 = 256 * 1024;
 const MAX_PDF_RAW_IMAGE_DIM: i64 = 16_384;
 const MAX_PDF_RAW_IMAGE_PIXELS: i64 = super::image::MAX_IMAGE_PIXELS as i64;
 
@@ -764,23 +763,29 @@ impl PdfRefResolver {
     }
 }
 
-/// Bounded decompression check for FlateDecode PDF streams against `policy.sys.max_stream_bytes`
-/// and `policy.sys.max_expansion_ratio`. Returns `Ok(Some(bytes))` only when `capture_output` is
-/// true (used for `[/FlateDecode /DCTDecode]` image re-encoding), or `Ok(None)` when verifying size.
+/// The most that `len` bytes may unpack to by `policy.sys.max_expansion_ratio`.
+fn expansion_cap(len: usize, policy: &CdrPolicy) -> u64 {
+    let cap = len.max(1) as f64 * policy.sys.max_expansion_ratio.max(1.0);
+    // Numbers too large to hold become the largest one.
+    (cap.ceil() as u64).max(MIN_EXPANSION_FLOOR_BYTES)
+}
+
+/// Bounded decompression check for FlateDecode PDF streams against `policy.sys.max_stream_bytes`,
+/// `policy.sys.max_expansion_ratio`, and what is left for the whole file. Returns `Ok(Some(bytes))`
+/// only when `capture_output` is true (used for `[/FlateDecode /DCTDecode]` image re-encoding), or
+/// `Ok(None)` when verifying size.
 fn verify_flate_stream_bounded(
     raw: &[u8],
     policy: &CdrPolicy,
     started: Instant,
     capture_output: bool,
+    left: &mut u64,
 ) -> Result<Option<Vec<u8>>, &'static str> {
-    let ratio = policy.sys.max_expansion_ratio.max(1.0);
-    let ratio_cap_f = (raw.len().max(1) as f64) * ratio;
-    let ratio_cap = if ratio_cap_f.is_finite() && ratio_cap_f >= 0.0 {
-        (ratio_cap_f.ceil() as u64).max(MIN_PDF_STREAM_EXPANSION_FLOOR)
-    } else {
-        policy.sys.max_stream_bytes
-    };
-    let hard_cap = policy.sys.max_stream_bytes.min(ratio_cap);
+    let hard_cap = policy
+        .sys
+        .max_stream_bytes
+        .min(expansion_cap(raw.len(), policy))
+        .min(*left);
 
     // Attempt standard zlib wrapper first, falling back to raw deflate if header differs
     if let Some(res) = read_bounded_flate(
@@ -789,6 +794,7 @@ fn verify_flate_stream_bounded(
         policy,
         started,
         capture_output,
+        left,
     ) {
         return res;
     }
@@ -798,6 +804,7 @@ fn verify_flate_stream_bounded(
         policy,
         started,
         capture_output,
+        left,
     ) {
         return res;
     }
@@ -811,6 +818,7 @@ fn read_bounded_flate<R: Read>(
     policy: &CdrPolicy,
     started: Instant,
     capture_output: bool,
+    left: &mut u64,
 ) -> Option<Result<Option<Vec<u8>>, &'static str>> {
     let mut total = 0u64;
     let mut chunk = [0u8; 16_384];
@@ -824,6 +832,7 @@ fn read_bounded_flate<R: Read>(
         }
         match reader.read(&mut chunk) {
             Ok(0) => {
+                *left = left.saturating_sub(total);
                 return Some(Ok(if capture_output { Some(captured) } else { None }));
             }
             Ok(n) => {
@@ -1005,6 +1014,7 @@ fn protect_pdf_lopdf(
     let mut indirect_xobject_dict_ids: BTreeSet<ObjectId> = BTreeSet::new();
     let mut indirect_annots_array_ids: BTreeSet<ObjectId> = BTreeSet::new();
     let mut stream_count = 0usize;
+    let mut left_to_unpack = expansion_cap(original_bytes.len(), policy);
 
     let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
     for id in &obj_ids {
@@ -1118,6 +1128,7 @@ fn protect_pdf_lopdf(
                             policy,
                             started,
                             need_capture,
+                            &mut left_to_unpack,
                         ) {
                             Ok(next_bytes) => {
                                 stage_buf = next_bytes;
@@ -1380,7 +1391,15 @@ fn protect_pdf_lopdf(
                     && (filters[0] == b"FlateDecode" || filters[0] == b"Fl")
                     && (filters[1] == b"DCTDecode" || filters[1] == b"DCT")
                 {
-                    match verify_flate_stream_bounded(&raw_content, policy, started, true) {
+                    // It was counted above.
+                    let mut left = u64::MAX;
+                    match verify_flate_stream_bounded(
+                        &raw_content,
+                        policy,
+                        started,
+                        true,
+                        &mut left,
+                    ) {
                         Ok(Some(b)) => b,
                         _ => {
                             collector.record_issue(
@@ -1593,7 +1612,7 @@ fn protect_pdf_lopdf(
                     "Removed non-standard PDF trailer key /{}",
                     String::from_utf8_lossy(&k)
                 ),
-                "medium",
+                "low",
             );
         }
     }

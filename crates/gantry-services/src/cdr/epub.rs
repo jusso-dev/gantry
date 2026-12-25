@@ -21,7 +21,7 @@ use super::html_svg::protect_html_svg;
 use super::image::{detect_image_format, protect_image};
 use super::{
     canonicalize_zip_rel_path, is_timed_out, is_zip_slip_path, make_item, sha256_hex,
-    zip_has_trailing_after_eocd, ReportCollector, MIN_ZIP_EXPANSION_FLOOR_BYTES,
+    zip_has_trailing_after_eocd, ReportCollector, MIN_EXPANSION_FLOOR_BYTES,
 };
 
 const EPUB_MIME: &str = "application/epub+zip";
@@ -533,7 +533,7 @@ pub(crate) fn protect_epub_with_budget(
                 started,
             );
         }
-        if *shared_uncompressed > MIN_ZIP_EXPANSION_FLOOR_BYTES {
+        if *shared_uncompressed > MIN_EXPANSION_FLOOR_BYTES {
             let ratio = (*shared_uncompressed as f64) / (bytes.len().max(1) as f64);
             if ratio > max_ratio {
                 collector.record_issue(

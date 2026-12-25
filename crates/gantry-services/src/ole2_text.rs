@@ -4,7 +4,9 @@
 //! run in either form is enough to look for markings and sensitive data, and does not depend on
 //! understanding each format.
 
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
+use std::ops::Range;
 
 use crate::drawings::read_drawing;
 use crate::embedded::{ole10_native_file, powerpoint_objects, EmbeddedFile};
@@ -80,7 +82,6 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         } else {
             Vec::new()
         };
-        let (mut text, mut unread) = (readable_runs(&content), None);
         // Excel 95 calls it `Book`.
         let is_workbook =
             name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book");
@@ -91,8 +92,15 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         } else {
             stored_pictures(&content)
         };
+        // Pictures are full of what looks like short words.
+        let mut not_text = pictures.places;
+        if name.eq_ignore_ascii_case("\u{5}SummaryInformation") {
+            not_text.extend(preview_picture(&content));
+        }
+        let (mut text, mut unread) = (readable_runs(&without(&content, &not_text)), None);
         files.extend(
             pictures
+                .files
                 .into_iter()
                 .enumerate()
                 .map(|(n, bytes)| EmbeddedFile {
@@ -139,6 +147,42 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         return Err("the message text is only stored in a compressed form".to_string());
     }
     Ok(streams)
+}
+
+/// The bytes outside of `places`, which are in order. Nothing from both sides of one runs together.
+fn without<'a>(bytes: &'a [u8], places: &[Range<usize>]) -> Cow<'a, [u8]> {
+    if places.is_empty() {
+        return Cow::Borrowed(bytes);
+    }
+    let mut left = Vec::new();
+    let mut at = 0;
+    for place in places {
+        left.extend(bytes.get(at..place.start).unwrap_or_default());
+        // Keeps UTF-16 at the same offset, although both are looked at.
+        left.extend([0; 4]);
+        at = place.end;
+    }
+    left.extend(bytes.get(at..).unwrap_or_default());
+    Cow::Owned(left)
+}
+
+/// Where a document's properties have the small picture of its first page (MS-OLEPS).
+fn preview_picture(properties: &[u8]) -> Option<Range<usize>> {
+    const PREVIEW: u32 = 17;
+    const CLIPBOARD_DATA: u32 = 71;
+    let number = |at: usize| {
+        let bytes = properties.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let section = number(44)? as usize;
+    let count = number(section.checked_add(4)?)?.min(1000) as usize;
+    let entry = (0..count)
+        .map(|n| section + 8 + n * 8)
+        .find(|at| number(*at) == Some(PREVIEW))?;
+    let value = section.checked_add(number(entry + 4)? as usize)?;
+    let start = value.checked_add(8)?;
+    let end = start.checked_add(number(value + 4)? as usize)?;
+    (number(value)? == CLIPBOARD_DATA && end <= properties.len()).then_some(start..end)
 }
 
 /// Every run of printable characters, read as 8-bit text and as UTF-16.
@@ -216,6 +260,40 @@ mod tests {
                 .unwrap();
             assert!(streams[0].text.contains("SECRET plan"), "{streams:?}");
         }
+    }
+
+    #[test]
+    fn pictures_are_not_read_as_text() {
+        let picture = |content: &[u8]| {
+            let mut record = [0x6E00u16.to_le_bytes(), 0xF01Eu16.to_le_bytes()].concat();
+            record.extend((content.len() as u32 + 17).to_le_bytes());
+            record.extend([1; 17]);
+            [&record, content].concat()
+        };
+        let stream = [
+            b"before \0".as_slice(),
+            &picture(b"\x89PNG\x01noise\x02"),
+            b"between\0",
+            &picture(b"\x89PNG\x01noise\x02"),
+            b"\0after",
+        ]
+        .concat();
+        // One property, which is the preview: what it holds, its size, and the picture itself.
+        let mut properties = vec![0; 44];
+        for number in [48u32, 0, 1, 17, 16, 71, 9] {
+            properties.extend(number.to_le_bytes());
+        }
+        properties.extend(b"\x03noise\0\0\0title");
+        let file = file(&[
+            ("/Pictures", &stream),
+            ("/\u{5}SummaryInformation", &properties),
+        ]);
+        let streams = read_ole2(&file, 1 << 20).unwrap().unwrap();
+        let text: String = streams.iter().map(|s| s.text.as_str()).collect();
+        for shown in ["before", "between", "after", "title"] {
+            assert!(text.contains(shown), "{shown}: {text}");
+        }
+        assert!(!text.contains("noise"), "{text}");
     }
 
     #[test]

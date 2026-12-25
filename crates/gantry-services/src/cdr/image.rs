@@ -5,14 +5,13 @@ use std::time::Instant;
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 use image::{ImageFormat, ImageReader, Limits};
 
-use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
+use super::{is_timed_out, make_item, sha256_hex, ReportCollector, MIN_EXPANSION_FLOOR_BYTES};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
 /// Enough for the 48 and 50 megapixel cameras in phones.
 pub(super) const MAX_IMAGE_PIXELS: u64 = 52_000_000;
 const MAX_IMAGE_ALLOC_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_DETAILED_IMG_META_ITEMS: usize = 32;
-const MIN_EXPANSION_FLOOR_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SupportedImageFormat {
@@ -246,6 +245,15 @@ impl MetaAggregator {
                 self.overflow_count,
             );
         }
+    }
+}
+
+/// How serious it is that something follows a picture. Cameras fill up the last block with zeros.
+fn padding_level(trailing: &[u8]) -> &'static str {
+    if trailing.iter().all(|byte| *byte == 0) {
+        "low"
+    } else {
+        "high"
     }
 }
 
@@ -1131,7 +1139,7 @@ fn inspect_and_strip_jpeg(
                     format!(
                         "Trailing polyglot data ({trailing_len} byte(s)) appended after JPEG EOI (FF D9)"
                     ),
-                    "high",
+                    padding_level(&bytes[pos..]),
                 );
                 if keep_trailing && policy.image.trailing_data == PolicyAction::Allow {
                     out.extend_from_slice(&bytes[pos..]);
@@ -1543,7 +1551,7 @@ fn inspect_and_strip_png(
                         format!(
                             "Trailing polyglot data ({trailing_len} byte(s)) appended after PNG IEND chunk"
                         ),
-                        "high",
+                        padding_level(&bytes[pos..]),
                     );
                     if keep_trailing && policy.image.trailing_data == PolicyAction::Allow {
                         out.extend_from_slice(&bytes[pos..]);
@@ -1714,7 +1722,7 @@ fn inspect_and_strip_gif(
                         format!(
                             "Trailing polyglot data ({trailing_len} byte(s)) appended after GIF trailer (0x3B)"
                         ),
-                        "high",
+                        padding_level(&bytes[pos..]),
                     );
                     if keep && policy.image.trailing_data == PolicyAction::Allow {
                         out.extend_from_slice(&bytes[pos..]);

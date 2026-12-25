@@ -24,7 +24,7 @@ use sevenz_rust2::{Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, Password}
 use super::archive::{dedup_archive_path, output_member_path, protect_tar_archive};
 use super::{
     is_timed_out, is_zip_slip_path, make_item, protect_bytes_with_budget, sha256_hex,
-    ReportCollector, MIN_ZIP_EXPANSION_FLOOR_BYTES,
+    ReportCollector, MIN_EXPANSION_FLOOR_BYTES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +168,7 @@ fn decompress_bounded(
             ProcessingResultCode::ExceededArchiveSize,
         ));
     }
-    if out.len() as u64 > MIN_ZIP_EXPANSION_FLOOR_BYTES {
+    if out.len() as u64 > MIN_EXPANSION_FLOOR_BYTES {
         let ratio = (out.len() as f64) / (bytes.len().max(1) as f64);
         if ratio > max_ratio {
             return Err((
@@ -782,7 +782,7 @@ pub(crate) fn protect_7z_archive(
                 ));
                 return Ok(false);
             }
-            if *shared_uncompressed > MIN_ZIP_EXPANSION_FLOOR_BYTES {
+            if *shared_uncompressed > MIN_EXPANSION_FLOOR_BYTES {
                 let ratio = (*shared_uncompressed as f64) / (bytes.len().max(1) as f64);
                 if ratio > max_ratio {
                     abort_err = Some((

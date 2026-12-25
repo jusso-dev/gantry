@@ -555,7 +555,7 @@ async fn archive_and_ooxml_encrypted_corrupt_symlink_exec_dedup_and_manifest() {
         .any(|e| e.filename == "phantom.txt"));
 
     // 3h. Post-read expansion ratio catches high-compression zip bomb even if declared size is bypassed
-    let zeros = vec![0u8; 2 * 1024 * 1024];
+    let zeros = vec![0u8; 20 * 1024 * 1024];
     let bomb_zip = make_zip(&[("zeros.bin", &zeros)]);
     let (rep_bomb, out_bomb) = protect_bytes(&bomb_zip, "archive/zip", "bomb.zip", &policy);
     assert_eq!(rep_bomb.outcome, CdrOutcome::Disallowed);
@@ -1264,4 +1264,238 @@ fn dlp_reads_web_pages_as_displayed_and_blocks_what_it_cannot_redact() {
     ]);
     let (report, output) = redact_bytes_dlp(&odt, "", "a.odt", &policy);
     assert!(report.blocked && output.is_none(), "{report:?}");
+}
+
+#[test]
+fn a_plain_picture_is_not_a_bomb_but_many_are() {
+    use lopdf::{dictionary, Object, Stream};
+    let policy = CdrPolicy::preset_default();
+
+    // A screenshot that is mostly white, as older programs paste one.
+    let mut screenshot = b"BM".to_vec();
+    let size = 1200 * 900 * 3u32;
+    for number in [
+        size + 54,
+        0,
+        54,
+        40,
+        1200,
+        900,
+        24 << 16 | 1,
+        0,
+        size,
+        0,
+        0,
+        0,
+        0,
+    ] {
+        screenshot.extend(number.to_le_bytes());
+    }
+    screenshot.resize(54 + size as usize, 0xFF);
+    let docx = make_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="bmp" ContentType="image/bmp"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.bmp"/></Relationships>"#,
+        ),
+        ("word/media/image1.bmp", &screenshot),
+    ]);
+    assert!(docx.len() * 100 < screenshot.len());
+    let (report, out) = protect_bytes(&docx, "document/office/word", "a.docx", &policy);
+    assert!(out.is_some(), "{:?}", report.issue_items);
+
+    // Each of these would be fine by itself.
+    let pdf = |masks: usize| {
+        let mut doc = lopdf::Document::with_version("1.7");
+        let mut mask = Stream::new(dictionary! {}, vec![0; 6 * 1024 * 1024]);
+        mask.compress().unwrap();
+        let pages = doc.new_object_id();
+        let contents: Vec<Object> = (0..masks)
+            .map(|_| doc.add_object(mask.clone()).into())
+            .collect();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+        });
+        doc.objects.insert(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        protect_bytes(&out, "document/pdf", "a.pdf", &policy).0
+    };
+    let two = pdf(2);
+    assert_ne!(two.outcome, CdrOutcome::Disallowed, "{:?}", two.issue_items);
+    let ten = pdf(10);
+    assert_eq!(ten.outcome, CdrOutcome::Disallowed);
+    assert_eq!(ten.issue_items[0].code, "SYS-STREAMBOMB");
+}
+
+/// Rebuild a file made of these parts, and return one of them as it is afterwards.
+fn rebuilt_part(parts: &[(&str, &str)], kind: &str, name: &str, wanted: &str) -> String {
+    use std::io::Read as _;
+    let mut files = vec![(
+        "[Content_Types].xml",
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+    )];
+    files.extend(parts);
+    let files: Vec<_> = files.iter().map(|(n, d)| (*n, d.as_bytes())).collect();
+    let policy = CdrPolicy::preset_default();
+    let (report, out) = protect_bytes(&make_zip(&files), kind, name, &policy);
+    let out = out.unwrap_or_else(|| panic!("{:?}", report.issue_items));
+    let mut zip = zip::ZipArchive::new(Cursor::new(out)).unwrap();
+    let mut text = String::new();
+    zip.by_name(wanted)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+#[test]
+fn the_outline_of_a_shape_is_not_a_tracked_change() {
+    let outline = "<a:path w=\"9\" h=\"9\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo>\
+                   <a:lnTo><a:pt x=\"9\" y=\"9\"/></a:lnTo><a:close/>\
+                   <a:moveTo><a:pt x=\"1\" y=\"1\"/></a:moveTo></a:path>";
+    let slide = format!(
+        "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+         xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">{outline}</p:sld>"
+    );
+    let parts = [
+        ("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\"/>"),
+        ("ppt/slides/slide1.xml", &slide),
+        // Has to be removed, so that the file is rebuilt.
+        ("docProps/custom.xml", "<Properties/>"),
+    ];
+    let kind = "document/office/powerpoint";
+    let after = rebuilt_part(&parts, kind, "a.pptx", "ppt/slides/slide1.xml");
+    assert!(after.contains(outline), "{after}");
+
+    let document = format!(
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+         xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><w:body>{outline}<w:p>\
+         <w:moveTo w:author=\"Alice\"><w:r><w:t>moved here</w:t></w:r></w:moveTo>\
+         <w:moveFrom w:author=\"Alice\"><w:r><w:t>moved away</w:t></w:r></w:moveFrom></w:p>\
+         <w:p><w:moveToRangeStart w:author=\"Alice\"/><w:pPr><w:rPr><w:ins w:author=\"Alice\"/>\
+         <w:del w:author=\"Alice\"/></w:rPr></w:pPr></w:p><w:tbl><w:tblPr><w:tblPrChange w:author=\"Alice\"><w:tblPr/></w:tblPrChange></w:tblPr>\
+         </w:tbl><w:sectPr><w:sectPrChange w:author=\"Alice\"/></w:sectPr></w:body></w:document>"
+    );
+    let parts = [("word/document.xml", document.as_str())];
+    let kind = "document/office/word";
+    let after = rebuilt_part(&parts, kind, "a.docx", "word/document.xml");
+    assert!(
+        after.contains(outline) && after.contains("moved here"),
+        "{after}"
+    );
+    for gone in ["moved away", "Alice", "w:moveTo", "Change"] {
+        assert!(!after.contains(gone), "{gone}: {after}");
+    }
+}
+
+#[test]
+fn a_note_stands_in_for_a_drawing_that_cannot_be_rebuilt() {
+    let policy = CdrPolicy::preset_default();
+    let types = r#"<c:Types xmlns:c="http://schemas.openxmlformats.org/package/2006/content-types"><c:Default Extension="emf" ContentType="image/x-emf"/><c:Default Extension="xml" ContentType="application/xml"/></c:Types>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.emf"/></Relationships>"#;
+    let docx = make_zip(&[
+        ("[Content_Types].xml", types.as_bytes()),
+        ("word/document.xml", b"<w:document xmlns:w=\"w\"/>"),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/media/image1.emf", b"\x01\0\0\0\x02"),
+        ("word/media/image2.bin", b"MZ"),
+    ]);
+    let kind = "document/office/word";
+    let (report, out) = protect_bytes(&docx, kind, "a.docx", &policy);
+    let out = out.unwrap_or_else(|| panic!("{:?}", report.issue_items));
+    let again = protect_bytes(&out, kind, "a.docx", &policy).0;
+    assert_eq!(
+        again.outcome,
+        CdrOutcome::Clean,
+        "{:?}",
+        again.sanitisation_items
+    );
+
+    let mut zip = zip::ZipArchive::new(Cursor::new(out)).unwrap();
+    let mut read = |name: &str| {
+        let mut part = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name(name).unwrap(), &mut part).unwrap();
+        part
+    };
+    assert!(read("word/media/image1.emf").starts_with(b"\x89PNG"));
+    let types = String::from_utf8(read("[Content_Types].xml")).unwrap();
+    let entry =
+        r#"<c:Override PartName="/word/media/image1.emf" ContentType="image/png"/></c:Types>"#;
+    assert!(types.ends_with(entry), "{types}");
+    let rels = String::from_utf8(read("word/_rels/document.xml.rels")).unwrap();
+    assert!(rels.contains("media/image1.emf"), "{rels}");
+    assert!(zip.by_name("word/media/image2.bin").is_err());
+}
+
+#[test]
+fn a_title_that_a_document_shows_stays_when_its_metadata_goes() {
+    let document = r#"<w:document xmlns:w="w"><w:body><w:sdt><w:sdtPr><w:alias w:val="Title"/><w:dataBinding w:xpath="/a:coreProperties[1]/b:title[1]" w:storeItemID="{6C3C8BC8-F283-45AE-878A-BAB7291924A1}"/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>Annual Report</w:t></w:r></w:sdtContent></w:sdt></w:body></w:document>"#;
+    let parts = [("word/document.xml", document)];
+    let kind = "document/office/word";
+    let after = rebuilt_part(&parts, kind, "a.docx", "word/document.xml");
+    assert!(
+        after.contains("Annual Report") && after.contains("w:sdtPr"),
+        "{after}"
+    );
+    assert!(!after.contains("dataBinding"), "{after}");
+
+    let content = r#"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:svg="s"><office:body><office:text><text:p><text:title>Annual <text:s/>Report</text:title> by <text:author-name text:fixed="false">A. Citizen</text:author-name>, page <text:page-number>1</text:page-number></text:p><svg:title>Alt text</svg:title></office:text></office:body></office:document-content>"#;
+    let odt = make_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let policy = CdrPolicy::preset_default();
+    let (report, out) = protect_bytes(&odt, "document/odt/text", "a.odt", &policy);
+    let out = out.unwrap_or_else(|| panic!("{:?}", report.issue_items));
+    let mut zip = zip::ZipArchive::new(Cursor::new(out)).unwrap();
+    let mut after = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("content.xml").unwrap(), &mut after).unwrap();
+    let shown = "<text:p>Annual <text:s/>Report by A. Citizen, page <text:page-number>1</text:page-number></text:p>";
+    assert!(after.contains(shown), "{after}");
+    assert!(after.contains("<svg:title>Alt text</svg:title>"), "{after}");
+}
+
+#[test]
+fn a_bar_in_a_text_or_a_sheet_name_does_not_make_a_formula_dangerous() {
+    let formulas = [
+        ("A1&amp;\" | \"&amp;B1", true),
+        ("'Q1|Q2'!A1+1", true),
+        ("\"say \"\"a|b\"\"\"&amp;A1", true),
+        ("cmd|' /C calc'!A0", false),
+        ("'C:\\a.exe'|topic!item", false),
+        ("\"a\"&amp;cmd|x!y", false),
+    ];
+    let cells: String = formulas
+        .iter()
+        .map(|(formula, _)| format!("<c><f>{formula}</f><v>1</v></c>"))
+        .collect();
+    let sheet = format!("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row>{cells}</row></sheetData></worksheet>");
+    let parts = [
+        ("xl/workbook.xml", "<workbook/>"),
+        ("xl/worksheets/sheet1.xml", &sheet),
+    ];
+    let kind = "document/office/excel";
+    let after = rebuilt_part(&parts, kind, "a.xlsx", "xl/worksheets/sheet1.xml");
+    let after = after.replace("&quot;", "\"").replace("&apos;", "'");
+    for (formula, stays) in formulas {
+        let written = after.contains(&format!("<f>{formula}</f>"));
+        assert_eq!(written, stays, "{formula}: {after}");
+    }
 }

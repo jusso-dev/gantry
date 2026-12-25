@@ -13,8 +13,9 @@ use super::html_svg::{looks_like_svg, protect_html_svg};
 use super::image::{detect_image_format, protect_image};
 use super::ooxml::decode_xml_bytes;
 use super::{
-    canonicalize_zip_rel_path, is_timed_out, is_zip_slip_path, make_item, sha256_hex,
-    zip_has_trailing_after_eocd, ReportCollector, MIN_ZIP_EXPANSION_FLOOR_BYTES,
+    canonicalize_zip_rel_path, formula_uses_dde, is_timed_out, is_vector_drawing, is_zip_slip_path,
+    make_item, sha256_hex, zip_has_trailing_after_eocd, ReportCollector, DRAWING_REMOVED,
+    MIN_EXPANSION_FLOOR_BYTES,
 };
 
 const MAX_ODF_ENTRIES: usize = 2_048;
@@ -114,6 +115,141 @@ fn is_stripped_odf_part_path(path_lower: &str) -> bool {
         || path_lower == "objectreplacements"
         || path_lower.starts_with("objectreplacements/")
         || path_lower.starts_with("object ")
+}
+
+/// Whether an element shows something from the metadata of the file, or who has it open. The text
+/// that it shows is kept instead, because a program would look the value up again and find nothing.
+fn shows_metadata(qname: &str) -> bool {
+    let Some(name) = qname.strip_prefix("text:") else {
+        return false;
+    };
+    name.starts_with("author-")
+        || name.starts_with("sender-")
+        || matches!(
+            name,
+            "creator"
+                | "description"
+                | "editing-cycles"
+                | "editing-duration"
+                | "initial-creator"
+                | "keywords"
+                | "print-date"
+                | "print-time"
+                | "printed-by"
+                | "creation-date"
+                | "creation-time"
+                | "modification-date"
+                | "modification-time"
+                | "subject"
+                | "title"
+                | "user-defined"
+        )
+}
+
+/// The folder of a document inside this one, if this is one of its parts: `object 1` for
+/// `object 1/content.xml`. Charts, formulas, and tables from a spreadsheet are kept like that, as
+/// the same kind of XML that the outer document is made of. The name can be anything.
+fn inner_document(path_lower: &str) -> Option<&str> {
+    let (folder, part) = path_lower.split_once('/')?;
+    let is_part = matches!(
+        part,
+        "content.xml" | "styles.xml" | "meta.xml" | "settings.xml"
+    );
+    let is_other = matches!(
+        folder,
+        "basic"
+            | "configurations2"
+            | "dialogs"
+            | "fonts"
+            | "meta-inf"
+            | "objectreplacements"
+            | "pictures"
+            | "scripts"
+            | "thumbnails"
+            | "versions"
+    );
+    (is_part && !is_other).then_some(folder)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InnerKind {
+    /// A chart or a formula, which can hold nothing else.
+    Drawn,
+    /// A whole spreadsheet, text, or presentation.
+    Document,
+}
+
+/// What the content of an inner document is, or `None` if it is something else.
+fn inner_document_kind(content: &[u8]) -> Option<InnerKind> {
+    let (text, _) = decode_xml_bytes(content);
+    let mut reader = Reader::from_str(&text);
+    let mut in_document = false;
+    let mut in_body = false;
+    loop {
+        let name = match reader.read_event().ok()? {
+            Event::Start(e) => e.local_name().as_ref().to_ascii_lowercase(),
+            Event::Empty(e) if in_body => e.local_name().as_ref().to_ascii_lowercase(),
+            Event::Eof => return None,
+            _ => continue,
+        };
+        match name.as_str() {
+            "math" if !in_document => return Some(InnerKind::Drawn),
+            "document-content" => in_document = true,
+            _ if !in_document => return None,
+            "body" => in_body = true,
+            "chart" if in_body => return Some(InnerKind::Drawn),
+            _ if in_body => return Some(InnerKind::Document),
+            _ => {}
+        }
+    }
+}
+
+/// Which parts of a package are still there.
+#[derive(Debug, Default)]
+struct OdfParts {
+    kept: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    /// Drawings that a picture stands in for, under the name of the drawing.
+    replaced: BTreeSet<String>,
+}
+
+impl OdfParts {
+    fn has(parts: &BTreeSet<String>, path: &str) -> bool {
+        let inside = format!("{path}/");
+        let next = parts.range(inside.clone()..).next();
+        parts.contains(path) || next.is_some_and(|part| part.starts_with(&inside))
+    }
+
+    /// The part that a link in the part at `path` leads to, if that is within the package.
+    fn target(path: &str, link: &str) -> Option<String> {
+        let link = link.trim();
+        if link.is_empty() || link.starts_with(['#', '/']) || link.contains(':') {
+            return None;
+        }
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let link = link.replace("%20", " ");
+        Some(canonicalize_zip_rel_path(&format!("{folder}/{link}")))
+    }
+
+    /// Whether a link leads to a part that was removed. LibreOffice does not open a document with a
+    /// picture missing.
+    fn is_gone(&self, path: &str, link: &str) -> bool {
+        Self::target(path, link).is_some_and(|target| {
+            Self::has(&self.removed, &target) && !Self::has(&self.kept, &target)
+        })
+    }
+
+    /// Whether an element shows a document inside this one, which is rebuilt like the rest.
+    fn shows_inner_document(&self, path: &str, element: &BytesStart<'_>) -> bool {
+        element.local_name().as_ref() == "object"
+            && element.attributes().flatten().any(|attr| {
+                let link = attr.normalized_value(quick_xml::XmlVersion::default());
+                let target = link.ok().and_then(|link| Self::target(path, &link));
+                attr.key.local_name().as_ref() == "href"
+                    && target
+                        .is_some_and(|folder| self.kept.contains(&format!("{folder}/content.xml")))
+            })
+    }
 }
 
 /// ODF 1.2/1.3 package part allow-list. Parts outside this allow-list (arbitrary binaries,
@@ -351,7 +487,7 @@ fn contains_odf_formula_func(upper: &str, func: &str) -> bool {
 
 fn classify_odf_formula(raw: &str) -> Option<OdfFormulaThreat> {
     let upper = raw.to_ascii_uppercase();
-    if upper.contains('|')
+    if formula_uses_dde(raw)
         || upper.contains("CMD.EXE")
         || upper.contains("POWERSHELL")
         || [
@@ -361,7 +497,6 @@ fn classify_odf_formula(raw: &str) -> Option<OdfFormulaThreat> {
             "REGISTER.ID",
             "EXEC",
             "RUN",
-            "FORMULA",
             "FOPEN",
         ]
         .iter()
@@ -392,6 +527,7 @@ fn classify_odf_formula(raw: &str) -> Option<OdfFormulaThreat> {
 fn filter_odf_tag_attrs(
     e: &BytesStart<'_>,
     path: &str,
+    parts: &OdfParts,
     policy: &CdrPolicy,
     collector: &mut ReportCollector,
 ) -> Result<Option<BytesStart<'static>>, String> {
@@ -403,6 +539,13 @@ fn filter_odf_tag_attrs(
         let is_href = raw_k.eq_ignore_ascii_case("xlink:href") || local_k == "href";
         if is_href {
             match classify_odf_href(val) {
+                HrefClass::SafeInternal if parts.is_gone(path, val) => {
+                    for (drop, (key, ..)) in drop_mask.iter_mut().zip(&attrs) {
+                        *drop |= key.to_ascii_lowercase().starts_with("xlink:");
+                    }
+                    drop_mask[idx] = true;
+                    any_dropped = true;
+                }
                 HrefClass::SafeInternal => {}
                 HrefClass::DangerousScript => {
                     if collector.apply(
@@ -505,6 +648,7 @@ fn filter_odf_tag_attrs(
 fn rewrite_odf_content_xml(
     path: &str,
     xml: &str,
+    parts: &OdfParts,
     policy: &CdrPolicy,
     started: Instant,
     collector: &mut ReportCollector,
@@ -515,6 +659,7 @@ fn rewrite_odf_content_xml(
     let mut skip_depth: usize = 0;
     let mut changed = false;
     let mut elem_count = 0usize;
+    let mut unlinked_fields = false;
 
     loop {
         if elem_count.is_multiple_of(1024)
@@ -531,8 +676,15 @@ fn rewrite_odf_content_xml(
                 }
                 let qname = e.name().as_ref().to_string();
                 let (_, local) = split_qname_lower(&qname);
+                if policy.ooxml.metadata == PolicyAction::Sanitise && shows_metadata(&qname) {
+                    changed = true;
+                    unlinked_fields = true;
+                    continue;
+                }
 
-                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES) {
+                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES)
+                    && !parts.shows_inner_document(path, &e)
+                {
                     if collector.apply(
                         policy.ooxml.macros,
                         6008,
@@ -568,7 +720,7 @@ fn rewrite_odf_content_xml(
                     }
                 }
 
-                match filter_odf_tag_attrs(&e, path, policy, collector) {
+                match filter_odf_tag_attrs(&e, path, parts, policy, collector) {
                     Ok(Some(updated)) => {
                         changed = true;
                         if writer.write_event(Event::Start(updated)).is_err() {
@@ -614,7 +766,9 @@ fn rewrite_odf_content_xml(
                 let qname = e.name().as_ref().to_string();
                 let (_, local) = split_qname_lower(&qname);
 
-                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES) {
+                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES)
+                    && !parts.shows_inner_document(path, &e)
+                {
                     if collector.apply(
                         policy.ooxml.macros,
                         6008,
@@ -653,7 +807,7 @@ fn rewrite_odf_content_xml(
                     }
                 }
 
-                match filter_odf_tag_attrs(&e, path, policy, collector) {
+                match filter_odf_tag_attrs(&e, path, parts, policy, collector) {
                     Ok(Some(updated)) => {
                         changed = true;
                         if writer.write_event(Event::Empty(updated)).is_err() {
@@ -694,6 +848,11 @@ fn rewrite_odf_content_xml(
             Ok(Event::End(e)) => {
                 if skip_depth > 0 {
                     skip_depth -= 1;
+                    continue;
+                }
+                if policy.ooxml.metadata == PolicyAction::Sanitise
+                    && shows_metadata(e.name().as_ref())
+                {
                     continue;
                 }
                 if writer.write_event(Event::End(e.into_owned())).is_err() {
@@ -771,6 +930,16 @@ fn rewrite_odf_content_xml(
     }
 
     collector.object_count = collector.object_count.saturating_add(elem_count);
+    if unlinked_fields {
+        collector.record_remedy(
+            6010,
+            "ODF-META",
+            "odf.metadata",
+            path,
+            "Kept the text of fields that show metadata, without the link to it",
+            "low",
+        );
+    }
     if changed {
         (writer.into_inner().into_inner(), true)
     } else {
@@ -784,6 +953,7 @@ fn rewrite_odf_content_xml(
 fn scrub_odf_meta_xml(
     path: &str,
     xml: &str,
+    parts: &OdfParts,
     policy: &CdrPolicy,
     started: Instant,
     collector: &mut ReportCollector,
@@ -859,7 +1029,7 @@ fn scrub_odf_meta_xml(
                     }
                 }
 
-                match filter_odf_tag_attrs(&e, path, policy, collector) {
+                match filter_odf_tag_attrs(&e, path, parts, policy, collector) {
                     Ok(Some(updated)) => {
                         changed = true;
                         if writer.write_event(Event::Start(updated)).is_err() {
@@ -949,7 +1119,7 @@ fn scrub_odf_meta_xml(
                     }
                 }
 
-                match filter_odf_tag_attrs(&e, path, policy, collector) {
+                match filter_odf_tag_attrs(&e, path, parts, policy, collector) {
                     Ok(Some(updated)) => {
                         changed = true;
                         if writer.write_event(Event::Empty(updated)).is_err() {
@@ -1090,12 +1260,38 @@ fn scrub_odf_meta_xml(
     }
 }
 
+/// The entry of a drawing that a picture stands in for, with the type of the picture.
+fn as_picture_entry(
+    e: &BytesStart<'_>,
+    local: &str,
+    parts: &OdfParts,
+) -> Option<BytesStart<'static>> {
+    if local != "file-entry" || parts.replaced.is_empty() {
+        return None;
+    }
+    let attrs = extract_xml_attrs(e).ok()?;
+    let path = attrs.iter().find(|(_, key, _)| key == "full-path")?;
+    if !parts.replaced.contains(&canonicalize_zip_rel_path(&path.2)) {
+        return None;
+    }
+    let mut entry = BytesStart::new(e.name().as_ref().to_string());
+    for (key, local, value) in &attrs {
+        let value = if local == "media-type" {
+            "image/png"
+        } else {
+            value
+        };
+        entry.push_attribute((key.as_str(), value));
+    }
+    Some(entry)
+}
+
 /// Prune stripped parts from `META-INF/manifest.xml` so LibreOffice / ODF readers open
 /// the rebuilt archive cleanly without broken manifest references.
 fn rewrite_odf_manifest_xml(
     path: &str,
     xml: &str,
-    removed_parts_lower: &BTreeSet<String>,
+    parts: &OdfParts,
     policy: &CdrPolicy,
     started: Instant,
     collector: &mut ReportCollector,
@@ -1117,13 +1313,12 @@ fn rewrite_odf_manifest_xml(
         if full_path.is_empty() {
             return Ok(false);
         }
-        if removed_parts_lower.contains(&full_path) {
+        if parts.removed.contains(&full_path) {
             return Ok(true);
         }
-        if policy.ooxml.macros == PolicyAction::Sanitise && is_stripped_odf_part_path(&full_path) {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(policy.ooxml.macros == PolicyAction::Sanitise
+            && is_stripped_odf_part_path(&full_path)
+            && !OdfParts::has(&parts.kept, &full_path))
     };
 
     loop {
@@ -1159,7 +1354,10 @@ fn rewrite_odf_manifest_xml(
                         }
                     }
                 }
-                if writer.write_event(Event::Start(e.into_owned())).is_err() {
+                let picture = as_picture_entry(&e, &local, parts);
+                changed |= picture.is_some();
+                let e = picture.unwrap_or_else(|| e.into_owned());
+                if writer.write_event(Event::Start(e)).is_err() {
                     record_odf_malformed(
                         path,
                         format!("XML writer failure in {path}"),
@@ -1193,7 +1391,10 @@ fn rewrite_odf_manifest_xml(
                         }
                     }
                 }
-                if writer.write_event(Event::Empty(e.into_owned())).is_err() {
+                let picture = as_picture_entry(&e, &local, parts);
+                changed |= picture.is_some();
+                let e = picture.unwrap_or_else(|| e.into_owned());
+                if writer.write_event(Event::Empty(e)).is_err() {
                     record_odf_malformed(
                         path,
                         format!("XML writer failure in {path}"),
@@ -1433,6 +1634,7 @@ pub(crate) fn protect_odf_with_budget(
     let mut total_rebuilt_bytes: u64 = 0;
     let mut seen_names_lower: BTreeSet<String> = BTreeSet::new();
     let mut removed_parts_lower: BTreeSet<String> = BTreeSet::new();
+    let mut replaced_drawings: BTreeSet<String> = BTreeSet::new();
     let mut mimetype_bytes: Option<Vec<u8>> = None;
     let mut kept_entries: Vec<(String, Vec<u8>)> = Vec::new();
 
@@ -1533,7 +1735,7 @@ pub(crate) fn protect_odf_with_budget(
             );
             break;
         }
-        if declared_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if declared_size > MIN_EXPANSION_FLOOR_BYTES
             && (declared_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             record_odf_malformed(
@@ -1624,7 +1826,7 @@ pub(crate) fn protect_odf_with_budget(
             );
             break;
         }
-        if actual_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if actual_size > MIN_EXPANSION_FLOOR_BYTES
             && (actual_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             record_odf_malformed(
@@ -1637,7 +1839,7 @@ pub(crate) fn protect_odf_with_budget(
         }
         *shared_uncompressed = shared_uncompressed.saturating_add(actual_size);
         total_this_archive = total_this_archive.saturating_add(actual_size);
-        if total_this_archive > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if total_this_archive > MIN_EXPANSION_FLOOR_BYTES
             && (total_this_archive as f64 / bytes.len().max(1) as f64) > max_ratio
         {
             record_odf_malformed(
@@ -1676,11 +1878,19 @@ pub(crate) fn protect_odf_with_budget(
             continue;
         }
 
+        if inner_document(&name_lower).is_some() {
+            kept_entries.push((name, buf));
+            continue;
+        }
+
         // Drop Basic/**, Scripts/**, Configurations2/**, ObjectReplacements/**, Object */**
         if is_stripped_odf_part_path(&name_lower) {
-            // LibreOffice puts toolbar settings in nearly every file, and charts in objects.
+            // LibreOffice puts toolbar settings in nearly every file.
             let (code, what, risk) = if name_lower.starts_with("configurations2") {
                 ("ODF-SETTINGS", "toolbar settings", "low")
+            } else if name_lower.starts_with("objectreplacements") {
+                // Drawn again from the object itself.
+                ("ODF-IMAGE", "preview of an object", "low")
             } else if name_lower.starts_with("object") {
                 ("ODF-OBJECT", "embedded object", "medium")
             } else {
@@ -1983,17 +2193,34 @@ pub(crate) fn protect_odf_with_budget(
                             }
                         }
                     } else {
-                        // Drop unrecognized non-image/non-SVG files smuggled into Pictures/ or Thumbnails/
-                        collector.record_remedy(
-                            6012,
-                            "ODF-NONSPEC",
-                            "odf.structure",
-                            &name,
-                            format!(
-                                "Dropped unrecognized non-image file '{name}' from OpenDocument media directory"
-                            ),
-                            "high",
-                        );
+                        // Drawings (WMF, EMF, and LibreOffice's own format) are common but cannot
+                        // be rebuilt. Anything else was smuggled into Pictures/ or Thumbnails/.
+                        if is_vector_drawing(&name_lower, &buf) {
+                            collector.record_remedy(
+                                6011,
+                                "ODF-IMAGE",
+                                "odf.embedded_images",
+                                &name,
+                                format!(
+                                    "Replaced the drawing '{name}', which cannot be rebuilt, with a note"
+                                ),
+                                "medium",
+                            );
+                            replaced_drawings.insert(name_lower);
+                            kept_entries.push((name, DRAWING_REMOVED.to_vec()));
+                            continue;
+                        } else {
+                            collector.record_remedy(
+                                6012,
+                                "ODF-NONSPEC",
+                                "odf.structure",
+                                &name,
+                                format!(
+                                    "Dropped unrecognized non-image file '{name}' from OpenDocument media directory"
+                                ),
+                                "high",
+                            );
+                        }
                         removed_parts_lower.insert(name_lower);
                         continue;
                     }
@@ -2030,6 +2257,60 @@ pub(crate) fn protect_odf_with_budget(
         );
     }
 
+    // A document inside this one has to be what its name says.
+    let inner: BTreeSet<String> = kept_entries
+        .iter()
+        .filter_map(|(name, _)| inner_document(&name.to_ascii_lowercase()).map(str::to_string))
+        .collect();
+    for folder in inner {
+        let content = format!("{folder}/content.xml");
+        let content = kept_entries
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase() == content);
+        match content.and_then(|(_, data)| inner_document_kind(data)) {
+            Some(InnerKind::Drawn) => {}
+            Some(InnerKind::Document) => {
+                if policy.ooxml.embedded_files == PolicyAction::Disallow {
+                    collector.apply(
+                        PolicyAction::Disallow,
+                        6008,
+                        "ODF-OBJECT",
+                        "odf.scripts",
+                        &folder,
+                        "Document embedded in an OpenDocument file",
+                        "medium",
+                    );
+                }
+            }
+            None => {
+                collector.record_remedy(
+                    6008,
+                    "ODF-OBJECT",
+                    "odf.scripts",
+                    &folder,
+                    "Removed an embedded object that is not a document",
+                    "medium",
+                );
+                kept_entries.retain(|(name, _)| {
+                    let name = name.to_ascii_lowercase();
+                    let is_part = inner_document(&name) == Some(folder.as_str());
+                    if is_part {
+                        removed_parts_lower.insert(name);
+                    }
+                    !is_part
+                });
+            }
+        }
+    }
+    let parts = OdfParts {
+        kept: kept_entries
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect(),
+        removed: removed_parts_lower,
+        replaced: replaced_drawings,
+    };
+
     // Second pass: rewrite content.xml, styles.xml, settings.xml, meta.xml, *.rdf, and META-INF/manifest.xml
     let mut final_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(kept_entries.len());
     if !collector.disallowed {
@@ -2061,13 +2342,13 @@ pub(crate) fn protect_odf_with_budget(
                     break;
                 }
             }
-            if lower == "meta.xml" {
+            if lower == "meta.xml" || lower.ends_with("/meta.xml") {
                 let (text, was_utf16) = decode_xml_bytes(&data);
                 if was_utf16 {
                     collector.modified = true;
                 }
                 let (rewritten, changed) =
-                    scrub_odf_meta_xml(&name, &text, policy, started, &mut collector);
+                    scrub_odf_meta_xml(&name, &text, &parts, policy, started, &mut collector);
                 if changed || was_utf16 {
                     final_entries.push((name, rewritten));
                 } else {
@@ -2078,14 +2359,8 @@ pub(crate) fn protect_odf_with_budget(
                 if was_utf16 {
                     collector.modified = true;
                 }
-                let (rewritten, changed) = rewrite_odf_manifest_xml(
-                    &name,
-                    &text,
-                    &removed_parts_lower,
-                    policy,
-                    started,
-                    &mut collector,
-                );
+                let (rewritten, changed) =
+                    rewrite_odf_manifest_xml(&name, &text, &parts, policy, started, &mut collector);
                 if changed || was_utf16 {
                     final_entries.push((name, rewritten));
                 } else {
@@ -2102,7 +2377,7 @@ pub(crate) fn protect_odf_with_budget(
                     collector.modified = true;
                 }
                 let (rewritten, changed) =
-                    rewrite_odf_content_xml(&name, &text, policy, started, &mut collector);
+                    rewrite_odf_content_xml(&name, &text, &parts, policy, started, &mut collector);
                 if changed || was_utf16 {
                     final_entries.push((name, rewritten));
                 } else {
@@ -2145,7 +2420,7 @@ pub(crate) fn protect_odf_with_budget(
         format!(
             "Inspected OpenDocument container ({} kept part(s), {} removed part(s))",
             final_entries.len() + 1,
-            removed_parts_lower.len()
+            parts.removed.len()
         ),
         "low",
         "inspected",
@@ -2337,6 +2612,135 @@ mod tests {
         let mut out = buf.into_inner();
         out.extend_from_slice(b"TRAILING_POLYGLOT_PAYLOAD");
         out
+    }
+
+    #[test]
+    fn charts_are_kept_and_nothing_points_to_what_was_removed() {
+        const NAMES: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+        let part = |body: &str| {
+            format!("<office:document-content {NAMES}><office:body>{body}</office:body></office:document-content>")
+        };
+        let content = part(concat!(
+            r#"<office:text><draw:object xlink:href="./Object 1" xlink:type="simple"/>"#,
+            r#"<draw:image xlink:href="./ObjectReplacements/Object 1" xlink:type="simple"/>"#,
+            r#"<draw:object xlink:href="./Object%202"/><draw:object xlink:href="./Object 3"/>"#,
+            r#"<draw:object xlink:href="./Object 4"/><draw:object xlink:href="Object 9"/>"#,
+            r#"<draw:image xlink:href="Pictures/plan.wmf" xlink:show="embed" draw:name="plan"/>"#,
+            r#"<draw:image xlink:href="Pictures/logo.png"/>"#,
+            r#"<draw:image xlink:href="Pictures/b.bin" draw:name="b"/></office:text>"#,
+        ));
+        let chart = part(
+            r#"<office:chart><office:script>a</office:script><draw:image xlink:href="https://a.example/b"/>Sales</office:chart>"#,
+        );
+        let table = part("<office:spreadsheet>Costs</office:spreadsheet>");
+        let manifest = [
+            "Object 1/",
+            "Object 1/content.xml",
+            "Object 3",
+            "Object 4/",
+            "ObjectReplacements/Object 1",
+            "Pictures/plan.wmf",
+        ]
+        .map(|path| {
+            format!(r#"<manifest:file-entry manifest:full-path="{path}" manifest:media-type="a"/>"#)
+        })
+        .concat();
+        let manifest = format!(
+            r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">{manifest}</manifest:manifest>"#
+        );
+        let mut logo = make_dirty_png_with_trailing();
+        logo.truncate(logo.len() - b"TRAILING_POLYGLOT_PAYLOAD".len());
+        let parts: Vec<(&str, &[u8])> = vec![
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("content.xml", content.as_bytes()),
+            ("Object 1/content.xml", chart.as_bytes()),
+            ("Object 1/Pictures/a.bin", b"MZ"),
+            (
+                "Object 2/content.xml",
+                br#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>"#,
+            ),
+            ("Object 3", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"),
+            ("Object 4/content.xml", b"<html><script/></html>"),
+            ("Object_5/content.xml", table.as_bytes()),
+            ("ObjectReplacements/Object 1", b"VCLMTF"),
+            ("Pictures/plan.wmf", b"\xD7\xCD\xC6\x9A\0\0"),
+            ("Pictures/logo.png", &logo),
+            ("Pictures/b.bin", b"MZ"),
+            ("META-INF/manifest.xml", manifest.as_bytes()),
+        ];
+        let entries: Vec<_> = parts
+            .iter()
+            .map(|(name, data)| match *name {
+                "mimetype" => (*name, *data, CompressionMethod::Stored),
+                _ => (*name, *data, CompressionMethod::Deflated),
+            })
+            .collect();
+        let protect = |bytes: &[u8], policy: &CdrPolicy| {
+            let sha = sha256_hex(bytes);
+            protect_odf(
+                bytes,
+                "document/odt/text",
+                "a.odt",
+                "a.odt",
+                &sha,
+                policy,
+                Instant::now(),
+            )
+        };
+        let odt = build_zip(&entries);
+        let mut policy = CdrPolicy::preset_default();
+        let (report, clean) = protect(&odt, &policy);
+        let clean = clean.unwrap_or_else(|| panic!("{:?}", report.issue_items));
+        assert_eq!(protect(&clean, &policy).0.outcome, CdrOutcome::Clean);
+
+        let mut zip = ZipArchive::new(Cursor::new(&clean)).unwrap();
+        let mut read = |name: &str| {
+            let mut text = String::new();
+            let part = zip.by_name(name).ok();
+            part.map(|mut part| part.read_to_string(&mut text).unwrap());
+            text
+        };
+        let content = read("content.xml");
+        for kept in [
+            r#"xlink:href="./Object 1""#,
+            r#"xlink:href="./Object%202""#,
+            r#"xlink:href="Pictures/logo.png""#,
+            r#"xlink:href="Pictures/plan.wmf""#,
+            r#"<draw:image draw:name="b"/>"#,
+        ] {
+            assert!(content.contains(kept), "{kept}: {content}");
+        }
+        for gone in ["Object 3", "Object 4", "Object 9", "Replacements", "b.bin"] {
+            assert!(!content.contains(gone), "{gone}: {content}");
+        }
+        let chart = read("Object 1/content.xml");
+        assert!(chart.contains("Sales"), "{chart}");
+        assert!(
+            !chart.contains("script") && !chart.contains("a.example"),
+            "{chart}"
+        );
+        assert!(read("Object 2/content.xml").contains("<mi>x</mi>"));
+        assert!(read("Object_5/content.xml").contains("Costs"));
+        assert!(read("Object 4/content.xml").is_empty());
+        let manifest = read("META-INF/manifest.xml");
+        assert!(manifest.contains(r#""Object 1/""#) && !manifest.contains("Object 4"));
+        // A picture that says so stands in for the drawing.
+        let entry = r#"manifest:full-path="Pictures/plan.wmf" manifest:media-type="image/png""#;
+        assert!(manifest.contains(entry), "{manifest}");
+        let mut note = Vec::new();
+        let mut plan = zip.by_name("Pictures/plan.wmf").unwrap();
+        plan.read_to_end(&mut note).unwrap();
+        assert_eq!(note, DRAWING_REMOVED);
+        drop(plan);
+
+        // A whole document inside this one is an embedded file, and a chart is not.
+        policy.ooxml.embedded_files = PolicyAction::Disallow;
+        assert!(protect(&odt, &policy).1.is_none());
+        let without: Vec<_> = entries
+            .into_iter()
+            .filter(|(name, ..)| !name.starts_with("Object_5"))
+            .collect();
+        assert!(protect(&build_zip(&without), &policy).1.is_some());
     }
 
     #[test]

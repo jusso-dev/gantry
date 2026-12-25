@@ -559,7 +559,7 @@ Overlapping matches are resolved by priority (secrets 5, financial 4, government
 | `DLP-AU-BSB` | Australian Bank-State-Branch (BSB) | financial | medium | `DLP-2` | `NNN-NNN` or `NNN NNN`, not starting `00`, not part of a longer space-grouped number, **and** context: `bsb`, `eft`, `bank state branch`, `direct debit`, `bank account`. |
 | `DLP-AU-MEDICARE` | Australian Medicare Number | government_id | high | `DLP-2` | 10 digits, first digit 2 to 6, weighted check digit, **and** context `medicare`. |
 | `DLP-US-SSN` | US Social Security Number | government_id | high | `DLP-2` | `NNN-NN-NNNN`, area not 000, 666 or 900+, group and serial not zero. **No context required.** |
-| `DLP-AU-TFN` | Australian Tax File Number (TFN) | government_id | high | `DLP-2` | 9 digits, ATO mod-11 weights, all-identical digits rejected. Context (`tfn`, `ato`, `tax file`, `tax_file`, `taxfile`, `australian taxation`) is required **only for unformatted** `NNNNNNNNN`. `NNN NNN NNN` and `NNN-NNN-NNN` need no context. |
+| `DLP-AU-TFN` | Australian Tax File Number (TFN) | government_id | high | `DLP-2` | 9 digits, ATO mod-11 weights, all-identical digits rejected. Context (`tfn`, `ato`, `tax file`, `tax_file`, `taxfile`, `australian taxation`) is required **only for unformatted** `NNNNNNNNN`. `NNN NNN NNN` and `NNN-NNN-NNN` need no context, unless five or more other numbers surround them on the same line, as in a table of figures. Attributes that hold the outline of a drawing are not searched. |
 | `DLP-AU-PASSPORT` | Australian Passport Number | government_id | high | `DLP-2` | A prefix (`PA PB PC PD PE RA RB N E M L D C R`) plus 7 digits, **and** context: `passport`, `travel document`, `dfat`. |
 | `DLP-PII-EMAIL` | Email Address | pii | low | `DLP-2` | E-mail address pattern. Only when the PII action is not `allow`. |
 | `DLP-PII-PHONE` | Phone Number | pii | low | `DLP-2` | International, bracketed area code, `04xx xxx xxx`, or `xxx xxx xxxx` forms with 9 to 15 digits. Only when the PII action is not `allow`. |
@@ -611,6 +611,12 @@ Everything that is listed and does not score is `CDR-2` if it could not be made 
 
 Other presets (`strict`, `permissive`) exist, but the pipeline service always uses `default` (see 9.4).
 
+**What a reader sees stays.** Pages keep their text, pictures, tables, and charts. What is removed on purpose:
+
+- Drawings in WMF and EMF format, and in LibreOffice's own, cannot be rebuilt. A picture with the words "Drawing removed" stands in for each.
+- A chart or table inside an OpenDocument file is rebuilt like the document around it. Other embedded objects are removed, and nothing in the document points to them any more.
+- Fields, such as a page number, a date, or the title on a cover page, are kept as the text that they show. Fields that load something or start a program (`DDE`, `LINK`, `INCLUDETEXT`, `INCLUDEPICTURE`) are removed in RTF files together with their text.
+
 ### 9.3 Permanent catalogue (64 items)
 
 The catalogue gives each finding a permanent numeric ID. The "Scores as" column shows how the code maps to a heuristic in the service.
@@ -653,7 +659,7 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 3004 | `HTML-URI` | html_svg.external_uris | high | Executable or unsafe URI scheme (javascript:, vbscript:, data:text/html) | CDR-3 |
 | 3005 | `SVG-XXE` | html_svg.xml_entities | high | XML DTD or internal entity declaration | CDR-1 |
 | 4001 | `IMG-METADATA` | image.metadata | medium | Image metadata (EXIF, XMP, IPTC, comments, or ancillary chunks) | None; CDR-2 if it was blocked |
-| 4002 | `IMG-TRAILING` | image.trailing_data | high | Trailing polyglot data appended after image EOF or IEND marker | CDR-1 |
+| 4002 | `IMG-TRAILING` | image.trailing_data | high | Trailing polyglot data appended after image EOF or IEND marker | CDR-1; none if it is only zeros |
 | 4003 | `IMG-REENCODE` | image.structure | low | Image pixel buffer decoded and cleanly re-encoded | None; CDR-2 if it was blocked |
 | 4004 | `IMG-DIMLIMIT` | image.structure | high | A picture is over 52 megapixels or 16,384 pixels on a side, or its pixels take more than 200 MiB | CDR-1 |
 | 5001 | `ARCH-ZIPSLIP-NORM` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) normalised | CDR-1 |
@@ -810,8 +816,9 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `PDF-POLYGLOT` | 1012 | CDR-2 |
 | `PDF-RICHMEDIA` | 1002 | CDR-2 |
 | `PDF-STREAMS` | 1010 | None; CDR-2 if it was blocked |
-| `PDF-TRAILER` | 1010 | CDR-1 (fallback) |
+| `PDF-TRAILER` | 1010 | None; CDR-2 if it was blocked |
 | `PDF-XFA` | 1003 | CDR-1 |
+| `RTF-FIELD` | 6006 | None; CDR-2 if it was blocked |
 | `RTF-LINK` | 6006 | CDR-2 |
 | `RTF-META` | 6006 | None; CDR-2 if it was blocked |
 | `RTF-GROUPS` | 6006 | None; CDR-2 if it was blocked |

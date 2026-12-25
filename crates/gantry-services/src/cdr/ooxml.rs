@@ -12,9 +12,9 @@ use zip::{CompressionMethod, ZipWriter};
 use super::html_svg::{looks_like_html, looks_like_svg, protect_html_svg};
 use super::image::{detect_image_format, protect_image};
 use super::{
-    canonicalize_zip_rel_path, default_mime_for_type, is_timed_out, is_zip_slip_path,
-    looks_like_zip, make_item, sha256_hex, zip_has_trailing_after_eocd, ReportCollector,
-    MIN_ZIP_EXPANSION_FLOOR_BYTES,
+    canonicalize_zip_rel_path, default_mime_for_type, formula_uses_dde, is_timed_out,
+    is_vector_drawing, is_zip_slip_path, looks_like_zip, make_item, sha256_hex,
+    zip_has_trailing_after_eocd, ReportCollector, DRAWING_REMOVED, MIN_EXPANSION_FLOOR_BYTES,
 };
 
 const MAX_OOXML_ENTRIES: usize = 2_048;
@@ -339,6 +339,20 @@ fn local_name_lower(qname: &str) -> String {
         None => qname,
     };
     local.to_ascii_lowercase()
+}
+
+/// Whether an element of Word holds what a tracked change removed: text, or how something looked
+/// before. The names of the latter are `rPrChange` for letters, `tblPrChange` for tables, and so on.
+fn is_tracked_removal(local: &str) -> bool {
+    matches!(
+        local,
+        "del" | "movefrom" | "tblgridchange" | "tblprexchange" | "numberingchange"
+    ) || local.ends_with("prchange")
+}
+
+/// Whether an element of Word marks where text that was moved starts or ends.
+fn is_move_marker(local: &str) -> bool {
+    local.starts_with("movefromrange") || local.starts_with("movetorange")
 }
 
 fn classify_ooxml_part(
@@ -781,6 +795,8 @@ fn rewrite_ooxml_xml_part(
 
     let mut skip_depth: usize = 0;
     let mut unwrap_stack: Vec<String> = Vec::new();
+    // How many outlines of a shape are open. `<a:moveTo>` in there is where a line starts.
+    let mut open_outlines = 0usize;
     let mut next_fld_span_id: usize = 0;
     let mut fld_span_stack: Vec<usize> = Vec::new();
     let mut fld_span_reported: BTreeSet<usize> = BTreeSet::new();
@@ -824,6 +840,7 @@ fn rewrite_ooxml_xml_part(
                         _ => {}
                     }
                 }
+                open_outlines += usize::from(local == "path");
 
                 // 1. DDE / ExternalLink / AttachedTemplate / OLE / ActiveX elements
                 if local == "ddelink" {
@@ -898,7 +915,7 @@ fn rewrite_ooxml_xml_part(
                     }
                 }
                 // 2. Tracked changes (`2009`): accept <w:ins>/<w:moveTo>, drop <w:del>/<w:moveFrom>
-                else if local == "ins" || local == "moveto" {
+                else if local == "ins" || (local == "moveto" && open_outlines == 0) {
                     if collector.apply(
                         policy.ooxml.tracked_changes,
                         2009,
@@ -912,11 +929,7 @@ fn rewrite_ooxml_xml_part(
                         changed = true;
                         continue;
                     }
-                } else if local == "del"
-                    || local == "movefrom"
-                    || local == "rprchange"
-                    || local == "pprchange"
-                {
+                } else if is_tracked_removal(&local) {
                     if collector.apply(
                         policy.ooxml.tracked_changes,
                         2009,
@@ -930,6 +943,21 @@ fn rewrite_ooxml_xml_part(
                         changed = true;
                         continue;
                     }
+                } else if local == "databinding" && policy.ooxml.metadata == PolicyAction::Sanitise
+                {
+                    // Word fills the title on a cover page in from the properties of the file, which
+                    // are gone. Without the link it keeps the text that is there.
+                    collector.record_remedy(
+                        2007,
+                        "OOXML-META",
+                        OoxmlRuleKind::Metadata.category(),
+                        path,
+                        "Unlinked a text box from the properties of the document",
+                        "low",
+                    );
+                    skip_depth = 1;
+                    changed = true;
+                    continue;
                 } else if is_word_settings && local == "trackrevisions" {
                     if collector.apply(
                         policy.ooxml.tracked_changes,
@@ -1257,6 +1285,38 @@ fn rewrite_ooxml_xml_part(
                         changed = true;
                         continue;
                     }
+                } else if is_tracked_removal(&local)
+                    || local == "ins"
+                    || (local == "moveto" && open_outlines == 0)
+                    || is_move_marker(&local)
+                {
+                    // Says who inserted or removed the end of a paragraph or a row, and when.
+                    if collector.apply(
+                        policy.ooxml.tracked_changes,
+                        2009,
+                        "OOXML-TRACKED",
+                        OoxmlRuleKind::TrackedChanges.category(),
+                        path,
+                        format!("Tracked change marker <{local}/> stripped"),
+                        "medium",
+                    ) {
+                        changed = true;
+                        continue;
+                    }
+                } else if local == "databinding" && policy.ooxml.metadata == PolicyAction::Sanitise
+                {
+                    // Word fills the title on a cover page in from the properties of the file, which
+                    // are gone. Without the link it keeps the text that is there.
+                    collector.record_remedy(
+                        2007,
+                        "OOXML-META",
+                        OoxmlRuleKind::Metadata.category(),
+                        path,
+                        "Unlinked a text box from the properties of the document",
+                        "low",
+                    );
+                    changed = true;
+                    continue;
                 } else if is_word_settings && local == "trackrevisions" {
                     if collector.apply(
                         policy.ooxml.tracked_changes,
@@ -1434,6 +1494,9 @@ fn rewrite_ooxml_xml_part(
                     continue;
                 }
                 let local = local_name_lower(e.name().as_ref());
+                if local == "path" {
+                    open_outlines = open_outlines.saturating_sub(1);
+                }
 
                 if in_instr_text && local == "instrtext" {
                     in_instr_text = false;
@@ -1766,7 +1829,7 @@ fn contains_excel_func(upper: &str, func: &str) -> bool {
 
 fn classify_excel_formula(formula: &str) -> Option<(OoxmlRuleKind, &'static str)> {
     let upper = formula.to_ascii_uppercase();
-    if formula.contains('|')
+    if formula_uses_dde(formula)
         || upper.contains("CMD.EXE")
         || upper.contains("POWERSHELL")
         || [
@@ -2587,6 +2650,8 @@ fn evaluate_content_type_elem(
 fn rewrite_ooxml_content_types(
     xml: &str,
     removed_parts_lower: &BTreeSet<String>,
+    // Drawings that a picture stands in for, under the name of the drawing.
+    replaced_drawings: &BTreeSet<String>,
     policy: &CdrPolicy,
     started: Instant,
     collector: &mut ReportCollector,
@@ -2688,6 +2753,25 @@ fn rewrite_ooxml_content_types(
                 if skip_depth > 0 {
                     skip_depth -= 1;
                     continue;
+                }
+                let name = e.name().as_ref().to_string();
+                if local_name_lower(&name) == "types" {
+                    let prefix = name
+                        .rsplit_once(':')
+                        .map(|(prefix, _)| format!("{prefix}:"));
+                    for part in replaced_drawings {
+                        let mut entry = BytesStart::new(format!(
+                            "{}Override",
+                            prefix.clone().unwrap_or_default()
+                        ));
+                        entry.push_attribute(("PartName", format!("/{part}").as_str()));
+                        entry.push_attribute(("ContentType", "image/png"));
+                        changed = true;
+                        if writer.write_event(Event::Empty(entry)).is_err() {
+                            record_malformed_xml(CT_PATH, "XML writer failure", collector);
+                            return (Vec::new(), false);
+                        }
+                    }
                 }
                 if writer.write_event(Event::End(e.into_owned())).is_err() {
                     record_malformed_xml(CT_PATH, "XML writer failure", collector);
@@ -2970,6 +3054,7 @@ pub(crate) fn protect_ooxml_with_budget(
         );
     }
     let mut removed_parts_lower: BTreeSet<String> = BTreeSet::new();
+    let mut replaced_drawings: BTreeSet<String> = BTreeSet::new();
     let mut allowed_parts_lower: BTreeSet<String> = BTreeSet::new();
     let mut seen_names_lower: BTreeSet<String> = BTreeSet::new();
     let mut kept_entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -3326,7 +3411,7 @@ pub(crate) fn protect_ooxml_with_budget(
                 None,
             );
         }
-        if declared_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if declared_size > MIN_EXPANSION_FLOOR_BYTES
             && (declared_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -3500,7 +3585,7 @@ pub(crate) fn protect_ooxml_with_budget(
                 None,
             );
         }
-        if actual_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if actual_size > MIN_EXPANSION_FLOOR_BYTES
             && (actual_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -3535,7 +3620,7 @@ pub(crate) fn protect_ooxml_with_budget(
         }
         *shared_uncompressed = shared_uncompressed.saturating_add(actual_size);
         total_this_archive = total_this_archive.saturating_add(actual_size);
-        if total_this_archive > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if total_this_archive > MIN_EXPANSION_FLOOR_BYTES
             && (total_this_archive as f64 / bytes.len().max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -4019,6 +4104,21 @@ pub(crate) fn protect_ooxml_with_budget(
                             );
                             continue;
                         }
+                        if is_vector_drawing(&name_lower, &buf) {
+                            collector.record_remedy(
+                                2014,
+                                "OOXML-IMAGE",
+                                OoxmlRuleKind::EmbeddedImages.category(),
+                                &name,
+                                format!(
+                                    "Replaced the drawing '{name}', which cannot be rebuilt, with a note"
+                                ),
+                                "medium",
+                            );
+                            replaced_drawings.insert(name.clone());
+                            kept_entries.push((name, DRAWING_REMOVED.to_vec()));
+                            continue;
+                        }
                         collector.record_remedy(
                             2014,
                             "OOXML-IMAGE",
@@ -4364,6 +4464,7 @@ pub(crate) fn protect_ooxml_with_budget(
             let (rewritten, changed) = rewrite_ooxml_content_types(
                 &text,
                 &removed_parts_lower,
+                &replaced_drawings,
                 policy,
                 started,
                 &mut collector,

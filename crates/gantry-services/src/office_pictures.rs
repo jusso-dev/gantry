@@ -4,6 +4,7 @@
 //! Drawings (EMF and WMF) are taken out too, because Office compresses them.
 
 use std::io::Read;
+use std::ops::Range;
 
 use crate::picture_text;
 use crate::xls::record;
@@ -33,15 +34,25 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Every drawing in a stream of a Word or PowerPoint file, and every picture if those can be read.
-/// Other parts of the file point at them, so this looks at every position.
-pub(crate) fn stored_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
-    let mut found = Vec::new();
+/// The pictures and drawings in a stream.
+#[derive(Debug, Default)]
+pub(crate) struct Pictures {
+    /// Every drawing, and every picture if those can be read.
+    pub files: Vec<Vec<u8>>,
+    /// Where they all are, whether they can be read or not.
+    pub places: Vec<Range<usize>>,
+}
+
+/// The pictures in a stream of a Word or PowerPoint file. Other parts of the file point at them, so
+/// this looks at every position.
+pub(crate) fn stored_pictures(stream: &[u8]) -> Pictures {
+    let mut found = Pictures::default();
     let mut at = 0;
     while at + 8 <= stream.len() {
         match stored_picture(&stream[at..]) {
             Some((picture, len)) => {
-                found.push(picture);
+                found.files.extend(picture);
+                found.places.push(at..at + len);
                 at += len;
             }
             None => at += 1,
@@ -50,12 +61,13 @@ pub(crate) fn stored_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
     found
 }
 
-/// The picture whose record starts `data`, and the length of the record.
-fn stored_picture(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+/// The picture whose record starts `data`, unless pictures cannot be read, and the length of the
+/// record. `None` if there is no such record.
+fn stored_picture(data: &[u8]) -> Option<(Option<Vec<u8>>, usize)> {
     let (options, kind) = (u16_at(data, 0)?, u16_at(data, 2)?);
     let is_picture = matches!(kind, JPEG | PNG | BITMAP | TIFF | PRINT_JPEG);
     let is_drawing = matches!(kind, EMF | WMF);
-    if options & 0xF != 0 || !(is_drawing || is_picture && picture_text::is_enabled()) {
+    if options & 0xF != 0 || !(is_drawing || is_picture) {
         return None;
     }
     // A picture that is cut short is still taken, so that it is reported as unreadable.
@@ -65,7 +77,7 @@ fn stored_picture(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     // One or two checksums and a tag come before the picture itself.
     let checksums = if options >> 4 & 1 == 1 { 32 } else { 16 };
     if is_drawing {
-        return Some((stored_drawing(data.get(8 + checksums..end)?)?, end));
+        return Some((Some(stored_drawing(data.get(8 + checksums..end)?)?), end));
     }
     let picture = data.get(8 + checksums + 1..end)?;
     let picture = match kind {
@@ -75,7 +87,7 @@ fn stored_picture(data: &[u8]) -> Option<(Vec<u8>, usize)> {
         BITMAP => bitmap_file(picture)?,
         _ => return None,
     };
-    Some((picture, end))
+    Some((picture_text::is_enabled().then_some(picture), end))
 }
 
 /// A drawing, which is nearly always compressed.
@@ -122,12 +134,14 @@ pub(crate) fn bitmap_file(bitmap: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The same for the main stream of an Excel workbook, which cuts them into records of 8 KB.
-pub(crate) fn workbook_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn workbook_pictures(stream: &[u8]) -> Pictures {
     let mut drawings = Vec::new();
+    let mut places = Vec::new();
     let mut continues = false;
     let mut at = 0;
     while let Some((kind, data)) = record(stream, at) {
-        at += 4 + data.len();
+        let place = at + 4..at + 4 + data.len();
+        at = place.end;
         match kind {
             DRAWING_GROUP => drawings.extend(data),
             HEADER_PICTURE => drawings.extend(data.get(14..).unwrap_or_default()),
@@ -137,9 +151,17 @@ pub(crate) fn workbook_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
                 continue;
             }
         }
+        places.push(place);
         continues = true;
     }
-    stored_pictures(&drawings)
+    let found = stored_pictures(&drawings);
+    if found.places.is_empty() {
+        places.clear();
+    }
+    Pictures {
+        files: found.files,
+        places,
+    }
 }
 
 /// Every drawing in an RTF document, and every picture if those can be read.
@@ -259,12 +281,16 @@ mod tests {
         let one = stored(0x6E00, PNG, PICTURE);
         let two = stored(0x6E10, PNG, PICTURE);
         let stream = [b"text \x1E\xF0".as_slice(), &one, b"x", &two, b"end"].concat();
-        assert_eq!(stored_pictures(&stream), [PICTURE, PICTURE]);
+        assert_eq!(stored_pictures(&stream).files, [PICTURE, PICTURE]);
         // One that is cut short is not lost.
         let cut = &one[..one.len() - 5];
-        assert_eq!(stored_pictures(cut), [&PICTURE[..PICTURE.len() - 5]]);
-        assert!(stored_pictures(&stored(0x6E00, PNG, b"something else")).is_empty());
-        assert!(stored_pictures(&stored(0x5420, 0xF01C, PICTURE)).is_empty());
+        assert_eq!(stored_pictures(cut).files, [&PICTURE[..PICTURE.len() - 5]]);
+        assert!(stored_pictures(&stored(0x6E00, PNG, b"something else"))
+            .files
+            .is_empty());
+        assert!(stored_pictures(&stored(0x5420, 0xF01C, PICTURE))
+            .files
+            .is_empty());
     }
 
     #[test]
@@ -283,7 +309,10 @@ mod tests {
             record(CONTINUE, &whole[20..]),
             record(HEADER_PICTURE, &[&[0; 14][..], &whole].concat()),
         ];
-        assert_eq!(workbook_pictures(&stream.concat()), [PICTURE, PICTURE]);
+        assert_eq!(
+            workbook_pictures(&stream.concat()).files,
+            [PICTURE, PICTURE]
+        );
     }
 
     #[test]
@@ -330,7 +359,7 @@ mod tests {
             with_header(0xFE, b"as it is"),
         ];
         let expected = [b"a drawing".to_vec(), b"as it is".to_vec()];
-        assert_eq!(stored_pictures(&stream.concat()), expected);
+        assert_eq!(stored_pictures(&stream.concat()).files, expected);
         let rtf = br"{\rtf1{\pict\emfblip 6162}{\pict\wmetafile8 6364}{\pict\macpict 65}}";
         assert_eq!(rtf_pictures(rtf), [b"ab", b"cd"]);
     }
@@ -345,7 +374,9 @@ mod tests {
         }
         bitmap.extend([0, 0, 0, 0, 255, 255, 255, 0]);
         bitmap.extend([0b0100_0000, 0, 0, 0, 0b1000_0000, 0, 0, 0]);
-        let file = stored_pictures(&stored(0x7A80, BITMAP, &bitmap)).remove(0);
+        let file = stored_pictures(&stored(0x7A80, BITMAP, &bitmap))
+            .files
+            .remove(0);
         let picture = image::load_from_memory(&file).unwrap().into_luma8();
         assert_eq!(picture.as_raw(), &[255, 0, 0, 255]);
         assert_eq!(bitmap_file(&[41, 0, 0, 0]), None);

@@ -4738,7 +4738,7 @@ These defaults are the same in all three presets.
 | `max_input_bytes` | usize | 104,857,600 (100 MiB) | 1024..2 GiB |
 | `max_stream_bytes` | u64 | 52,428,800 (50 MiB) | 1024..2 GiB |
 | `max_object_count` | usize | 100,000 | 10..5,000,000. Objects in a PDF, or parts of another file. 20 times as many XML elements, JSON values, or table cells are allowed. |
-| `max_expansion_ratio` | f64 | 100.0 | finite and at least 1.0 (else 400); at most 10,000 |
+| `max_expansion_ratio` | f64 | 100.0 | finite and at least 1.0 (else 400); at most 10,000. It counts once something unpacks to more than 16 MiB |
 | `timeout_secs` | u64 | 30 | 1..600 |
 
 #### CDR analysis report object

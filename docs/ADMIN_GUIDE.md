@@ -308,7 +308,7 @@ Tune the **Engine resource limits** panel in each policy to protect against zip 
 - `max_input_bytes` (**Max Input Size**): Default `100 MiB`. Gantry's HTTP body cap for `/api/v4/cdr/protect` is also `100 MiB`; larger inputs are disallowed with item `9001 SYS-TOOLARGE`.
 - `max_stream_bytes` (**Max Stream Size**): Default `50 MiB`.
 - `max_object_count` (**Max Objects**): Default `100,000`.
-- `max_expansion_ratio` (**Max Expansion Ratio**): Default `100` (decompression ratio cap).
+- `max_expansion_ratio` (**Max Expansion Ratio**): Default `100`. What unpacks to more than this many times its size is refused, once it is over 16 MB: plain pictures and tables that repeat themselves reach high ratios in ordinary files.
 - `timeout_secs` (**Wall-Clock Timeout**): Default `30` seconds (also drives `RLIMIT_CPU = timeout_secs + 5` in `--cdr-sandbox` mode).
 
 > **Caution:** if the policy list fails to load, the page falls back to client-side presets whose values differ from the server's (for example `strict` at 25 MiB). Saving in that state overwrites the stored policy with those values. See [Policies known issues](reference/console/policies.md#known-issues-observed-in-the-code).

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **The names of people who changed a table, a section, or the end of a paragraph stayed in Word files** that went through the rebuild with "accept tracked changes". These records are now removed too.
 - **Disk images and other containers that Gantry cannot open counted as fully scanned.** ISO, VHD, WIM, RPM, OneNote, Outlook data files, and about 30 more are now recognised, and a scan of one is incomplete. The same goes for a TAR archive that is damaged halfway.
 - **Files attached to a PDF and its scripts were not analysed.** A PDF with a program or a macro document attached to it got a complete scan without anybody looking at the attachment. Both are now unpacked and analysed as files of their own, also when they are in compressed parts of the PDF.
 - **A PDF that nobody could read counted as scanned.** If it needs a password that Gantry does not know, or is damaged, the scan is now incomplete. Passwords that are tried on archives are tried on PDFs too.
@@ -78,6 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Cleaned Office files with freeform shapes were damaged.** The rebuild took the start of a shape's outline for a tracked change of Word and removed it. That affects presentations, documents, and workbooks with icons, curves, or converted drawings.
+- **Charts disappeared from cleaned OpenDocument files**, and files with a WMF drawing could no longer be opened in LibreOffice. Charts, formulas, and embedded tables are now rebuilt with the document.
+- **Text disappeared from cleaned RTF files:** the words of links, tables of contents, and other fields. They are kept now, without the link.
+- **A note says where a drawing was removed.** WMF and EMF drawings cannot be rebuilt, and until now nothing in the document showed that there had been one.
+- **The title on a cover page went blank** when the metadata of a file was removed, because Word and LibreOffice look it up there. The document now keeps the text.
+- **Formulas with a `|` in a text or a sheet name were removed** from cleaned workbooks, as were `FORMULA()` in OpenDocument spreadsheets.
+- **Ordinary files with a plain picture were refused as decompression bombs**, for example a Word file with a screenshot in bitmap format, or a PDF with a one-colour mask. The ratio counts from 16 MB now.
+- **Fewer transfers are held by mistake.** Coordinates of a drawing and rows of figures no longer count as tax file numbers, and the bytes of pictures in old Office files no longer pass for markings such as `AGAO`.
 - **Emails were often taken for web pages or plain text**, because most have a web page in them. A transfer of such an `.eml` file was refused because its name did not seem to fit. Large JSON files with markup in them had the same problem.
 - **Far fewer ordinary files are called suspicious or malicious.** Of 935 common files, 29 were called malicious, and now 14 are, most of them test files that are broken on purpose. What no longer scores: style sheets and comments in web pages, the standard first line of SVG drawings, the route in the headers of emails, writing JSON or XML in a uniform way, version numbers and object identifiers that look like IP addresses, Java packages called `basic`, Python modules on a Mac, compiler output, media files and fonts because they are compressed, and Windows programs that write events or have scripts scanned.
 - **Compressed files that repeat themselves were called archive bombs** from 1 MB, and any `.tar.gz` over 25 MB was, and neither was unpacked. Now it takes more than 25 MB at a ratio over 100:1, and compressed TARs are read as they are unpacked. Zeros at the end of a `.gz` or `.bz2` file are fine too.

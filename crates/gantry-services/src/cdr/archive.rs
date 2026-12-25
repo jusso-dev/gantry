@@ -17,7 +17,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::{
     is_timed_out, is_zip_slip_path, make_item, protect_bytes_with_budget, sha256_hex,
-    zip_has_trailing_after_eocd, ReportCollector, MIN_ZIP_EXPANSION_FLOOR_BYTES,
+    zip_has_trailing_after_eocd, ReportCollector, MIN_EXPANSION_FLOOR_BYTES,
 };
 
 fn has_executable_magic(bytes: &[u8]) -> bool {
@@ -852,7 +852,7 @@ pub(crate) fn protect_archive(
             );
             break;
         }
-        if declared_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if declared_size > MIN_EXPANSION_FLOOR_BYTES
             && (declared_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -983,7 +983,7 @@ pub(crate) fn protect_archive(
             );
             break;
         }
-        if actual_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if actual_size > MIN_EXPANSION_FLOOR_BYTES
             && (actual_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -999,7 +999,7 @@ pub(crate) fn protect_archive(
         }
         *shared_uncompressed = shared_uncompressed.saturating_add(actual_size);
         total_this_archive = total_this_archive.saturating_add(actual_size);
-        if total_this_archive > MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if total_this_archive > MIN_EXPANSION_FLOOR_BYTES
             && (total_this_archive as f64 / bytes.len().max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -2161,7 +2161,7 @@ pub(crate) fn protect_tar_archive(
                 None,
             );
         }
-        if (raw.len() as u64) >= MIN_ZIP_EXPANSION_FLOOR_BYTES
+        if (raw.len() as u64) >= MIN_EXPANSION_FLOOR_BYTES
             && (raw.len() as u64) > (bytes.len() as u64).max(1).saturating_mul(max_ratio as u64)
         {
             collector.record_issue(

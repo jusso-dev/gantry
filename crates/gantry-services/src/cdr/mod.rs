@@ -56,9 +56,10 @@ const SERVICE_NAME: &str = "CdrSanitizer";
 const SERVICE_VERSION: &str = "0.3.0";
 /// Maximum retained `CdrReportItem` entries per report bucket to prevent memory exhaustion.
 pub(crate) const MAX_REPORT_ITEMS: usize = 512;
-/// Minimum uncompressed size threshold (256 KiB) before enforcing per-entry and aggregate
-/// decompression expansion ratios (matching `image-cdr` and `pdf-cdr`).
-pub(crate) const MIN_ZIP_EXPANSION_FLOOR_BYTES: u64 = 256 * 1024;
+/// What a file can unpack to at any ratio. Pictures without compression and tables that repeat
+/// themselves reach high ratios in ordinary files: a white page is 1000 times smaller. This much
+/// takes no more than a moment to unpack.
+pub(crate) const MIN_EXPANSION_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Single threat element stripped or neutralized during Content Disarm & Reconstruction (CDR).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +749,41 @@ pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// What stands in for a drawing in a document: a picture that says that it was removed, and that
+/// the sender can be asked for it in another form.
+pub(crate) const DRAWING_REMOVED: &[u8] = include_bytes!("drawing_removed.png");
+
+/// Whether this is a drawing of a kind that is common in documents but cannot be rebuilt: WMF, EMF,
+/// the same compressed, or LibreOffice's own.
+pub(crate) fn is_vector_drawing(name_lower: &str, bytes: &[u8]) -> bool {
+    [".wmf", ".emf", ".wmz", ".emz", ".svm"]
+        .iter()
+        .any(|ending| name_lower.ends_with(ending))
+        || bytes.starts_with(b"VCLMTF")
+        || gantry_identify::identify_binary(bytes)
+            .is_some_and(|found| matches!(found.file_type.as_str(), "image/wmf" | "image/emf"))
+}
+
+/// Whether a formula asks another program for data, as in `cmd|'/c calc'!A1`. A `|` in a piece of
+/// text or in the name of a sheet does not.
+pub(crate) fn formula_uses_dde(formula: &str) -> bool {
+    let mut quote = None;
+    formula.chars().any(|c| match quote {
+        // Two quotes in a row stand for one, which this takes for an empty text in between.
+        Some(end) => {
+            if c == end {
+                quote = None;
+            }
+            false
+        }
+        None if matches!(c, '"' | '\'') => {
+            quote = Some(c);
+            false
+        }
+        None => c == '|',
+    })
 }
 
 /// Codes for what rebuilding changes in nearly every harmless file: metadata, comments, internal

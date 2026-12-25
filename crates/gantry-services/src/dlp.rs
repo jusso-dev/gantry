@@ -828,6 +828,30 @@ fn contains_keyword_word(haystack_lower: &str, keyword_lower: &str) -> bool {
     false
 }
 
+/// Whether this is in the middle of many numbers, as in a table of figures or the outline of a
+/// drawing. One in eleven of any three groups of three digits passes for a TFN.
+fn is_in_row_of_numbers(text: &str, start: usize, end: usize) -> bool {
+    const MANY: usize = 5;
+    // Outlines have a letter between some of them.
+    let is_number = |word: &&str| {
+        let letters = word
+            .bytes()
+            .filter(|b| !b".,-".contains(b) && !b.is_ascii_digit());
+        letters.count() <= 1 && word.bytes().any(|b| b.is_ascii_digit())
+    };
+    // Room for that many numbers. Looking any further would take long in a file full of matches.
+    const NEAR: usize = 80;
+    let before = &text[prev_char_boundary(text, start.saturating_sub(NEAR))..start];
+    let after = &text[end..next_char_boundary(text, (end + NEAR).min(text.len()))];
+    let before = before.rsplit(['\n', '\t']).next().unwrap_or_default();
+    let after = after.split(['\n', '\t']).next().unwrap_or_default();
+    let before = before.strip_suffix(' ').unwrap_or_default();
+    let after = after.strip_prefix(' ').unwrap_or_default();
+    let numbers = before.rsplit(' ').take_while(is_number).take(MANY).count()
+        + after.split(' ').take_while(is_number).take(MANY).count();
+    numbers >= MANY
+}
+
 fn has_tfn_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
     let ctx = build_context_window(prefix_context, text, start, end);
     contains_keyword_word(&ctx, "tfn")
@@ -1296,7 +1320,8 @@ fn scan_text_spans(
                     continue;
                 }
                 let s = m.as_str();
-                let explicit_formatting = s.contains(' ') || s.contains('-');
+                let explicit_formatting = (s.contains(' ') || s.contains('-'))
+                    && !is_in_row_of_numbers(text, m.start(), m.end());
                 if !explicit_formatting
                     && !has_tfn_context(prefix_context, text, m.start(), m.end())
                 {
@@ -2407,6 +2432,20 @@ fn xml_spacing_element(qname: &str) -> Option<char> {
     }
 }
 
+/// Whether an attribute holds the outline of a drawing, which is a long list of numbers.
+fn is_outline(name: &str) -> bool {
+    matches!(
+        name,
+        "d" | "points"
+            | "viewBox"
+            | "enhanced-path"
+            | "glue-points"
+            | "text-areas"
+            | "path"
+            | "transform"
+    )
+}
+
 fn scan_xml_element_attributes(
     e: &BytesStart<'_>,
     location: &str,
@@ -2423,7 +2462,9 @@ fn scan_xml_element_attributes(
             Ok(v) => v,
             Err(_) => continue,
         };
-        if val.is_empty() {
+        let is_number_list =
+            || val.bytes().filter(u8::is_ascii_digit).count() * 3 >= val.chars().count();
+        if val.is_empty() || is_outline(attr.key.local_name().as_ref()) && is_number_list() {
             continue;
         }
         let (spans, cap_hit) = scan_text_spans(&val, "", policy, custom_rules);
@@ -4863,6 +4904,22 @@ mod tests {
         );
         assert_eq!(rep_fmt.total_matches, 1);
         assert_eq!(rep_fmt.findings[0].rule_id, "DLP-AU-TFN");
+
+        // Three groups of digits in the middle of many others are figures or a drawing.
+        let count = |text: &str| {
+            scan_bytes_dlp(text.as_bytes(), "text/plain", "a.txt", &policy).total_matches
+        };
+        assert_eq!(count("Total 430 118 123 456 782 547 90 1012"), 0);
+        assert_eq!(count("M22 24-29 71 0 57 123 456 782 333 103z"), 0);
+        for one in [
+            "Total 430 118 TFN 123 456 782 547 90 1012",
+            "Lee,123 456 782,1990-01-01",
+            "Lee 14 123 456 782 2020",
+            "1 2 3\n123 456 782\n4 5 6 7 8",
+            "1 2 3 4 5 6\t123 456 782\t4 5 6 7 8",
+        ] {
+            assert_eq!(count(one), 1, "{one}");
+        }
 
         // Unformatted 9 digits with contextual keyword "TFN" passes
         let rep_ctx = scan_bytes_dlp(b"ATO TFN: 865414088", "text/plain", "hr.txt", &policy);
