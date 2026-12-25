@@ -178,6 +178,8 @@ async fn every_file_gets_its_verdict() {
         assert_eq!(cloud.take_reads(), ["in/note 3 & more.txt"]);
         assert_eq!(scan["run"]["unchanged"], 6);
         assert_eq!(scan["counts"]["clean"], 6);
+        assert_eq!(scan["counts"]["put-away"], 1);
+        assert_eq!(scan["files"], 8);
         assert_eq!(place.object(&id, "plan").await["action"], "gone");
         assert_eq!(tag("in/note 3 & more.txt").as_deref(), Some("clean"));
         place.run(&id, "?full=true").await;
@@ -195,9 +197,11 @@ async fn files_that_should_not_be_there_are_put_away() {
         cloud.put("worm.com", EICAR);
         cloud.put("plan.txt", SECRET_PLAN);
         cloud.put("note.txt", b"Lunch is at noon.");
+        cloud.put("both.txt", &[b"TLP:RED\n", EICAR].concat());
         let id = place.add(json!({ "quarantine_path": "held" })).await;
-        place.run(&id, "").await;
-        assert_eq!(cloud.names().len(), 3);
+        let scan = place.run(&id, "").await;
+        assert_eq!(cloud.names().len(), 4);
+        assert_eq!(scan["counts"]["spill"], 2, "{scan}");
 
         // Other actions are for what was found before, too.
         let settings = json!({
@@ -207,24 +211,38 @@ async fn files_that_should_not_be_there_are_put_away() {
         place.admin("put", &format!("/{id}"), &settings).await;
         cloud.take_reads();
         place.run(&id, "").await;
-        assert_eq!(cloud.take_reads(), ["plan.txt", "worm.com"]);
+        assert_eq!(cloud.take_reads(), ["both.txt", "plan.txt", "worm.com"]);
         assert_eq!(place.object(&id, "worm.com").await["action"], "deleted");
+        // Gantry keeps no copy of a spill, so malware in one is not deleted.
+        assert_eq!(place.object(&id, "both").await["action"], "quarantined");
         let plan = place.object(&id, "plan").await;
         assert_eq!(plan["action"], "quarantined", "{plan}");
         let names = cloud.names();
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names[0].starts_with("held/") && names[0].ends_with("/plan.txt"));
-        assert_eq!(cloud.get(&names[0]).unwrap().bytes, SECRET_PLAN);
-        assert_eq!(
-            cloud.tag(&names[0], "gantry-verdict").as_deref(),
-            Some("spill")
-        );
+        assert_eq!(names.len(), 3, "{names:?}");
+        let held = |name: &str| {
+            names
+                .iter()
+                .find(|n| n.starts_with("held/") && n.ends_with(name))
+        };
+        assert!(held("/both.txt").is_some());
+        let plan = held("/plan.txt").unwrap();
+        assert_eq!(cloud.get(plan).unwrap().bytes, SECRET_PLAN);
+        assert_eq!(cloud.tag(plan, "gantry-verdict").as_deref(), Some("spill"));
 
         // What is in quarantine is not scanned, and what was found stays on record.
         let scan = place.run(&id, "?full=true").await;
         assert_eq!(cloud.take_reads(), ["note.txt"]);
-        assert_eq!(scan["counts"]["malicious"], 1);
+        assert_eq!(scan["counts"]["malicious"], 0);
+        assert_eq!(scan["counts"]["put-away"], 3);
         assert_eq!(place.object(&id, "plan").await["action"], "quarantined");
+
+        // In another place, nothing is known, and the schedule goes on.
+        let mut settings = place.settings(json!({ "interval_minutes": 60 }));
+        settings["path"] = json!("elsewhere/");
+        let scan = place.admin("put", &format!("/{id}"), &settings).await;
+        assert_eq!((&scan["files"], &scan["run"]), (&json!(0), &Value::Null));
+        start_due(&place.server.state);
+        assert_eq!(place.finished(&id).await["run"]["seen"], 0);
     }
 }
 

@@ -41,6 +41,7 @@ All routes from `App.tsx:109-158`, in source order.
 | `/transfers` | Transfers | signed in | [transfers.md](transfers.md) |
 | `/submit` | Submit | signed in | [submit.md](submit.md) |
 | `/submissions` | Submissions | signed in | [submissions.md](submissions.md) |
+| `/storage` | Storage | signed in | [storage.md](storage.md) |
 | `/submission/:sid` | Submission detail | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/:sid/:sha256` | Submission detail, file pre-selected | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid` | Alias of `/submission/:sid` | signed in | [submission-detail.md](submission-detail.md) |
@@ -82,6 +83,7 @@ The rail is full height. At the top is the brand row: the Gantry logo and the wo
 | **Triage** | **Overview** | `/` (exact match) | everyone |
 | | **Submit** | `/submit` | everyone |
 | | **Submissions** | `/submissions` | everyone |
+| | **Storage** | `/storage` | everyone |
 | | **Alerts** | `/alerts` | everyone |
 | | **Search** | `/search` | everyone |
 | **Detection** | **Services** | `/manage/services` | everyone |

@@ -39,7 +39,7 @@ pub use query::{
     compile_ast, compile_query, compile_sort, parse_query, CompareOp, CompiledQuery, FieldDef,
     FieldType, QueryAst, SqlValue, TableSchema,
 };
-pub use storage_scans::StorageObjectFilter;
+pub use storage_scans::{StorageObjectCount, StorageObjectFilter, PUT_AWAY};
 
 pub use rekey::{change_master_key, sync_directory, write_private, DataDirLock, Rekeyed};
 

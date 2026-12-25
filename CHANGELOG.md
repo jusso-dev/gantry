@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Files in S3 buckets and Azure containers are scanned where they are** (**Storage** in the console). Gantry finds malware, and files whose protective marking is higher than the store may hold, writes the verdict on each file as a tag, and can move or delete what should not be there. New and changed files are scanned on a schedule, and the others again after 30 days. The [guide](docs/STORAGE_SCANNING.md) has policies that let people read only what is clean.
+- **Connectors can use the AWS role of the server** that Gantry runs on (EC2, ECS, or EKS Pod Identity) instead of an access key, and say why the cloud refuses something. Before, they only gave the number of the error.
 - **Hidden instructions for an AI are found** in PDFs, Office files, web pages, and emails. Assistants that summarise documents or sort applications read white and tiny letters that no person sees, and may do what they say. The scanner also lists all other text that nobody sees, and reads messages that are spelled with invisible characters.
 - **Hidden instructions for an AI are taken out of the cleaned copy.** Other hidden text stays, because white letters are often meant to be read on a dark background. If the instructions cannot be taken out, the file is blocked. A CDR policy can also block every file that has some, as `strict` does in new installations, or let them pass (**Hidden Instructions for an AI** under **Text**).
 - **QR codes are read, wherever they are:** in pictures, PDFs, Office documents, web pages, emails, and their attachments, and also when they are drawn with rectangles, text characters, or the cells of a table, so that there is no picture to look at. Gantry reports where each one leads, and warns about links that hide it and about emails that ask people to scan one.
@@ -44,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **The token of an Azure managed identity is only sent to Azure Blob Storage.** A connector with a mistyped address sent it to whoever was there.
 - **Words split by newer kinds of invisible characters are recognised.** Tag characters, further variation selectors, and fillers in the middle of `PROTECTED` or of a card number hid it from the checks. A marking that is spelled entirely with invisible characters is found as well.
 - **Sensitive data in Word files, PDFs, and older Office files is found if it is split by invisible characters or written in other letters,** such as wide digits. This was only so for text files and web pages.
 - **Pictures written into web pages and HTML email as `data:` addresses are cleaned like all others.** They were passed on as they were, with whatever was hidden in them.
@@ -124,6 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **S3 and Azure objects whose names start with a slash can be pulled.** Connectors asked for the name without it, which is another object. "Folders" with something in them are not passed over any more.
+- Azure connectors send the ETag of a file they delete in the form that the standard has.
+- Forms with an error message do not jump to it with every letter that is typed.
 - Gantry starts on slow or busy disks. It opened all its connections to the database at once, and they waited for each other.
 - Random letters and digits, such as those of an attachment, are no longer reported as Bitcoin addresses. Real ones have a checksum, which is verified.
 - A request with several files is refused where only one is taken. Before, the others were left out without a word.

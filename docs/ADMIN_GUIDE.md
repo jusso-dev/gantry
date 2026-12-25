@@ -475,6 +475,10 @@ Connectors pick up files automatically and put each one through decryption, mark
 - **Source files:** With `delete_source_after_ingest: true`, a remote file is deleted only after it is safely stored in Gantry, and only if it has not been replaced since. On SFTP and SMB servers, Gantry first renames the file to `<name>.<12 characters>.gantry-claim`, so the account needs permission to rename. A file with such a name was left by an interrupted run; the next run picks it up. With `false`, each version of a file is ingested once by scheduled runs; a manual run ingests everything again. Gantry never deletes from SharePoint, so files there are always ingested once.
 - **SFTP and SMB:** These use the `sftp` and `smbclient` commands, which must be installed on the host. The container image does not include them. SFTP needs key authentication and a known host key. File names containing `"`, `\`, `/`, `;`, `*`, `?`, `[`, or `]` are reported and left in place.
 
+### Scanning storage in the cloud
+
+Gantry can also scan the files in S3 buckets and Azure containers where they are, find malware and files that are marked too high for the store, and write the verdict on each as a tag. Open **Storage** and click **Add store**. [Scanning files where they are stored](STORAGE_SCANNING.md) has the permissions to set up in the cloud, and policies that let people read only clean files.
+
 ### Malware scanning before release
 
 Transfers, external shares, connectors, the email gateway, diode ingest, and ICAP all scan files before release. A file is held or blocked unless every configured engine returned a verdict and all of its contents were inspected. That includes a deployed YARA rule that cannot run, which the reason names. External antivirus workers do not scan files on their way out, so files are held while one is enabled.

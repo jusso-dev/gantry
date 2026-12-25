@@ -734,6 +734,76 @@ export interface CdrPolicy {
   updated_at?: string;
 }
 
+export type StorageKind = 's3' | 'azure_blob';
+export type StoreAction = 'report' | 'quarantine' | 'delete';
+export type StorageVerdict = 'malicious' | 'spill' | 'suspicious' | 'not-scanned' | 'clean';
+/** What to show of a store. Files that were moved, deleted, or removed are only in `put-away`. */
+export type StorageFilter = StorageVerdict | 'put-away';
+
+/** A bucket or container whose files are scanned where they are. */
+export interface StorageSettings {
+  name: string;
+  kind: StorageKind;
+  endpoint: string;
+  bucket: string;
+  region?: string | null;
+  path: string;
+  access_id?: string | null;
+  secret_env?: string | null;
+  classification: string;
+  interval_minutes: number;
+  rescan_days: number;
+  write_tags: boolean;
+  on_malware: StoreAction;
+  on_spill: StoreAction;
+  quarantine_path: string;
+}
+
+export interface StorageOverview extends StorageSettings {
+  id: string;
+  updated_at: string;
+  is_running: boolean;
+  /** Files that the caller may see. */
+  files: number;
+  counts: Record<StorageFilter, number>;
+  /** Files that are marked higher than the caller's clearance. */
+  withheld: number;
+  run?: {
+    number: number;
+    started_at: string;
+    finished_at?: string;
+    seen: number;
+    scanned: number;
+    unchanged: number;
+    found: number;
+    not_scanned: number;
+    is_stopped: boolean;
+    error?: string;
+  };
+}
+
+export interface StorageObject {
+  key: string;
+  size: number | null;
+  sha256: string | null;
+  verdict: 'safe' | 'info' | 'suspicious' | 'malicious' | 'highly_malicious' | null;
+  score: number;
+  heuristics: Record<string, string>;
+  marking: string | null;
+  is_spill: boolean;
+  classification: string;
+  action: string | null;
+  detail: string | null;
+  sid: string | null;
+  scanned_at: string;
+}
+
+export interface StorageObjectList {
+  items: StorageObject[];
+  total: number;
+  withheld: number;
+}
+
 export type CdrOutcome = 'clean' | 'sanitised' | 'disallowed' | 'unsupported';
 
 export interface CdrReportItem {

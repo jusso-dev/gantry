@@ -1,4 +1,4 @@
-import { cloneElement, useId } from 'react';
+import { cloneElement, useEffect, useId, useRef } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 
 /** A control with its label above it and, if needed, an explanation below. */
@@ -110,11 +110,16 @@ export function Section({ title, children }: { title: string; children: ReactNod
 
 /** Why a form was not saved, if that is about no single field. */
 export function FormError({ children }: { children: string | null }) {
+  const shown = useRef<HTMLParagraphElement>(null);
+  // Only once for each message, or it would be in the way of whoever corrects the form.
+  useEffect(() => {
+    shown.current?.scrollIntoView({ block: 'nearest' });
+  }, [children]);
   if (!children) return null;
   return (
     <p
       role="alert"
-      ref={(shown) => shown?.scrollIntoView({ block: 'nearest' })}
+      ref={shown}
       className="rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2 text-xs text-[var(--verdict-critical)]"
     >
       {children}

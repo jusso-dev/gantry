@@ -1,5 +1,7 @@
 //! Scans of files where they are stored, in buckets and containers.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -56,12 +58,11 @@ pub struct StorageScan {
     /// the server is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_env: Option<String>,
-    #[serde(default = "yes")]
-    pub enabled: bool,
     /// The highest marking that files in this store may have.
     #[serde(default = "default_classification")]
     pub classification: String,
-    /// How often to look for new and changed files. 0: only when somebody asks for it.
+    /// How often to look for new and changed files. 0: only when somebody asks for it. A run that
+    /// somebody stopped does not begin again by itself.
     #[serde(default)]
     pub interval_minutes: u32,
     /// Files that did not change are scanned again after this many days, because more malware is known
@@ -175,9 +176,9 @@ pub struct StorageObject {
     pub verdict: Option<Verdict>,
     #[serde(default)]
     pub score: i32,
-    /// The heuristics that it scored on.
+    /// The heuristics that it scored on, and what they are called.
     #[serde(default)]
-    pub heuristics: Vec<String>,
+    pub heuristics: BTreeMap<String, String>,
     /// The highest marking in the file, if it has one.
     #[serde(default)]
     pub marking: Option<String>,
@@ -228,7 +229,7 @@ mod tests {
 
     #[test]
     fn the_address_of_amazon_s3_follows_from_the_region() {
-        let place = |json| scan(json).store().endpoint;
+        let place = |json: &str| scan(json).store().endpoint;
         let s3 = r#"{"name":"n","kind":"s3","bucket":"b"#;
         assert_eq!(
             place(&format!("{s3}\"}}")),

@@ -68,14 +68,15 @@ impl RunningScans {
 }
 
 /// A scan that runs, until this is dropped.
-struct Turn {
+pub(crate) struct Turn {
     running: RunningScans,
     id: String,
     stop: Arc<AtomicBool>,
 }
 
 impl Turn {
-    fn take(running: &RunningScans, id: &str) -> Option<Self> {
+    /// `None` if the store is being scanned, or its settings are just being changed.
+    pub(crate) fn take(running: &RunningScans, id: &str) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut all = running.all();
         if all.contains_key(id) {
@@ -307,7 +308,7 @@ async fn check(
         sha256: None,
         verdict: None,
         score: 0,
-        heuristics: Vec::new(),
+        heuristics: BTreeMap::new(),
         marking: None,
         is_spill: false,
         classification: scan.classification.clone(),
@@ -405,8 +406,11 @@ async fn judge(
         Ok(event) => {
             object.sha256 = Some(event.file.sha256.clone());
             object.score = event.scan.score;
-            object.heuristics = event.scan.heuristics.clone();
-            object.heuristics.truncate(MAX_REASONS);
+            for id in event.scan.heuristics.iter().take(MAX_REASONS) {
+                let known = state.db().get_heuristic(id)?;
+                let name = known.map_or_else(|| id.clone(), |heuristic| heuristic.name);
+                object.heuristics.insert(id.clone(), name);
+            }
             // A low score says nothing if a part of the file was not looked at.
             let verdict = event.scan.verdict;
             let is_conclusive = event.scan.complete || verdict >= Verdict::Suspicious;
@@ -542,6 +546,11 @@ async fn put_away(
     }
     if object.is_malware() && scan.on_malware != StoreAction::Report {
         action = scan.on_malware;
+    }
+    // Nothing would be left to look into. Gantry has no copy of a spill, and may have failed to keep one
+    // of something else.
+    if action == StoreAction::Delete && object.sid.is_none() {
+        action = StoreAction::Quarantine;
     }
     let done = match action {
         StoreAction::Report => return,
@@ -690,7 +699,7 @@ pub fn start_due(state: &AppState) {
         Err(err) => return warn!("could not read the storage scans: {err}"),
     };
     for scan in scans {
-        if !scan.enabled || state.storage_scans.has(&scan.id) || !is_due(&scan) {
+        if state.storage_scans.has(&scan.id) || !is_due(&scan) {
             continue;
         }
         if let Err(err) = start(state, &scan.id, false) {

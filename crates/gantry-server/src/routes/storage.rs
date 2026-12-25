@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, State};
 use chrono::Utc;
 use gantry_core::validate_mft_config;
-use gantry_models::{ConnectorKind, StorageObject, StorageRun, StorageScan, StoreAction, User};
-use gantry_store::StorageObjectFilter;
+use gantry_models::{ConnectorKind, StorageObject, StorageScan, StoreAction, User};
+use gantry_store::{StorageObjectFilter, PUT_AWAY};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -17,12 +17,19 @@ use crate::error::{ApiError, ApiResult};
 use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
-use crate::storage_scan::{start, try_out};
+use crate::storage_scan::{start, try_out, Turn};
 
 const MAX_INTERVAL_MINUTES: u32 = 90 * 24 * 60;
 const MAX_RESCAN_DAYS: u32 = 3650;
 const MAX_ROWS: u64 = 500;
-const WORDS: [&str; 5] = ["malicious", "spill", "suspicious", "clean", "not-scanned"];
+const WORDS: [&str; 6] = [
+    "malicious",
+    "spill",
+    "suspicious",
+    "not-scanned",
+    "clean",
+    PUT_AWAY,
+];
 
 /// A store, and how its files are.
 #[derive(Debug, Serialize)]
@@ -30,7 +37,10 @@ pub struct StorageOverview {
     #[serde(flatten)]
     scan: StorageScan,
     is_running: bool,
-    /// Files by verdict, as far as the caller may see them.
+    /// The files that the caller may see.
+    files: u64,
+    /// These by verdict. One with malware that is also a spill counts as both. Those that were moved,
+    /// deleted, or removed by somebody else are only in `put-away`.
     counts: BTreeMap<String, u64>,
     /// Files with markings above the caller's clearance.
     withheld: u64,
@@ -51,11 +61,18 @@ fn find(state: &AppState, user: &User, id: &str) -> ApiResult<StorageScan> {
 fn overview(state: &AppState, user: &User, mut scan: StorageScan) -> ApiResult<StorageOverview> {
     let mut counts: BTreeMap<String, u64> =
         WORDS.iter().map(|word| (word.to_string(), 0)).collect();
-    let mut withheld = 0;
-    for ((marking, word), files) in state.db().storage_object_counts(&scan.id)? {
-        match state.ensure_accessible(user, &marking) {
-            Ok(()) => *counts.entry(word).or_default() += files,
-            Err(_) => withheld += files,
+    let (mut files, mut withheld) = (0, 0);
+    for of_marking in state.db().storage_object_counts(&scan.id)? {
+        if state
+            .ensure_accessible(user, &of_marking.classification)
+            .is_err()
+        {
+            withheld += of_marking.files;
+            continue;
+        }
+        files += of_marking.files;
+        for (word, n) in of_marking.by_word {
+            *counts.entry(word).or_default() += n;
         }
     }
     if !user.is_admin {
@@ -68,6 +85,7 @@ fn overview(state: &AppState, user: &User, mut scan: StorageScan) -> ApiResult<S
     Ok(StorageOverview {
         is_running: state.storage_scans.has(&scan.id),
         scan,
+        files,
         counts,
         withheld,
     })
@@ -186,22 +204,15 @@ pub async fn change_storage_scan(
 ) -> ApiResult<ApiJson<StorageOverview>> {
     let before = find(&state, &admin, &id)?;
     let mut scan = settled(&state, &admin, scan)?;
-    if state.storage_scans.has(&id) {
+    let turn = Turn::take(&state.storage_scans, &id).ok_or_else(|| {
         let why = "This store is being scanned. Stop that first, then change the settings.";
-        return Err(ApiError::Conflict(why.to_string()));
-    }
-    scan.id = id;
+        ApiError::Conflict(why.to_string())
+    })?;
     scan.run = before.run.clone();
+    scan.id = id.clone();
     if !scan.is_same_place(&before) {
+        scan.run = None;
         state.db().clear_storage_objects(&scan.id)?;
-        // A run that has not noticed yet cannot write its progress here any more.
-        scan.run = before.run.as_ref().map(|run| StorageRun {
-            number: run.number + 1,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            is_stopped: true,
-            ..Default::default()
-        });
     } else if scan.classification != before.classification {
         state.db().look_again_at_storage_objects(&scan.id, false)?;
     } else if (scan.on_malware, scan.on_spill) != (before.on_malware, before.on_spill) {
@@ -215,6 +226,7 @@ pub async fn change_storage_scan(
     let detail = json!({ "name": scan.name, "bucket": scan.bucket });
     let detail = with_changes(detail, Some(&without_run(&before)), &without_run(&scan));
     record(&state, &admin, "storage.save", &scan.id, detail);
+    drop(turn);
     ok(overview(&state, &admin, scan)?)
 }
 
@@ -325,11 +337,10 @@ pub async fn list_storage_objects(
     }
     let mut markings: Vec<String> = Vec::new();
     let mut withheld = 0;
-    for ((marking, _), files) in state.db().storage_object_counts(&id)? {
-        if state.ensure_accessible(&user, &marking).is_err() {
-            withheld += files;
-        } else if !markings.contains(&marking) {
-            markings.push(marking);
+    for of_marking in state.db().storage_object_counts(&id)? {
+        match state.ensure_accessible(&user, &of_marking.classification) {
+            Ok(()) => markings.push(of_marking.classification),
+            Err(_) => withheld += of_marking.files,
         }
     }
     let text = query.q.as_deref().map(str::trim);

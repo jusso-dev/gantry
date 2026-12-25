@@ -294,6 +294,78 @@ fn transfer_share_and_identity_paths() -> Value {
                 "responses": { "200": { "description": "Connector sweep summary (`processed`, `released`, `quarantined`, `results`)" } }
             }
         },
+        "/api/v4/storage": {
+            "get": {
+                "tags": ["Storage Scans"],
+                "summary": "List the stores whose files are scanned where they are, with how many files are malicious, spilled, or clean",
+                "responses": { "200": { "description": "`items` and `total`" } }
+            },
+            "post": {
+                "tags": ["Storage Scans"],
+                "summary": "Add an S3 bucket or Azure container (Admin only)",
+                "responses": { "200": { "description": "The store, with its `id`" }, "400": { "description": "What is wrong with a setting" } }
+            }
+        },
+        "/api/v4/storage/test": {
+            "post": {
+                "tags": ["Storage Scans"],
+                "summary": "Try settings of a store out without saving them (Admin only)",
+                "responses": { "200": { "description": "`ok`, and `files` or `error`" } }
+            }
+        },
+        "/api/v4/storage/{id}": {
+            "get": {
+                "tags": ["Storage Scans"],
+                "summary": "One store, its current or last run, and how its files are",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "The store" }, "404": { "description": "No such store, or it is above the caller's clearance" } }
+            },
+            "put": {
+                "tags": ["Storage Scans"],
+                "summary": "Replace the settings of a store (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "The store" }, "409": { "description": "It is being scanned" } }
+            },
+            "delete": {
+                "tags": ["Storage Scans"],
+                "summary": "Forget a store and what was found in it. Its files stay (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deletion result" } }
+            }
+        },
+        "/api/v4/storage/{id}/run": {
+            "post": {
+                "tags": ["Storage Scans"],
+                "summary": "Scan a store now, or go on with a run that was stopped (Admin only)",
+                "parameters": [
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "full", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "Scan files again that did not change" }
+                ],
+                "responses": { "200": { "description": "The store, with the run that has begun" }, "409": { "description": "It is being scanned already" } }
+            }
+        },
+        "/api/v4/storage/{id}/stop": {
+            "post": {
+                "tags": ["Storage Scans"],
+                "summary": "Stop scanning a store (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "It stops when the files in hand are done" }, "409": { "description": "It is not being scanned" } }
+            }
+        },
+        "/api/v4/storage/{id}/objects": {
+            "get": {
+                "tags": ["Storage Scans"],
+                "summary": "The files of a store and what was found, worst first",
+                "parameters": [
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "verdict", "in": "query", "schema": { "type": "string", "enum": ["malicious", "spill", "suspicious", "not-scanned", "clean", "put-away"] } },
+                    { "name": "q", "in": "query", "schema": { "type": "string" }, "description": "Part of a name" },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0 } },
+                    { "name": "rows", "in": "query", "schema": { "type": "integer", "default": 50, "maximum": 500 } }
+                ],
+                "responses": { "200": { "description": "`items`, `total`, and `withheld`: how many files are above the caller's clearance" } }
+            }
+        },
         "/api/v4/shares": {
             "get": {
                 "tags": ["Cross-Domain Transfers & Shares"],

@@ -135,6 +135,16 @@ impl Harness {
     }
 }
 
+/// How to reach the bucket `drop` of a stand-in for S3.
+fn drop_at(endpoint: &str) -> Value {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("GANTRY_MFT_DROP_SECRET", "secret"));
+    json!({
+        "endpoint": endpoint, "bucket_or_drive": "drop",
+        "username_or_client_id": "AKIA", "secret_env": "GANTRY_MFT_DROP_SECRET",
+    })
+}
+
 fn file_names(dir: &FsPath) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -816,7 +826,7 @@ async fn s3_objects_are_deleted_only_once_stored_and_same_named_objects_both_arr
         "s3",
         json!({
             "kind": "s3",
-            "mft_config": { "endpoint": endpoint, "bucket_or_drive": "drop" },
+            "mft_config": drop_at(&endpoint),
         }),
     )
     .await;
@@ -868,7 +878,7 @@ async fn scheduler_runs_connectors_unattended_without_repeating_or_taking_partia
         json!({
             "kind": "s3",
             "delete_source_after_ingest": false,
-            "mft_config": { "endpoint": endpoint, "bucket_or_drive": "drop" },
+            "mft_config": drop_at(&endpoint),
         }),
     )
     .await;
@@ -876,7 +886,7 @@ async fn scheduler_runs_connectors_unattended_without_repeating_or_taking_partia
         "broken",
         json!({
             "kind": "s3",
-            "mft_config": { "endpoint": "http://127.0.0.1:1", "bucket_or_drive": "drop" },
+            "mft_config": drop_at("http://127.0.0.1:1"),
         }),
     )
     .await;
@@ -996,7 +1006,7 @@ async fn objects_that_cannot_be_downloaded_do_not_block_the_ones_after_them() {
         "s3-denied",
         json!({
             "kind": "s3", "delete_source_after_ingest": true,
-            "mft_config": { "endpoint": endpoint, "bucket_or_drive": "drop" },
+            "mft_config": drop_at(&endpoint),
         }),
     )
     .await;

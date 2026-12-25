@@ -517,6 +517,15 @@ All of them but `/submit` take one file at a time, and refuse a request that has
 | 167 | GET | `/api/v4/ws/submission/{sid}` | User | WebSockets |
 | 168 | GET | `/api/v4/ws/events` | User | WebSockets |
 | 169 | GET | `/api/v4/system/smtp` | User | System |
+| 170 | GET | `/api/v4/storage` | User | Storage scans |
+| 171 | POST | `/api/v4/storage` | Admin | Storage scans |
+| 172 | POST | `/api/v4/storage/test` | Admin | Storage scans |
+| 173 | GET | `/api/v4/storage/{id}` | User | Storage scans |
+| 174 | PUT | `/api/v4/storage/{id}` | Admin | Storage scans |
+| 175 | DELETE | `/api/v4/storage/{id}` | Admin | Storage scans |
+| 176 | POST | `/api/v4/storage/{id}/run` | Admin | Storage scans |
+| 177 | POST | `/api/v4/storage/{id}/stop` | Admin | Storage scans |
+| 178 | GET | `/api/v4/storage/{id}/objects` | User | Storage scans |
 
 ---
 
@@ -4677,7 +4686,7 @@ Schema version: `schema_version` = 1 (`CdrPolicy`, `gantry-models/src/cdr.rs:841
 - `name` (string)
 - `description` (string)
 - `is_builtin` (bool)
-- `sys`, `pdf`, `ooxml`, `html_svg`, `image`, `archive` (objects)
+- `sys`, `pdf`, `ooxml`, `html_svg`, `image`, `archive`, `text` (objects)
 - `updated_at` (RFC 3339)
 
 **Response-only compatibility aliases** (added by `policy_to_json`):
@@ -4694,7 +4703,7 @@ Action values are `sanitise`, `allow` or `disallow`:
 - `allow` passes it through and logs it in `allowed_items` / `content_items`.
 - `disallow` rejects the whole file and logs it in `issue_items`; the outcome becomes `disallowed`.
 
-There are 41 switches. Preset values:
+There are 43 switches. Preset values:
 
 | Switch | Serde default / `default` preset | `strict` | `permissive` |
 |---|---|---|---|
@@ -6391,6 +6400,108 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 
 ---
 
+### Storage scans
+
+Stores in the cloud whose files are scanned where they are. The [guide](../STORAGE_SCANNING.md) has the permissions that Gantry needs, and what the tags are good for. Everybody sees the stores whose highest marking is within their clearance. Settings and runs are for administrators.
+
+#### `GET /api/v4/storage`
+**Auth:** `AuthUser`.
+**Response:** `{ items: StorageOverview[], total }`, by name.
+
+A `StorageOverview` has the settings below, and
+- `id`, `updated_at`, `configured_by`
+- `is_running` (bool)
+- `files` (u64): the files that the caller may see
+- `counts`: these by `malicious`, `spill`, `suspicious`, `not-scanned`, and `clean`. A file with malware that is also a spill counts as both. Files that were moved, deleted, or removed by somebody else are only in `put-away`.
+- `withheld` (u64): files that are marked higher than the caller's clearance
+- `run`: the current or last run: `{ number, started_at, finished_at, is_full, seen, scanned, unchanged, found, not_scanned, bytes, is_stopped, error }`. `error` says why a run failed.
+
+People who are not administrators do not get `access_id` and `secret_env`.
+
+#### `POST /api/v4/storage`
+**Auth:** `AdminUser`.
+**Purpose:** Adds a store. Its `id` is in the reply.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | |
+| `kind` | string | required | `s3` or `azure_blob` |
+| `bucket` | string | required | The bucket or container |
+| `endpoint` | string | Amazon S3 in `region` | Required for Azure: `https://<account>.blob.core.windows.net` |
+| `region` | string | `ap-southeast-2` | S3 only |
+| `path` | string | empty | Only files whose names start with this |
+| `access_id` | string | none | The access key ID; for Azure, the account name, or the client ID of a managed identity |
+| `secret_env` | string | none | The `GANTRY_MFT_*` variable with the secret. Without `access_id` and `secret_env`, the role or managed identity of the server is used. |
+| `classification` | string | the default marking | The highest marking that files may have. Within the caller's clearance. |
+| `interval_minutes` | u32 | 0 | 0: only by hand. At most 90 days. |
+| `rescan_days` | u32 | 30 | Scan unchanged files again after this many days. 0: never. |
+| `write_tags` | bool | `true` | |
+| `on_malware` | string | `report` | `report`, `quarantine`, or `delete` |
+| `on_spill` | string | `report` | `report` or `quarantine` |
+| `quarantine_path` | string | `gantry-quarantine` | A folder in the store. Nothing in it is scanned. |
+
+**Errors:** `400` with what is wrong with a setting; `403 "Insufficient classification clearance"`.
+
+```bash
+curl -sS -X POST "https://gantry.example/api/v4/storage" \
+  -H "X-API-Key: $GANTRY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"name":"Case records","kind":"s3","bucket":"agency-records","region":"ap-southeast-2","interval_minutes":60}'
+```
+
+#### `POST /api/v4/storage/test`
+**Auth:** `AdminUser`.
+**Purpose:** Tries settings out without saving them. Takes the same fields.
+**Response:** `{ ok: true, files }` with the number of files on the first page, or `{ ok: false, error }` with what the cloud said.
+
+#### `GET /api/v4/storage/{id}`
+**Auth:** `AuthUser`.
+**Response:** a `StorageOverview`. **Errors:** `404 "Storage scan '<id>' not found"`, also for a store above the caller's clearance.
+
+#### `PUT /api/v4/storage/{id}`
+**Auth:** `AdminUser`.
+**Purpose:** Replaces the settings. Fields that are left out get their default.
+**Errors:** those of `POST`, and `409` while the store is being scanned.
+**Behaviour notes:** With another `endpoint`, `bucket`, or `path`, what is known about the files is forgotten. With another `classification`, `on_malware`, or `on_spill`, the next run looks again at the files that this is about.
+
+#### `DELETE /api/v4/storage/{id}`
+**Auth:** `AdminUser`.
+**Purpose:** Forgets a store and what was found. The files and their tags stay. **Response:** `{ deleted: true, id }`.
+
+#### `POST /api/v4/storage/{id}/run`
+**Auth:** `AdminUser`.
+**Purpose:** Scans a store now, or goes on with a run that was stopped. Returns at once, with the `StorageOverview`.
+
+| Param | In | Type | Default | Notes |
+|---|---|---|---|---|
+| `full` | query | bool | `false` | Scan files again that did not change |
+
+**Errors:** `409 "This store is being scanned already"`.
+
+#### `POST /api/v4/storage/{id}/stop`
+**Auth:** `AdminUser`.
+**Purpose:** Stops a run when the files in hand are done. Nothing is scanned after that until somebody starts it again. **Response:** `{ stopping: true, id }`. **Errors:** `409 "This store is not being scanned"`.
+
+#### `GET /api/v4/storage/{id}/objects`
+**Auth:** `AuthUser`.
+**Purpose:** The files of a store and what was found, worst first.
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `verdict` | string | all | One of the keys of `counts` |
+| `q` | string | none | Part of a name |
+| `offset`, `rows` | u64 | 0, 50 | At most 500 rows |
+
+**Response:** `{ items: StorageObject[], total, offset, rows, withheld }`. A `StorageObject` has
+- `key`, `size`, `sha256`, `version`, `scanned_at`
+- `verdict`: `info`, `safe`, `suspicious`, `malicious`, `highly_malicious`, or `null` if the file was not scanned; `score`; and `heuristics`, an object with the name of each
+- `marking`: the highest marking in the file; `is_spill`; and `classification`, who may see the entry
+- `action`: `quarantined`, `deleted`, or `gone` if somebody else removed the file; `detail`: what went wrong, or where the file is now
+- `sid`: the submission with the full report, for malware; `is_tagged`
+
+**Audit actions:** `storage.save`, `storage.delete`, `storage.run`, `storage.stop`, `storage.scan` (how a run ended), and `storage.finding`.
+
+---
+
 ## 11. SSO, OIDC and LDAP directory
 
 Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gantry-server/src/enterprise_auth.rs`. The general notes at the start of [10.2](#102-connectors-and-shared-notes-for-102-to-104) (identifier rule, axum rejections, 15-second timeout on `/api/v4/auth/*`) apply here too.
@@ -8039,15 +8150,15 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
   - `ApiKeySecret`: header `X-Apikey`
   - `SessionCookie`: cookie `gantry_session`
 - `components.schemas`, 13 entries: `PolicyAction`, `CdrOutcome`, `CdrCatalogueEntry`, `SysPolicyLimits`, `CdrPolicy`, `CdrReportItem`, `ArchiveManifest`, `ArchiveMemberReport`, `CdrAnalysisReport`, `CdrProtectResponse`, `CdrProtectEnvelope`, `IcapStatus`, `McpJsonRpcRequest`
-- `paths`: **95 path keys and 112 operations**, merged from 7 builder functions. There are no duplicate keys.
+- `paths`: **101 path keys and 121 operations**, merged from 7 builder functions. There are no duplicate keys.
   - Paths with `"security": []`: the public share routes, `/auth/sso/providers`, the OIDC authorize and callback routes, `/healthz`, `/readyz`, `/openapi.json` and `/auth/login`.
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 139 `.route(` calls with 139 unique paths and 169 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 145 `.route(` calls with 145 unique paths and 178 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
-- **HTTP-method mismatches on the 95 shared paths:** none. Every method listed in the spec matches the router.
+- **HTTP-method mismatches on the 101 shared paths:** none. Every method listed in the spec matches the router.
 - **Router paths absent from the spec (43), with routes/mod.rs line and methods:**
 
 | # | Line | Method(s) | Path |

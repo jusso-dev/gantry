@@ -296,7 +296,8 @@ impl<'a> ObjectStore<'a> {
         if matches!(ask.method, Method::PUT) {
             request = request.body(ask.body);
         }
-        request.send().await.context("S3 could not be reached")
+        let answer = request.send().await;
+        answer.map_err(|err| unreachable("S3", &err))
     }
 }
 
@@ -379,7 +380,21 @@ async fn send_to_azure(
         request = request.body(ask.body);
     }
     let answer = request.send().await;
-    answer.context("Azure Blob Storage could not be reached")
+    answer.map_err(|err| unreachable("Azure Blob Storage", &err))
+}
+
+/// Why there was no answer, without what lies between, such as the whole address.
+fn unreachable(what: &str, err: &reqwest::Error) -> anyhow::Error {
+    let mut cause: &dyn std::error::Error = err;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    let why = if err.is_timeout() {
+        "it did not answer in time".to_string()
+    } else {
+        cause.to_string()
+    };
+    anyhow!("{what} could not be reached: {why}")
 }
 
 fn given(setting: &Option<String>) -> Option<&str> {

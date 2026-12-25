@@ -85,6 +85,8 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
         return [',', ';', '\t'].iter().find_map(|separator| {
             cells(&text, *separator)
                 .into_iter()
+                // Three quotes: the cell is quoted, and what it shows starts with a quote.
+                .filter(|cell| !cell.starts_with("\"\"\""))
                 .map(|cell| cell.trim_start_matches(|c: char| c == '"' || c.is_whitespace()))
                 .filter(|cell| cell.starts_with(['=', '+', '-', '@']) && cell.contains(['(', '|']))
                 // Digits and brackets alone cannot call anything.

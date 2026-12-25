@@ -21,18 +21,32 @@ CREATE TABLE IF NOT EXISTS storage_objects (
     run INTEGER NOT NULL,
     word TEXT NOT NULL,
     is_spill INTEGER NOT NULL,
+    is_there INTEGER NOT NULL,
     classification TEXT NOT NULL,
     scanned_at TEXT NOT NULL,
     data TEXT NOT NULL,
     PRIMARY KEY (scan_id, object_key)
 );
-CREATE INDEX IF NOT EXISTS idx_storage_objects_word ON storage_objects(scan_id, word, scanned_at);
+CREATE INDEX IF NOT EXISTS idx_storage_objects_word ON storage_objects(scan_id, is_there, word);
 ";
+
+/// How many files of a store have one marking.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StorageObjectCount {
+    pub classification: String,
+    pub files: u64,
+    /// Files by verdict. One with malware that is also a spill counts as both.
+    pub by_word: BTreeMap<String, u64>,
+}
+
+/// Files that were moved, deleted, or removed by somebody else.
+pub const PUT_AWAY: &str = "put-away";
 
 /// Which of the files of a store to list.
 #[derive(Debug, Default)]
 pub struct StorageObjectFilter<'a> {
-    /// `malicious`, `spill`, `suspicious`, `clean`, or `not-scanned`. `spill` also has malware.
+    /// `malicious`, `spill`, `suspicious`, `clean`, or `not-scanned`. A file can be both of the first
+    /// two. Those that were put away or are gone are only in `put-away`.
     pub word: Option<&'a str>,
     /// Part of the name.
     pub text: Option<&'a str>,
@@ -158,10 +172,11 @@ impl Datastore {
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO storage_objects
-                (scan_id, object_key, run, word, is_spill, classification, scanned_at, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                (scan_id, object_key, run, word, is_spill, is_there, classification, scanned_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(scan_id, object_key) DO UPDATE SET
                 run = excluded.run, word = excluded.word, is_spill = excluded.is_spill,
+                is_there = excluded.is_there,
                 classification = excluded.classification, scanned_at = excluded.scanned_at,
                 data = excluded.data",
             params![
@@ -170,6 +185,7 @@ impl Datastore {
                 run as i64,
                 object.word(),
                 object.is_spill,
+                object.action.is_none(),
                 object.classification,
                 fmt_dt(object.scanned_at),
                 serde_json::to_string(object)?,
@@ -200,30 +216,51 @@ impl Datastore {
             params![scan_id, run as i64],
         )?;
         tx.execute(
-            "UPDATE storage_objects SET data = json_set(data, '$.action', 'gone')
-             WHERE scan_id = ?1 AND run < ?2 AND json_extract(data, '$.action') IS NULL",
+            "UPDATE storage_objects SET is_there = 0, data = json_set(data, '$.action', 'gone')
+             WHERE scan_id = ?1 AND run < ?2 AND is_there = 1",
             params![scan_id, run as i64],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// How many files there are by marking and verdict. Files with malware that are also spills are
-    /// counted as `malicious`.
-    pub fn storage_object_counts(
-        &self,
-        scan_id: &str,
-    ) -> StoreResult<BTreeMap<(String, String), u64>> {
+    /// How many files there are, for each marking.
+    pub fn storage_object_counts(&self, scan_id: &str) -> StoreResult<Vec<StorageObjectCount>> {
         let conn = self.conn()?;
         let mut query = conn.prepare(
-            "SELECT classification, word, COUNT(*) FROM storage_objects
-             WHERE scan_id = ?1 GROUP BY classification, word",
+            "SELECT classification, word, is_spill, is_there, COUNT(*) FROM storage_objects
+             WHERE scan_id = ?1 GROUP BY 1, 2, 3, 4 ORDER BY 1",
         )?;
-        let rows = query.query_map([scan_id], |r| {
-            let of = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
-            Ok((of, r.get::<_, i64>(2)? as u64))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut rows = query.query([scan_id])?;
+        let mut counts: Vec<StorageObjectCount> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (classification, word): (String, String) = (row.get(0)?, row.get(1)?);
+            let (is_spill, is_there): (bool, bool) = (row.get(2)?, row.get(3)?);
+            let files = row.get::<_, i64>(4)? as u64;
+            if counts
+                .last()
+                .is_none_or(|c| c.classification != classification)
+            {
+                counts.push(StorageObjectCount {
+                    classification,
+                    ..Default::default()
+                });
+            }
+            let Some(count) = counts.last_mut() else {
+                continue;
+            };
+            count.files += files;
+            let is_both = is_spill && word == "malicious";
+            let words = match (is_there, is_both) {
+                (false, _) => vec![PUT_AWAY],
+                (true, true) => vec!["malicious", "spill"],
+                (true, false) => vec![word.as_str()],
+            };
+            for word in words {
+                *count.by_word.entry(word.to_string()).or_default() += files;
+            }
+        }
+        Ok(counts)
     }
 
     /// The files of a store with one of these markings, worst and latest first, and how many there are.
@@ -236,7 +273,8 @@ impl Datastore {
         let conn = self.conn()?;
         let wanted = "FROM storage_objects WHERE scan_id = ?1
              AND classification IN (SELECT value FROM json_each(?2))
-             AND (?3 IS NULL OR word = ?3 OR (?3 = 'spill' AND is_spill = 1))
+             AND (?3 IS NULL OR (?3 = 'put-away' AND is_there = 0)
+                OR (is_there = 1 AND (word = ?3 OR (?3 = 'spill' AND is_spill = 1))))
              AND (?4 IS NULL OR instr(lower(object_key), lower(?4)) > 0)";
         let markings = serde_json::to_string(markings)?;
         let total: i64 = conn.query_row(
@@ -245,7 +283,7 @@ impl Datastore {
             |r| r.get(0),
         )?;
         let mut query = conn.prepare(&format!(
-            "SELECT data {wanted} ORDER BY CASE word
+            "SELECT data {wanted} ORDER BY is_there DESC, CASE word
                 WHEN 'malicious' THEN 0 WHEN 'spill' THEN 1 WHEN 'suspicious' THEN 2
                 WHEN 'not-scanned' THEN 3 ELSE 4 END, scanned_at DESC, object_key
              LIMIT ?5 OFFSET ?6"
@@ -319,8 +357,22 @@ mod tests {
         };
         assert_eq!(names(&all, with(Some("spill"), None)), ["in/PLAN.docx"]);
         assert_eq!(names(&all, with(None, Some("plan"))), ["in/PLAN.docx"]);
-        let counts = db.storage_object_counts("s").unwrap();
-        assert_eq!(counts[&("TLP:RED".to_string(), "spill".to_string())], 1);
+        let mut both = object("in/both.exe", Some(Verdict::Malicious), true);
+        db.put_storage_object("s", 1, &both).unwrap();
+        assert_eq!(names(&all, with(Some("spill"), None)).len(), 2);
+        both.action = Some("deleted".to_string());
+        let red = |db: &Datastore| {
+            let counts = db.storage_object_counts("s").unwrap();
+            let red = counts.into_iter().find(|c| c.classification == "TLP:RED");
+            let red = red.unwrap();
+            let of = |word: &str| red.by_word.get(word).copied().unwrap_or(0);
+            (red.files, of("spill"), of("malicious"), of(PUT_AWAY))
+        };
+        assert_eq!(red(&db), (2, 2, 1, 0));
+        db.put_storage_object("s", 1, &both).unwrap();
+        assert_eq!(red(&db), (2, 1, 0, 1));
+        assert_eq!(names(&all, with(Some(PUT_AWAY), None)), ["in/both.exe"]);
+        assert_eq!(names(&all, with(Some("spill"), None)), ["in/PLAN.docx"]);
 
         let known = db.storage_objects_named("s", &["in/clean.txt", "in/%"]);
         assert_eq!(known.unwrap().len(), 1);
@@ -333,7 +385,7 @@ mod tests {
         db.storage_objects_gone("s", 2).unwrap();
         assert_eq!(
             names(&all, Default::default()),
-            ["in/worm.exe", "in/PLAN.docx", "in/huge.iso"]
+            ["in/huge.iso", "in/both.exe", "in/worm.exe", "in/PLAN.docx"]
         );
         let known = db.storage_objects_named("s", &["in/worm.exe", "in/huge.iso"]);
         let known = known.unwrap();

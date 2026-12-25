@@ -21,6 +21,7 @@ import { SearchPage } from './pages/SearchPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { SignaturesPage } from './pages/SignaturesPage';
 import { StatusPage } from './pages/StatusPage';
+import { StoragePage } from './pages/StoragePage';
 import { SubmissionDetailPage } from './pages/SubmissionDetailPage';
 import { SubmissionsPage } from './pages/SubmissionsPage';
 import { SubmitPage } from './pages/SubmitPage';
@@ -130,6 +131,7 @@ function AuthGate() {
           <Route path="clean" element={<CleanFilePage />} />
           <Route path="gatekeeper" element={<GatekeeperPage />} />
           <Route path="transfers" element={<TransfersPage />} />
+          <Route path="storage" element={<StoragePage />} />
           <Route path="submit" element={<SubmitPage />} />
           <Route path="submissions" element={<SubmissionsPage />} />
           <Route path="submission/:sid" element={<SubmissionDetailPage />} />
