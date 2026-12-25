@@ -1329,7 +1329,6 @@ impl Dispatcher {
         let still_exists = self.storage.db.update_submission_if_exists(&submission)?;
         if !still_exists {
             debug!(sid = %sid, "submission was deleted while in-flight; skipping alert and LiveEvent");
-            let _ = self.storage.db.delete_submission(&sid);
             return Ok(submission);
         }
 

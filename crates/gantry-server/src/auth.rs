@@ -108,9 +108,12 @@ fn extract_bearer_token(header_val: &str) -> Option<&str> {
     None
 }
 
-fn check_api_key_acl_for_method(rec: &ApiKeyRecord, method: &Method) -> Result<(), ApiError> {
-    let needed = match *method {
+fn check_api_key_acl_for_request(rec: &ApiKeyRecord, parts: &Parts) -> Result<(), ApiError> {
+    // MCP sends everything with POST. Each of its tools checks for the permission that it needs.
+    let is_mcp = parts.uri.path().trim_end_matches('/') == "/api/v4/mcp";
+    let needed = match parts.method {
         Method::GET | Method::HEAD | Method::OPTIONS => "R",
+        _ if is_mcp && acl_allows(&rec.acl, "R") => "R",
         _ => "W",
     };
     if acl_allows(&rec.acl, needed) {
@@ -118,7 +121,7 @@ fn check_api_key_acl_for_method(rec: &ApiKeyRecord, method: &Method) -> Result<(
     } else {
         Err(ApiError::Forbidden(format!(
             "API key '{}' lacks required '{}' ACL for {} requests",
-            rec.name, needed, method
+            rec.name, needed, parts.method
         )))
     }
 }
@@ -228,7 +231,7 @@ impl FromRequestParts<AppState> for AuthUser {
                     .find_user_by_username_and_api_key(username, apikey)
                     .map_err(ApiError::from)?
                 {
-                    check_api_key_acl_for_method(&rec, &parts.method)?;
+                    check_api_key_acl_for_request(&rec, parts)?;
                     parts.extensions.insert(ApiKeyAcls(rec.acl.clone()));
                     let _ = state
                         .db()
@@ -249,7 +252,7 @@ impl FromRequestParts<AppState> for AuthUser {
                     .find_user_by_api_key(token)
                     .map_err(ApiError::from)?
                 {
-                    check_api_key_acl_for_method(&rec, &parts.method)?;
+                    check_api_key_acl_for_request(&rec, parts)?;
                     parts.extensions.insert(ApiKeyAcls(rec.acl.clone()));
                     let _ = state
                         .db()

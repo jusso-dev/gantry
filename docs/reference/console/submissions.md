@@ -57,7 +57,7 @@ Order: newest first (server default `created DESC`). The page has no sort contro
 
 ### Delete confirmation dialog
 
-Title **Delete Submission**. Message: "Permanently delete submission `<sid>` and its associated analysis record? This action cannot be undone." Buttons **Cancel** and **Delete submission** (shows **Deleting…** while running). **Esc** or a click on the backdrop closes it, except while the delete is running.
+Title **Delete Submission**. Message: "Permanently delete submission `<sid>` with its results and files? Files that another submission, a transfer, or an external share uses are kept. So are files that raised an alert, unless an administrator deletes them. This cannot be undone." Buttons **Cancel** and **Delete submission** (shows **Deleting…** while running). **Esc** or a click on the backdrop closes it, except while the delete is running.
 
 ## User flows
 
@@ -84,7 +84,7 @@ Query examples, from the submission index fields: `owner:alice`, `max_score:>=50
 
 1. Click the bin icon on the row.
 2. In **Delete Submission**, click **Delete submission**.
-   - Success: toast `Deleted submission <sid>`, and the list reloads. Any running analysis is cancelled, and the submission and its alert are removed.
+   - Success: toast `Deleted submission <sid>. Files deleted: <n>.`, and the list reloads. If some files are kept, the toast says how many. Any running analysis is stopped. The submission, its alert, its results, and its files are removed, also those that were unpacked from others.
    - Not the owner and not an admin: toast `Only administrators or the submission owner may delete a submission`.
 3. Click **Cancel**, press **Esc**, or click the backdrop to keep it.
 

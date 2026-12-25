@@ -183,7 +183,9 @@ pub async fn delete_submission(
     }
 
     // Cancel any in-flight dispatcher task and remove the submission/alert atomically (X-8b85d60174).
-    state.engine.delete_submission(&sid)?;
+    // Somebody who sent malware must not be able to remove it before it was looked into.
+    let keep_evidence = !caller.is_effective_admin();
+    let deleted = state.engine.delete_submission(&sid, keep_evidence).await?;
     // Its alerts went with it, so this is all that is left to say what was there.
     let files: Vec<&str> = sub.files.iter().map(|f| f.sha256.as_str()).collect();
     let _ = state.db().append_audit_log(
@@ -198,7 +200,13 @@ pub async fn delete_submission(
             "verdict": sub.verdict,
             "file_count": files.len(),
             "sha256": files.iter().take(50).collect::<Vec<_>>(),
+            "files_deleted": deleted.deleted_files.len(),
+            "files_kept": deleted.kept_files.len(),
         }),
     );
-    ok(json!({ "success": true }))
+    ok(json!({
+        "success": true,
+        "files_deleted": deleted.deleted_files.len(),
+        "files_kept": deleted.kept_files.len(),
+    }))
 }

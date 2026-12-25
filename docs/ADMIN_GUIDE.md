@@ -580,7 +580,7 @@ Gantry exposes an authenticated JSON-RPC 2.0 Model Context Protocol (MCP) server
 - **CDR & Sinks (5):** `disarm_file`, `list_sinks`, `list_cdr_policies`, `get_cdr_catalogue`, `protect_file`
 - **Gatekeeper, DLP, SBOM & Cross-Domain (6):** `list_gatekeeper_profiles`, `scan_dlp`, `assess_sbom`, `enrich_ioc`, `list_directional_policies`, `list_quarantine`
 
-Create a dedicated API key with `R` and `W` (MCP calls are `POST`s, so an `R`-only key is rejected before any tool runs; `add_badlist`, `add_safelist` and `list_sinks` also need an admin key with `E`) and verify connectivity:
+Create a dedicated API key and verify connectivity. `R` is enough for an agent that looks things up. Add `W` only if it should submit files (`submit_content`) or change alerts (`triage_alert`). `add_badlist`, `add_safelist` and `list_sinks` need an admin key with `E`.
 
 ```bash
 curl -fsS -X POST "http://127.0.0.1:8080/api/v4/mcp" \
@@ -650,7 +650,20 @@ docker compose start gantry
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-### 3. Troubleshooting Runbook
+### 3. Removing a File That Should Not Be Here (Data Spill)
+
+If somebody uploads a file to a Gantry that is not approved for its classification:
+
+1. Work out the SHA-256 of the file (`shasum -a 256 <file>`). Do not submit the file again to find it.
+2. Open **Search**, choose submissions, and search for the SHA-256. This also finds archives, emails, and documents that the file was unpacked from.
+3. Delete each submission as an administrator. That removes its results, extracted text, alerts, and files. The message says how many files were kept because something else uses them.
+4. Under **Transfers**, reject open transfers of the file and revoke external shares.
+5. Check that nothing is left: `GET /api/v4/file/info/<sha256>` must answer 404. The content of a file that was uploaded in the last 15 minutes is removed from the disk by the first clean-up after that.
+6. Remove it from places that Gantry cannot reach: [backups](BACKUP_AND_DR.md) made since the upload, computers of people who downloaded it, and, if file names are sensitive, your SIEM. The audit log keeps the name and SHA-256 of the file on purpose, so that you can show what happened.
+
+Report the spill through your agency's incident process before you start. It may ask you to keep evidence first.
+
+### 4. Troubleshooting Runbook
 
 | Symptom | Root Cause | Resolution |
 | :--- | :--- | :--- |

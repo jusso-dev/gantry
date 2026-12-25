@@ -139,6 +139,17 @@ pub struct ExpiryReport {
     pub expired_file_sha256s: Vec<String>,
 }
 
+/// What went with a deleted submission.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeletedSubmission {
+    /// Whether there was such a submission.
+    pub existed: bool,
+    /// Files, also unpacked ones, that nothing else uses. Their records are gone.
+    pub deleted_files: Vec<String>,
+    /// Files that another submission, a transfer, or a share still uses, or that are evidence.
+    pub kept_files: Vec<String>,
+}
+
 /// Genesis `prev_hash` for the first entry in the tamper-evident `audit_log` hash chain.
 pub const AUDIT_GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -1146,6 +1157,8 @@ impl Datastore {
                 "PRAGMA busy_timeout = 5000;
                  PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
+                 -- Overwrite what is deleted, so that it is not left in the free parts of the file.
+                 PRAGMA secure_delete = ON;
                  PRAGMA foreign_keys = ON;
                  PRAGMA temp_store = MEMORY;",
             )
@@ -1506,14 +1519,78 @@ impl Datastore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn delete_submission(&self, sid: &str) -> StoreResult<bool> {
+    /// Delete a submission, its alerts, and all records of its files that nothing else uses.
+    ///
+    /// `root_files` are looked at as well as the files that the submission is known to have. With
+    /// `keep_evidence`, all files are kept if the submission raised an alert. The caller deletes the
+    /// content of `deleted_files`: see `Storage::delete_submission`.
+    pub fn delete_submission(
+        &self,
+        sid: &str,
+        root_files: &[String],
+        keep_evidence: bool,
+    ) -> StoreResult<DeletedSubmission> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM submission_files WHERE sid = ?1", params![sid])?;
-        tx.execute("DELETE FROM ontologies WHERE sid = ?1", params![sid])?;
-        let deleted = tx.execute("DELETE FROM submissions WHERE sid = ?1", params![sid])?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut files: BTreeSet<String> = root_files
+            .iter()
+            .map(|sha256| sha256.trim().to_ascii_lowercase())
+            .collect();
+        {
+            let mut stmt = tx.prepare("SELECT sha256 FROM submission_files WHERE sid = ?1")?;
+            for sha256 in stmt.query_map(params![sid], |r| r.get::<_, String>(0))? {
+                files.insert(sha256?);
+            }
+        }
+        let is_evidence = keep_evidence
+            && tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM alerts WHERE sid = ?1)",
+                params![sid],
+                |r| r.get(0),
+            )?;
+        for table in ["submission_files", "ontologies", "alerts"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE sid = ?1"), params![sid])?;
+        }
+        let mut deleted = DeletedSubmission {
+            existed: tx.execute("DELETE FROM submissions WHERE sid = ?1", params![sid])? > 0,
+            ..Default::default()
+        };
+        let now = fmt_dt(Utc::now());
+        for sha256 in files {
+            let is_in_a_submission: bool = tx.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM submission_files f JOIN submissions s ON s.sid = f.sid
+                    WHERE f.sha256 = ?1
+                 )",
+                params![&sha256],
+                |r| r.get(0),
+            )?;
+            if is_evidence || is_in_a_submission || is_blob_handed_over_on_conn(&tx, &sha256, &now)?
+            {
+                deleted.kept_files.push(sha256);
+                continue;
+            }
+            for table in ["files", "results", "errors"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE sha256 = ?1"),
+                    params![&sha256],
+                )?;
+            }
+            deleted.deleted_files.push(sha256);
+        }
         tx.commit()?;
-        Ok(deleted > 0)
+        Ok(deleted)
+    }
+
+    /// Empty the write-ahead log, which still has what was deleted. Gives up if the database is busy,
+    /// because the next clean-up tries again.
+    pub fn empty_write_ahead_log(&self) {
+        let Ok(conn) = self.conn() else {
+            return;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let _ = conn.busy_timeout(Duration::from_secs(5));
     }
 
     pub fn search_submissions(
@@ -8272,13 +8349,26 @@ fn is_blob_referenced_on_conn(
     if sha_lower.is_empty() {
         return Ok(false);
     }
-    let referenced: bool = conn.query_row(
+    let has_record: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM files
+            WHERE sha256 = ?1 AND (expiry_ts IS NULL OR expiry_ts > ?2)
+        )",
+        params![&sha_lower, now_s],
+        |r| r.get(0),
+    )?;
+    Ok(has_record || is_blob_handed_over_on_conn(conn, &sha_lower, now_s)?)
+}
+
+/// Whether a transfer or an external share that is still open uses this file.
+fn is_blob_handed_over_on_conn(
+    conn: &rusqlite::Connection,
+    sha_lower: &str,
+    now_s: &str,
+) -> StoreResult<bool> {
+    let handed_over: bool = conn.query_row(
         "SELECT (
             EXISTS (
-                SELECT 1 FROM files
-                WHERE sha256 = ?1 AND (expiry_ts IS NULL OR expiry_ts > ?2)
-            )
-            OR EXISTS (
                 SELECT 1 FROM transfer_quarantine
                 WHERE status NOT IN ('rejected', 'expired')
                   AND (expires_at IS NULL OR expires_at > ?2)
@@ -8294,10 +8384,10 @@ fn is_blob_referenced_on_conn(
                   AND LOWER(COALESCE(json_extract(data, '$.file_sha256'), '')) = ?1
             )
         )",
-        params![&sha_lower, now_s],
-        |r| Ok(r.get::<_, i64>(0)? != 0),
+        params![sha_lower, now_s],
+        |r| r.get(0),
     )?;
-    Ok(referenced)
+    Ok(handed_over)
 }
 
 #[cfg(unix)]

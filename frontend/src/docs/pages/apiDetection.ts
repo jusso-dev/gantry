@@ -1168,7 +1168,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
         id: 'mcp',
         heading: 'MCP server (23 tools)',
         paragraphs: [
-          '`POST /api/v4/mcp` is a Model Context Protocol server using JSON-RPC 2.0 over a single HTTP POST, with no streaming and no batching. Supported methods are `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call`. It authenticates like the rest of the API; because the method is POST, an API key needs `W` (or `E`/`C`) to reach the server at all, and read tools then also need `R`.',
+          '`POST /api/v4/mcp` is a Model Context Protocol server using JSON-RPC 2.0 over a single HTTP POST, with no streaming and no batching. Supported methods are `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call`. It authenticates like the rest of the API. An API key with `R` can use the tools that look things up; the others say below what they need.',
           'Every tool runs as the calling user and respects their classification clearance.',
         ],
         table: {

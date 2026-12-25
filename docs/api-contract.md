@@ -150,7 +150,7 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 - `PUT  /api/v1/service/file/{sha256}/` -> upload extracted/supplementary file
 
 ### Built-in MCP Server (`/api/v4/mcp`)
-- `POST /api/v4/mcp` -> JSON-RPC 2.0 (`initialize`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`) exposing **23 tools** with full auth, API key ACLs, and TLP classification enforcement. API-key callers need `R` and `W` (or `E`/`C`); an `R`-only key cannot call MCP:
+- `POST /api/v4/mcp` -> JSON-RPC 2.0 (`initialize`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`) exposing **23 tools** with full auth, API key ACLs, and TLP classification enforcement. An API key needs `R` for the tools that look things up, and `W` for `submit_content` and `triage_alert`.
   - `search_submissions`, `search_alerts`, `get_submission`, `get_submission_summary`
   - `get_file_info`, `hash_lookup`, `submit_content`, `disarm_file`, `protect_file`
   - `list_cdr_policies`, `get_cdr_catalogue`

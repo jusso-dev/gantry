@@ -238,9 +238,10 @@ export const submissionApi = {
       method: 'POST',
     }),
   delete: (sid: string) =>
-    apiRequest<{ success: boolean }>(`/api/v4/submission/${encodeURIComponent(sid)}/`, {
-      method: 'DELETE',
-    }),
+    apiRequest<{ success: boolean; files_deleted: number; files_kept: number }>(
+      `/api/v4/submission/${encodeURIComponent(sid)}/`,
+      { method: 'DELETE' }
+    ),
   getOntology: (sid: string) =>
     apiRequest<unknown[]>(`/api/v4/ontology/submission/${encodeURIComponent(sid)}/`),
 };

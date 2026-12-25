@@ -23,6 +23,7 @@ import type {
   VerdictKey,
 } from '../api/types';
 import {
+  deletedMessage,
   bytesToSize,
   downloadJsonFile,
   formatTimestamp,
@@ -32,6 +33,7 @@ import {
 import { scoreToVerdict } from '../lib/verdict';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { HighlightProvider, useHighlight } from '../context/HighlightContext';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
@@ -453,6 +455,8 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
 }
 
 export function SubmissionDetailPage() {
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const { sid, sha256: routeSha } = useParams<{ sid: string; sha256?: string }>();
   const navigate = useNavigate();
   const toast = useToast();
@@ -564,8 +568,8 @@ export function SubmissionDetailPage() {
     if (!sid) return;
     setDeleting(true);
     try {
-      await submissionApi.delete(sid);
-      toast.success(`Deleted ${sid}`);
+      const deleted = await submissionApi.delete(sid);
+      toast.success(deletedMessage(sid, deleted));
       setDeleteOpen(false);
       navigate('/submissions');
     } catch (err) {
@@ -806,8 +810,9 @@ export function SubmissionDetailPage() {
           message={
             <>
               Permanently delete submission{' '}
-              <span className="font-mono font-semibold text-[var(--color-ink)]">{sub.sid}</span>?
-              This action cannot be undone.
+              <span className="font-mono font-semibold text-[var(--color-ink)]">{sub.sid}</span>{' '}
+              with its results and files? Files that another submission, a transfer, or an external share
+              uses are kept.{isAdmin ? '' : ' So are files that raised an alert.'} This cannot be undone.
             </>
           }
         />

@@ -85,3 +85,12 @@ export function normalizeTreeNodeNames(name: string | string[] | undefined): str
   if (Array.isArray(name)) return name.length > 0 ? name : ['unnamed'];
   return [name];
 }
+
+/** What to say after a submission was deleted, including files that others still use. */
+export function deletedMessage(
+  sid: string,
+  { files_deleted, files_kept }: { files_deleted: number; files_kept: number }
+): string {
+  const kept = files_kept > 0 ? ` Files kept: ${files_kept}.` : '';
+  return `Deleted submission ${sid}. Files deleted: ${files_deleted}.${kept}`;
+}

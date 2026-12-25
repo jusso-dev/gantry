@@ -1188,11 +1188,11 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Click the bin icon',
-            body: 'The `Delete Submission` dialog asks: "Permanently delete submission `<sid>` and its associated analysis record? This action cannot be undone."',
+            body: 'The `Delete Submission` dialog asks: "Permanently delete submission `<sid>` with its results and files? Files that another submission, a transfer, or an external share uses are kept. So are files that raised an alert, unless an administrator deletes them. This cannot be undone."',
           },
           {
             title: 'Confirm or cancel',
-            body: 'Click `Delete submission` (shows `Deleting…`). Success: toast `Deleted submission <sid>`; any running analysis is cancelled and the submission and its alert are removed. Not the owner or an admin: toast `Only administrators or the submission owner may delete a submission`. To keep it, click `Cancel`, press Esc or click the backdrop (not possible while deleting).',
+            body: 'Click `Delete submission` (shows `Deleting…`). Success: toast `Deleted submission <sid>. Files deleted: <n>.`, and how many were kept, if any. Any running analysis is stopped. The submission, its alert, its results and its files are removed, also those that were unpacked from others. Not the owner or an admin: toast `Only administrators or the submission owner may delete a submission`. To keep it, click `Cancel`, press Esc or click the backdrop (not possible while deleting).',
           },
         ],
       },
@@ -1338,7 +1338,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Delete`',
-                'Opens `Delete Submission` ("Permanently delete submission <sid>? This action cannot be undone.") with `Cancel` and `Delete submission`. Cancels running analysis and removes the submission and its alert. Toast `Deleted <sid>`, then opens `/submissions`.',
+                'Opens `Delete Submission` with `Cancel` and `Delete submission`. Stops a running analysis and removes the submission, its alert, its results and its files. Toast `Deleted submission <sid>. Files deleted: <n>.`, then opens `/submissions`.',
                 '403 `Only administrators or the submission owner may delete a submission`, or `Delete failed`.',
               ],
             },

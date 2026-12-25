@@ -1781,11 +1781,11 @@ curl -sS -X POST "$GANTRY/api/v4/submission/$SID/resubmit" -H "Authorization: Be
 
 **Auth:** `CallerAuth` (API key `W`) plus `ensure_accessible_or_not_found`. The caller must also be an effective admin or the submission's owner (`params.submitter == caller.username`).
 
-**Purpose:** Cancels the in-flight analysis, if any, and deletes the submission.
+**Purpose:** Stops the analysis if it is running, and deletes the submission with its results and files.
 
 **Path parameters:** `sid` (string, required).
 
-**Response:** `{ "success": true }`.
+**Response:** `{ "success": true, "files_deleted": 2, "files_kept": 0 }`. `files_kept` counts the files that were not deleted, for the reasons below.
 
 **Errors**
 
@@ -1797,12 +1797,11 @@ curl -sS -X POST "$GANTRY/api/v4/submission/$SID/resubmit" -H "Authorization: Be
 
 **Behaviour notes**
 
-- What is deleted:
-  - the submission's `submission_files` edges, its `ontologies` rows and its `submissions` row, in one transaction
-  - the alert whose id equals `sid` (errors ignored)
-- What is not deleted: files, results, errors and blobs.
-- A dispatcher that is still running will not recreate the row or the alert.
-- This endpoint writes no audit-log entries.
+- What is deleted, in one transaction: the submission, its alerts, its ontology records, and the records, results and errors of its files, also of those that were unpacked from others. A file is kept if another submission, an open transfer, or an active external share uses it. If the submission raised an alert, all of its files are kept unless an administrator deletes it, so that somebody who sent malware cannot remove it.
+- The content of the files is then deleted from the filestore. Content that was stored in the last 15 minutes goes with the first clean-up after that; it cannot be read in the meantime.
+- Deleted records are overwritten in the database, and its write-ahead log is emptied. Copies in backups, in a SIEM, or with people who downloaded the file are not affected.
+- An analysis that is still running writes nothing back.
+- Writes audit action `submission.delete` with the classification, submitter, verdict, SHA-256 digests, and the number of files deleted and kept.
 
 ---
 
@@ -7462,7 +7461,7 @@ These routes sit behind the same server-wide middleware as the rest of the API (
 - **`X-Service-Key`:** rejected on this endpoint with 401.
 - **`gantry_session` cookie:** the user must be active.
 
-Because the method is POST, **an API key must hold `W`, `E` or `C`**, or the request fails with 403 `"API key '<name>' lacks required 'W' ACL for POST requests"` (auth.rs:101-113). This happens before the JSON-RPC body is read. Cookie sessions and no-auth callers have no ACL restriction (`api_key_acls = None`).
+An API key with any permission gets in; what it may do is checked for each tool. Cookie sessions and no-auth callers have no ACL restriction (`api_key_acls = None`).
 
 Each tool then has its own ACL check (`enforce_mcp_tool_acl`, mcp.rs:398-443):
 
@@ -7472,9 +7471,7 @@ Each tool then has its own ACL check (`enforce_mcp_tool_acl`, mcp.rs:398-443):
 | `submit_content`, `triage_alert` | `caller.allows_acl("W")`: always true for cookie or no-auth; for API keys, `W`, `E` or `C` | `API key lacks required 'W' ACL for MCP tool '<tool>'` |
 | The other 18 tools | `caller.allows_acl("R")`: for API keys, `R`, `E` or `C` | `API key lacks required 'R' ACL for MCP tool '<tool>'` |
 
-`W` does not imply `R` (`acl_allows`, auth.rs:78-87). For API keys, then:
-- The read tools need `R`+`W`, or `E` or `C`.
-- A key with only `R` is rejected at the HTTP layer.
+`W` does not imply `R`. Give an agent that only looks things up a key with `R`: it can then neither submit files nor change alerts.
 
 **Purpose:** a built-in Model Context Protocol server using JSON-RPC 2.0 over a single HTTP POST. There is no streaming and no SSE.
 
@@ -8608,7 +8605,7 @@ The two outcomes match the module test at `smtp_gateway.rs:1020-1117`. That test
 - `GET`/`POST /api/v4/user/{username}` and both user-settings routes are limited to the user themself or an effective administrator (`routes/user.rs`);
 - `DELETE /api/v4/submission/{sid}` is limited to the owner or an effective administrator, while resubmit has no owner check (`routes/submission.rs:142-183`);
 - the worker API's "or Admin" means an administrator **API key** with `E`/`C`; session cookies are never accepted (`auth.rs:320-368`);
-- MCP `add_badlist` and `add_safelist` are admin-only, like `list_sinks` (`routes/mcp.rs:398-443`), and an `R`-only API key cannot call MCP at all, because the POST needs `W`.
+- MCP `add_badlist` and `add_safelist` are admin-only, like `list_sinks` (`routes/mcp.rs:398-443`).
 
 ### A.3 Stale counts and shapes
 
@@ -8674,7 +8671,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **Resubmit `type` not reset.** Resubmit does not reset `type` for non-admin callers, so an admin's custom type, or `INGRESS`, carries over (`ingester.rs:748-761`).
 - **Ingest with a profile.** The CDR report always shows `sanitized_size: 0` (`ingest.rs:530-533`). An unknown profile or policy is reported only after the scan has run, and possibly after it was persisted (`ingest.rs:487-503`).
 - **Tree `supplementary` duplicates.** The list is not deduplicated across edges (`submission.rs:104-111`).
-- **Delete leaves data behind.** Results, errors, file rows and blobs are kept (`datastore.rs:1403-1410`, `ingester.rs:337-341`).
 - **List visibility.** The submission list does no owner filtering; every submission the caller is cleared for is visible (`submission.rs:39-46`).
 
 ### B.2 Alerts, workflows, search, services, signatures, heuristics and lists
@@ -8860,7 +8856,6 @@ These were found while reading the handlers. Each item gives a file and line ref
   - The OpenAPI summary at openapi.rs:1070 correctly says 23.
 - **docs/api-contract.md:154-155:** only `list_sinks` is marked *(Admin)*. The code also requires effective admin for `add_badlist` and `add_safelist` (mcp.rs:400, 1082).
 - **docs/api-contract.md:151:** the doc lists `initialize`, `tools/list` and `tools/call`. The handler also answers `ping` and `notifications/initialized` (mcp.rs:105).
-- **MCP is unusable with an R-only key.** `CallerAuth` on a POST requires `W` (auth.rs:101-105), so an API key with only `R` gets 403 before any tool runs. A key with only `W` passes that check but then fails every read tool with "lacks required 'R' ACL" (mcp.rs:434). In practice, API-key callers need `R`+`W`, or `E` or `C`, and the per-tool `R` gate does not deliver the read-only access it implies.
 - **Undocumented tool arguments the handler accepts:**
   - `add_badlist` accepts `signature_name` and `classification` (mcp.rs:1120, 1182), and `add_safelist` accepts `classification`. Neither appears in its `inputSchema`.
   - `disarm_file` and `protect_file` accept `name` as an alias for `filename` (mcp.rs:762, 801).

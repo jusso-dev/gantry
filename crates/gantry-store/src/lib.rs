@@ -21,12 +21,13 @@ pub use crypto::{
 pub use datastore::{
     all_schemas, compute_audit_entry_hash, hash_api_key, hash_password, redact_analysis_result,
     redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
-    AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DiodeChannelState,
-    DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount,
-    OidcStateFull, OidcStateRecord, QuarantinePosition, Session, SiemDlqEntry, SiemSinkRow,
-    SsoAccount, SubmissionFileEdge, SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA,
-    AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA,
-    RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DeletedSubmission,
+    DiodeChannelState, DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord,
+    LabelCount, OidcStateFull, OidcStateRecord, QuarantinePosition, Session, SiemDlqEntry,
+    SiemSinkRow, SsoAccount, SubmissionFileEdge, SystemCounts, TipConnectorRow, UserMfaRecord,
+    ALERTS_SCHEMA, AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA,
+    HEURISTICS_SCHEMA, RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA,
+    WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -118,6 +119,27 @@ impl Storage {
         }
     }
 
+    /// Delete a submission with everything that only it uses: alerts, results, and files, also those
+    /// that were unpacked from others. With `keep_evidence`, all files stay if it raised an alert.
+    ///
+    /// The content of a file that was stored in the last quarter of an hour goes when housekeeping
+    /// runs after that. It cannot be read in the meantime, because its record is gone.
+    pub async fn delete_submission(
+        &self,
+        sid: &str,
+        root_files: &[String],
+        keep_evidence: bool,
+    ) -> StoreResult<DeletedSubmission> {
+        let deleted = self.db.delete_submission(sid, root_files, keep_evidence)?;
+        for sha256 in &deleted.deleted_files {
+            if !self.filestore.delete_unless_recent(sha256).await? {
+                self.filestore.defer_delete(sha256.clone());
+            }
+        }
+        self.db.empty_write_ahead_log();
+        Ok(deleted)
+    }
+
     /// Delete expired database records and remove any expired file blobs from the filestore.
     pub async fn purge_expired(&self, now: DateTime<Utc>) -> StoreResult<ExpiryReport> {
         let mut report = self.db.delete_expired(now)?;
@@ -134,6 +156,7 @@ impl Storage {
                 self.filestore.defer_delete(sha256);
             }
         }
+        self.db.empty_write_ahead_log();
         Ok(report)
     }
 }

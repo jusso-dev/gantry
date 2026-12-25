@@ -13,7 +13,9 @@ use gantry_models::{
     SubmissionFull, SubmissionParams, SubmissionState, SubmissionSummary, SubmissionTimes,
     SubmissionVerdictVotes, Verdict,
 };
-use gantry_store::{BlobStore, Datastore, EventHub, LocalFileStore, Storage, SubmissionFileEdge};
+use gantry_store::{
+    BlobStore, Datastore, DeletedSubmission, EventHub, LocalFileStore, Storage, SubmissionFileEdge,
+};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, Notify, Semaphore};
 use tracing::{error, info, warn};
@@ -470,12 +472,27 @@ impl GantryEngine {
         cancelled
     }
 
-    /// Cancel any in-flight dispatch task for `sid` and delete the submission (and alert) from SQLite.
-    pub fn delete_submission(&self, sid: &str) -> CoreResult<bool> {
+    /// Stop the analysis of `sid` if it is running, and delete the submission with its alerts,
+    /// results, and files. Files that something else uses are kept, and with `keep_evidence` also
+    /// those of a submission that raised an alert.
+    pub async fn delete_submission(
+        &self,
+        sid: &str,
+        keep_evidence: bool,
+    ) -> CoreResult<DeletedSubmission> {
+        let root_files = self.root_files_of(sid)?;
         self.cancel_submission(sid);
-        let deleted = self.storage.db.delete_submission(sid)?;
-        let _ = self.storage.db.delete_alert(sid);
-        Ok(deleted)
+        let storage = &self.storage;
+        Ok(storage
+            .delete_submission(sid, &root_files, keep_evidence)
+            .await?)
+    }
+
+    fn root_files_of(&self, sid: &str) -> CoreResult<Vec<String>> {
+        let submission = self.storage.db.get_submission(sid)?;
+        Ok(submission
+            .map(|s| s.files.into_iter().map(|f| f.sha256).collect())
+            .unwrap_or_default())
     }
 
     // =========================================================================
@@ -1083,6 +1100,8 @@ impl GantryEngine {
 
         tokio::spawn(async move {
             let sid_task = submission.sid.clone();
+            let root_files: Vec<String> =
+                submission.files.iter().map(|f| f.sha256.clone()).collect();
             let _cleanup = InflightTaskCleanup {
                 sid: sid_task.clone(),
                 active_counter,
@@ -1114,6 +1133,16 @@ impl GantryEngine {
                 error!(sid = %sid_task, error = %err, "fatal error while dispatching submission");
                 if !cancel_flag.load(Ordering::Acquire) {
                     let _ = engine.fail_submission(&sid_task, "analysis failed; see server log");
+                }
+            }
+            // Deleted while it was analysed: also delete what was written since.
+            if matches!(engine.storage.db.get_submission(&sid_task), Ok(None)) {
+                if let Err(err) = engine
+                    .storage
+                    .delete_submission(&sid_task, &root_files, false)
+                    .await
+                {
+                    error!(sid = %sid_task, error = %err, "failed to remove the rest of a deleted submission");
                 }
             }
         });

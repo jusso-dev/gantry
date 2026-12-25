@@ -257,6 +257,67 @@ async fn deleting_a_submission_or_dismissing_an_alert_leaves_a_trace() {
     assert_eq!(deleted.target, alert.sid);
     assert!(deleted.detail["max_score"].as_i64().unwrap() >= 1000);
     assert_eq!(deleted.detail["sha256"].as_array().unwrap().len(), 1);
+
+    // The file stays for whoever looks into it, until an administrator deletes it.
+    let sha256 = &alert.file.sha256;
+    assert!(db.get_file(sha256).unwrap().is_some());
+    let boss = server.person("boss", true);
+    let (_, reply) = server.call(&boss, "post", "/api/v4/ingest", &file).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let sid = reply["api_response"]["submission_id"].as_str().unwrap();
+    let path = format!("/api/v4/submission/{sid}");
+    let (_, reply) = server.call(&boss, "delete", &path, &Value::Null).await;
+    assert!(reply.contains(r#""files_deleted":1"#), "{reply}");
+    assert!(db.get_file(sha256).unwrap().is_none());
+}
+
+/// An agent that only looks things up needs no key with which it could change them.
+#[tokio::test]
+async fn a_read_only_key_can_use_the_read_only_tools_of_mcp() {
+    let server = Server::new();
+    let jo = server.person("jo", false);
+    for (permission, tool, is_allowed) in [
+        ("R", "search_submissions", true),
+        ("R", "submit_content", false),
+        ("R", "triage_alert", false),
+        ("R", "list_sinks", false),
+        ("W", "submit_content", true),
+        ("W", "search_submissions", false),
+    ] {
+        let key = json!({ "name": format!("{permission}-{tool}"), "acl": [permission] });
+        let (status, reply) = server.call(&jo, "post", "/api/v4/auth/apikey", &key).await;
+        assert_eq!(status, 200, "{reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let key = reply["api_response"]["apikey"].as_str().unwrap();
+        let ask = async |path: &str, body: Value| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = server.app.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            (status, body["result"]["isError"].clone())
+        };
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": { "content": "hello", "name": "a.txt" } },
+        });
+        let (status, is_error) = ask("/api/v4/mcp", call).await;
+        assert_eq!(
+            (status, is_error),
+            (200, json!(!is_allowed)),
+            "{permission} {tool}"
+        );
+        if permission == "R" {
+            let (status, _) = ask("/api/v4/submit", json!({ "content": "aGk=" })).await;
+            assert_eq!(status, 403);
+        }
+    }
 }
 
 /// A password that somebody else chose opens nothing but the way to replace it.

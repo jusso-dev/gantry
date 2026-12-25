@@ -12,7 +12,8 @@ import {
 import { submissionApi } from '../api/client';
 import type { Submission } from '../api/types';
 import { scoreToVerdict } from '../lib/verdict';
-import { formatRelativeTime, formatTimestamp } from '../lib/format';
+import { deletedMessage, formatRelativeTime, formatTimestamp } from '../lib/format';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { ConfirmModal } from '../components/Modal';
@@ -31,6 +32,8 @@ const VERDICT_FILTERS: Array<{ id: VerdictFilter; label: string }> = [
 ];
 
 export function SubmissionsPage() {
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const navigate = useNavigate();
   const toast = useToast();
 
@@ -98,8 +101,8 @@ export function SubmissionsPage() {
     if (!deleteTargetSid) return;
     setDeleting(true);
     try {
-      await submissionApi.delete(deleteTargetSid);
-      toast.success(`Deleted submission ${deleteTargetSid}`);
+      const deleted = await submissionApi.delete(deleteTargetSid);
+      toast.success(deletedMessage(deleteTargetSid, deleted));
       setDeleteTargetSid(null);
       void load();
     } catch (err) {
@@ -314,7 +317,8 @@ export function SubmissionsPage() {
             <span className="font-mono font-semibold text-[var(--color-ink)]">
               {deleteTargetSid}
             </span>{' '}
-            and its associated analysis record? This action cannot be undone.
+            with its results and files? Files that another submission, a transfer, or an external share
+            uses are kept.{isAdmin ? '' : ' So are files that raised an alert.'} This cannot be undone.
           </>
         }
       />
