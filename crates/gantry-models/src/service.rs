@@ -114,6 +114,43 @@ pub struct ServiceSpec {
     pub heuristics: Vec<Heuristic>,
     #[serde(default)]
     pub stats: ServiceStats,
+    /// Which settings of a built-in service an administrator changed, for those that would
+    /// otherwise follow the version of Gantry: `accepts`, `rejects`, `stage`, and so on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub customized: Vec<String>,
+}
+
+impl ServiceSpec {
+    /// The settings of this service that differ from `shipped`, by name.
+    pub fn changed_from(&self, shipped: &ServiceSpec) -> Vec<String> {
+        [
+            ("accepts", self.accepts != shipped.accepts),
+            ("rejects", self.rejects != shipped.rejects),
+            ("stage", self.stage != shipped.stage),
+            ("description", self.description != shipped.description),
+            ("category", self.category != shipped.category),
+        ]
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(name, _)| name.to_string())
+        .collect()
+    }
+
+    /// Keep the settings that an administrator changed in `stored`, when this is what a new version
+    /// ships.
+    pub fn keep_customized(&mut self, stored: &ServiceSpec) {
+        for name in &stored.customized {
+            match name.as_str() {
+                "accepts" => self.accepts.clone_from(&stored.accepts),
+                "rejects" => self.rejects.clone_from(&stored.rejects),
+                "stage" => self.stage = stored.stage,
+                "description" => self.description.clone_from(&stored.description),
+                "category" => self.category.clone_from(&stored.category),
+                _ => continue,
+            }
+            self.customized.push(name.clone());
+        }
+    }
 }
 
 /// Alias for `ServiceSpec` when referenced as runtime service configuration.

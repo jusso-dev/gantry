@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Windows shortcuts are analysed** (`SCR-6`). Gantry shows what a `.lnk` file runs, and flags those that start a command, hide part of it, carry a program behind their end, or lead to a network share. The same goes for `.url`, `.library-ms`, `.scf`, `desktop.ini`, `.rdp`, and similar small files, some of which give a password hash away as soon as somebody opens the folder.
+- **ISO disk images and OneNote notebooks are unpacked**, and the files in them are scanned. Windows does not warn about files that come out of either, so malware is often sent in them.
 - **The audit log says what was changed.** Before, it only had that somebody saved a service, a policy, or an account. That a virus scanner was switched off, that a CDR policy now allows macros, or that somebody got the reviewer role could not be seen. Each changed field is now recorded with its value before and after, except for secrets.
 - **The audit log can be read in full on the status page.** A row opens to show its details, older entries can be loaded, and the filter finds actions by how they start. Before, it stopped after 50 entries, and the details were only in the export.
 - **More kinds of projects have a software bill of materials:** those that use Yarn, pnpm, Poetry, uv, PDM, Pipenv, Bundler, NuGet, .NET, or Gradle, and Python packages.
@@ -79,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Changes to what a service scans were lost at the next start of the server.** The file types that a built-in service accepts and rejects, its stage, and its description went back to the defaults. They are kept now, also after an upgrade.
 - **File names keep their letters.** `Résumé (final).docx` was downloaded as `R_sum___final_.docx`, and attachments in rebuilt emails and the names in rebuild reports were changed in the same way. Only what is dangerous in a name is replaced now. Connectors to other servers still send plain letters, with `e` for `é`.
 - **What is left of a removed formula no longer upsets Excel.** Cells that share a removed formula, and formulas in rules, data validation, table columns, and charts, are now treated like those in cells.
 - **Cleaned Office files with freeform shapes were damaged.** The rebuild took the start of a shape's outline for a tracked change of Word and removed it. That affects presentations, documents, and workbooks with icons, curves, or converted drawings.

@@ -719,10 +719,24 @@ async fn e2e_bootstrap_preserves_overrides_external_worker_and_housekeeping() {
     char_spec
         .config
         .insert("custom_flag".to_string(), serde_json::json!(true));
-    engine.registry().update_service_spec(char_spec).unwrap();
+    char_spec.rejects = Some("image/.*".to_string());
+    char_spec.stage = ServiceStage::Post;
+    let shipped = char_spec.accepts.clone();
+    engine
+        .registry()
+        .update_service_spec(char_spec.clone())
+        .unwrap();
+    // What an older version shipped, which nobody chose.
+    char_spec.accepts = "text/.*".to_string();
+    char_spec.customized = vec!["rejects".to_string(), "stage".to_string()];
+    engine.db().put_service(&char_spec).unwrap();
 
     engine.bootstrap().unwrap();
     let reloaded = engine.registry().get_spec("Characterize").unwrap().unwrap();
+    assert_eq!(reloaded.rejects.as_deref(), Some("image/.*"));
+    assert_eq!(reloaded.stage, ServiceStage::Post);
+    assert_eq!(reloaded.accepts, shipped);
+    assert_eq!(reloaded.customized, ["rejects", "stage"]);
     assert!(!reloaded.enabled);
     assert_eq!(reloaded.timeout, 123);
     assert_eq!(
@@ -748,6 +762,7 @@ async fn e2e_bootstrap_preserves_overrides_external_worker_and_housekeeping() {
         config: BTreeMap::new(),
         heuristics: Vec::new(),
         stats: Default::default(),
+        customized: Vec::new(),
     };
     engine.registry().register_external(ext_spec).unwrap();
 
@@ -887,6 +902,7 @@ async fn e2e_service_timeout_cycle_safe_tree_and_tag_safelisting() {
                 config: BTreeMap::new(),
                 heuristics: Vec::new(),
                 stats: Default::default(),
+                customized: Vec::new(),
             }
         }
 

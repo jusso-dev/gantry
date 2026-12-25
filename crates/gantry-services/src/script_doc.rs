@@ -13,6 +13,7 @@ use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
     ServiceOutput, ServiceRequest,
 };
+use crate::shortcuts::{judge_by_name, read_lnk, Findings};
 
 const SERVICE_NAME: &str = "ScriptDocAnalyzer";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -29,6 +30,8 @@ const MAX_OFFICE_DECOMPRESSED_ENTRIES: usize = 100;
 const MAX_OFFICE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum aggregate decompressed bytes read across all entries in `analyze_office` (8 MiB).
 const MAX_OFFICE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Files that Windows takes for shortcuts are smaller than this.
+const MAX_SHORTCUT_BYTES: usize = 256 * 1024;
 /// Maximum raw input bytes scanned as text in a single pass (16 MiB).
 const MAX_RAW_TEXT_SCAN_BYTES: usize = 16 * 1024 * 1024;
 
@@ -1047,6 +1050,7 @@ impl ScriptDocAnalyzerService {
         Ok(run_script_doc_blocking(
             &req.file_bytes,
             &req.file_info.file_type,
+            &req.file_name,
         ))
     }
 }
@@ -1057,10 +1061,10 @@ impl GantryService for ScriptDocAnalyzerService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Inspects PDFs, HTML/JavaScript/SVG, PowerShell/Batch/Shell/Python scripts, and Office OLE/OOXML/ODF documents for active content, obfuscation, and macro/DDE indicators.",
+            "Inspects PDFs, shortcuts, HTML/JavaScript/SVG, PowerShell/Batch/Shell/Python scripts, and Office OLE/OOXML/ODF documents for active content, obfuscation, and macro/DDE indicators.",
             "Static Analysis",
             ServiceStage::Core,
-            "code/.*|document/pdf|document/office/.*|document/odt/.*|image/svg|text/.*|archive/apk|archive/jar|archive/zip",
+            "code/.*|document/pdf|document/office/.*|document/odt/.*|image/svg|text/.*|archive/apk|archive/jar|archive/zip|shortcut/.*",
             Some("empty|metadata/.*"),
             45,
             false,
@@ -1116,6 +1120,16 @@ impl GantryService for ScriptDocAnalyzerService {
                     Some(500),
                     &["T1187"],
                 ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "SCR-6",
+                    "Shortcut That Runs a Command or Opens a Remote File",
+                    "Shortcut or similar small file runs a command, hides part of it, has data after its end, leads to a network share, or gives a remote computer the local drives.",
+                    "shortcut/.*|text/.*|code/xml",
+                    500,
+                    Some(500),
+                    &["T1204.002", "T1187"],
+                ),
             ],
         )
     }
@@ -1127,16 +1141,93 @@ impl GantryService for ScriptDocAnalyzerService {
 
         let file_bytes = Arc::clone(&req.file_bytes);
         let ftype = req.file_info.file_type.clone();
+        let name = req.file_name.clone();
 
-        tokio::task::spawn_blocking(move || run_script_doc_blocking(&file_bytes, &ftype))
+        tokio::task::spawn_blocking(move || run_script_doc_blocking(&file_bytes, &ftype, &name))
             .await
             .map_err(|e| anyhow::anyhow!("ScriptDocAnalyzer worker task failed: {e}"))
     }
 }
 
-fn run_script_doc_blocking(data: &[u8], ftype: &str) -> ServiceOutput {
+/// Report a file that starts a program or leaves the computer when somebody opens it.
+fn report_shortcut(rows: Vec<(&str, String)>, found: Findings, out: &mut ResultBuilder) {
+    if rows.is_empty() && found.is_empty() {
+        return;
+    }
+    let mut table: Vec<IndicatorRow> = Vec::new();
+    let mut sigs = BTreeMap::new();
+    for (reason, sample) in &found {
+        *sigs.entry(reason.to_string()).or_insert(0) += 1;
+        table.push(IndicatorRow {
+            indicator: reason.to_string(),
+            count: 1,
+            category: "shortcut".to_string(),
+            sample: sample.clone(),
+        });
+    }
+    table.extend(rows.into_iter().map(|(what, value)| IndicatorRow {
+        indicator: what.to_string(),
+        count: 1,
+        category: "shortcut".to_string(),
+        sample: truncate_str(&value, MAX_ITEM_LEN),
+    }));
+    let mut section = SectionBuilder::new("Shortcut Analysis").table(&table);
+    for (reason, sample) in found {
+        let tag = match reason {
+            "network_share" => "network.static.unc_path",
+            "runs_command" => "file.shortcut.command_line",
+            _ => continue,
+        };
+        section = section.tag(tag, sample);
+    }
+    if !sigs.is_empty() {
+        section = section.heuristic(section_heuristic(
+            "SCR-6",
+            "Shortcut That Runs a Command or Opens a Remote File",
+            500,
+            &["T1204.002", "T1187"],
+            sigs,
+            "Opening this file, or in some cases only its folder, runs a command or asks another computer for a file.",
+        ));
+    }
+    out.add_section(section);
+}
+
+fn analyze_lnk(data: &[u8], out: &mut ResultBuilder) {
+    let Some(link) = read_lnk(data) else {
+        return;
+    };
+    let rows = [
+        ("target", &link.target),
+        ("arguments", &link.arguments),
+        ("starts in", &link.working_dir),
+        ("icon", &link.icon),
+        ("description", &link.description),
+        ("made on computer", &link.computer),
+    ];
+    let rows = rows
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(what, value)| (what, value.clone()));
+    report_shortcut(rows.collect(), link.judge(data), out);
+    analyze_scripts(&link.command(), out);
+}
+
+fn run_script_doc_blocking(data: &[u8], ftype: &str, name: &str) -> ServiceOutput {
     let mut out = ResultBuilder::new();
 
+    if ftype == "shortcut/windows" {
+        analyze_lnk(data, &mut out);
+        return out.build();
+    }
+    if data.len() <= MAX_SHORTCUT_BYTES {
+        // They are often saved as UTF-16.
+        let text = crate::dlp::utf16_to_utf8(data);
+        let text = text.unwrap_or_else(|| String::from_utf8_lossy(data).into_owned());
+        if let Some(found) = judge_by_name(name, &text) {
+            report_shortcut(Vec::new(), found, &mut out);
+        }
+    }
     if ftype == "document/pdf" || data.starts_with(b"%PDF-") {
         analyze_pdf(data, &mut out);
     } else if ftype.starts_with("document/office/")
@@ -1174,7 +1265,7 @@ mod pdf_token_tests {
     use super::*;
 
     fn score(data: &[u8]) -> i32 {
-        run_script_doc_blocking(data, "document/pdf").total_score()
+        run_script_doc_blocking(data, "document/pdf", "").total_score()
     }
 
     /// Minimal valid PDF whose single page carries an opaque (binary) content stream.
@@ -1282,7 +1373,7 @@ mod pdf_token_tests {
             .build();
         doc.save_with_options(&mut packed, options).unwrap();
         let found = |pdf: &[u8]| {
-            let out = run_script_doc_blocking(pdf, "document/pdf");
+            let out = run_script_doc_blocking(pdf, "document/pdf", "");
             let heuristics = out.sections.iter().filter_map(|s| s.heuristic.as_ref());
             let tags = out.sections.iter().flat_map(|s| &s.tags);
             (
@@ -1359,7 +1450,7 @@ mod pdf_token_tests {
     #[test]
     fn says_which_program_a_pdf_starts() {
         let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /OpenAction << /S /Launch /Win << /F (cmd.exe) /P (/c calc) >> >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF";
-        let out = run_script_doc_blocking(pdf, "document/pdf");
+        let out = run_script_doc_blocking(pdf, "document/pdf", "");
         assert!(format!("{:?}", out.sections).contains("cmd.exe /c calc"));
     }
 
@@ -1459,7 +1550,7 @@ mod pdf_token_tests {
     }
 
     fn office_score(data: &[u8]) -> i32 {
-        run_script_doc_blocking(data, "document/office/word").total_score()
+        run_script_doc_blocking(data, "document/office/word", "").total_score()
     }
 
     fn linked(kind: &str, target: &str) -> Vec<u8> {

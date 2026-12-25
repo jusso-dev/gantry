@@ -8,6 +8,7 @@ use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use regex::Regex;
 
 use crate::embedded::EmbeddedFile;
+use crate::shortcuts::is_on_a_share;
 
 /// Entries whose text a reader can see: notes, what a form was filled in with, tooltips, bookmarks,
 /// and why something was signed. The choices that a form offers are not among them.
@@ -307,7 +308,7 @@ pub(crate) fn pdf_targets(doc: &Document) -> PdfTargets {
             let lower = target.to_ascii_lowercase();
             if lower.starts_with("http://") || lower.starts_with("https://") {
                 found.web.insert(target);
-            } else if is_on_a_share(&lower) {
+            } else if is_on_a_share(&target) {
                 found.shares.insert(target);
             }
         }
@@ -327,17 +328,6 @@ pub(crate) fn pdf_targets(doc: &Document) -> PdfTargets {
         }
     });
     found
-}
-
-/// Whether a path is on another computer, as in `\\server\share`, `//server/share`, or
-/// `file://server/share`. `file:///C:/a` and `\\.\device` are on this one.
-fn is_on_a_share(path: &str) -> bool {
-    let path = path.replace('\\', "/");
-    let path = path.strip_prefix("file:").unwrap_or(&path);
-    let host = path.trim_start_matches('/');
-    let slashes = path.len() - host.len();
-    let host = host.split(['/', '@', ':']).next().unwrap_or_default();
-    (slashes == 2 || slashes == 4) && !matches!(host, "" | "." | "?" | "localhost" | "127.0.0.1")
 }
 
 /// Text as a PDF stores it outside its pages.

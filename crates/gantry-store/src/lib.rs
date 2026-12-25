@@ -480,6 +480,7 @@ mod tests {
             config: BTreeMap::new(),
             heuristics: vec![],
             stats: Default::default(),
+            customized: Vec::new(),
         };
         db.put_service(&svc).unwrap();
         assert_eq!(db.list_services().unwrap().len(), 1);

@@ -457,7 +457,7 @@ impl ServiceRegistry {
     }
 
     /// Synchronize all 7 built-in services, their heuristics, and default YARA signatures
-    /// into `Datastore`, preserving any existing user overrides (`enabled`, `timeout`,
+    /// into `Datastore`, preserving any existing user overrides (`enabled`, `timeout`, `accepts`,
     /// `config`, `disable_cache`, `default_result_classification`, `stats`, parameter values,
     /// and signature status/edits).
     pub fn bootstrap(&self) -> CoreResult<()> {
@@ -473,6 +473,7 @@ impl ServiceRegistry {
         for svc in native_list {
             let mut spec = svc.spec();
             if let Some(existing) = self.db.get_service(&spec.name)? {
+                spec.keep_customized(&existing);
                 spec.enabled = existing.enabled;
                 spec.timeout = existing.timeout;
                 spec.config = existing.config;
@@ -720,7 +721,10 @@ impl ServiceRegistry {
 
     /// Persist updated service configuration (e.g. from `PUT /api/v4/service/{name}/`).
     /// When a service is disabled, immediately cancels and drains any queued/in-flight external tasks.
-    pub fn update_service_spec(&self, spec: ServiceSpec) -> CoreResult<()> {
+    pub fn update_service_spec(&self, mut spec: ServiceSpec) -> CoreResult<()> {
+        if let Some(native) = self.get_native(&spec.name) {
+            spec.customized = spec.changed_from(&native.spec());
+        }
         let disabled = !spec.enabled;
         let name = spec.name.clone();
         self.db.put_service(&spec)?;
@@ -808,6 +812,7 @@ mod tests {
             config: BTreeMap::new(),
             heuristics: Vec::new(),
             stats: Default::default(),
+            customized: Vec::new(),
         }
     }
 

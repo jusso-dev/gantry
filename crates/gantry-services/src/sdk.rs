@@ -724,6 +724,7 @@ pub(crate) fn service_spec(
         config: BTreeMap::new(),
         heuristics,
         stats: ServiceStats::default(),
+        customized: Vec::new(),
     }
 }
 

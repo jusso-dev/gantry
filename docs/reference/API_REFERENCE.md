@@ -2612,7 +2612,7 @@ Alias lists come first; the SQL column follows `→`. "(sort)" marks a sortable 
 | `stage` | `"FILTER"\|"EXTRACT"\|"CORE"\|"SECONDARY"\|"POST"` | `"CORE"` | |
 | `enabled` | bool | `true` | |
 | `is_external` | bool | `false` | |
-| `accepts` | string | `".*"` | A regex, but it is stored without being compiled or checked. |
+| `accepts` | string | `".*"` | A regex. `PUT` and registration refuse one that is not valid. |
 | `rejects` | string \| null | `null` | |
 | `timeout` | u64 | `60` | Seconds. The dispatcher uses `Duration::from_secs`. |
 | `disable_cache` | bool | `false` | |
@@ -3333,8 +3333,8 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" --get \
 |---|---|---|
 | `enabled` | bool | Setting `false` drains the service's external task queue. |
 | `timeout` | u64 | Seconds. Must be greater than 0. |
-| `accepts` | string | Trimmed; must not be empty. Not checked as a regex. |
-| `rejects` | string | Trimmed. Empty means null. |
+| `accepts` | string | Trimmed. Must be a valid regex and not empty (else 400). |
+| `rejects` | string | Trimmed. Must be a valid regex (else 400). Empty means null. |
 | `disable_cache` | bool | |
 | `default_result_classification` | string | Normalised with `markings().normalize_classification`. **Not checked against the admin's clearance.** |
 | `description` | string | |
@@ -8695,6 +8695,7 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **L94–96 (services).**
   - PUT is admin-only and not marked.
   - The contract does not mention that non-admin GET responses are redacted (`service.rs:31-46`).
+  - Changes to `accepts`, `rejects`, `stage`, `description` and `category` of a built-in service survive a restart and an upgrade. Until one of them is changed, it follows the version of Gantry. The names of the changed ones are in `customized`.
   - PUT also accepts `accepts`, `rejects`, `disable_cache`, `default_result_classification`, `description`, `category` and `stage` (`service.rs:175-198`).
 - **L99 (signature list).** `q` and `sort` are also accepted, and `offset`/`rows` are returned.
 - **L101 (signature POST).** It is create-only, not "create/update": it returns 409 if the ID exists (`signature.rs:216`). It is also admin-only and not marked.

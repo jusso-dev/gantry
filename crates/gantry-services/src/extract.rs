@@ -13,11 +13,13 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::cdr::{extract_mime_parts, preceded_document, MimePartKind};
+use crate::disk_image::{iso_files, onenote_files};
 use crate::pdf_extras::{open_pdf, pdf_scripts, readable_attachments, unlock_pdf, OpenedPdf};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
+use crate::shortcuts::{read_lnk, MIN_APPENDED};
 
 const SERVICE_NAME: &str = "Extract";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -766,6 +768,37 @@ fn extract_ole2(
     }
 }
 
+/// Unpack the files on a disk image.
+fn extract_iso(
+    image: &[u8],
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    state.container_format = "ISO".to_string();
+    let files = match iso_files(image) {
+        Ok(files) => files,
+        Err(reason) => return state.note_not_inspected(reason),
+    };
+    for file in files {
+        if state.limit_reached(params.max_extracted) {
+            break;
+        }
+        let (name, traversal) = sanitize_member_name(&file.path);
+        if traversal {
+            state.path_traversals.push(file.path);
+        }
+        match file.bytes {
+            Ok(bytes) if bytes.len() > MAX_MEMBER_SIZE => state.pass_over_large(name, bytes.len()),
+            Ok(bytes) => {
+                let description = format!("On the disk image {}", params.file_name);
+                record_extracted_member(state, out, params, name, bytes.to_vec(), description);
+            }
+            Err(reason) => state.note_not_inspected(reason),
+        }
+    }
+}
+
 /// Unpack the files embedded in an RTF document.
 fn extract_rtf_objects(
     objects: Result<Vec<crate::EmbeddedFile>, String>,
@@ -1368,10 +1401,10 @@ impl GantryService for ExtractService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Unpacks ZIP (including password-protected malware archives), 7z, GZIP, BZIP2, XZ, ZSTD and TAR containers, emails, and what is attached to PDFs, and decodes embedded Base64/PE payloads in scripts.",
+            "Unpacks ZIP (including password-protected malware archives), 7z, ISO, GZIP, BZIP2, XZ, ZSTD and TAR containers, emails, and what is attached to PDFs, and decodes embedded Base64/PE payloads in scripts.",
             "Extraction",
             ServiceStage::Extract,
-            "archive/.*|document/.*|code/.*|text/.*",
+            "archive/.*|document/.*|code/.*|text/.*|shortcut/.*",
             Some("empty|metadata/.*"),
             60,
             false,
@@ -1495,6 +1528,39 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
                 text.into_bytes(),
                 format!("UTF-8 copy of UTF-16 text ({})", params.file_name),
             );
+        }
+    } else if ftype == "archive/iso" {
+        extract_iso(data, params, &mut state, &mut out);
+    } else if ftype == "document/office/onenote" {
+        state.container_format = "ONENOTE".to_string();
+        for (n, file) in onenote_files(data).into_iter().enumerate() {
+            if state.limit_reached(params.max_extracted) {
+                break;
+            }
+            let name = format!("embedded {}", n + 1);
+            if file.len() > MAX_MEMBER_SIZE {
+                state.pass_over_large(name, file.len());
+                continue;
+            }
+            let description = format!("Embedded in {}", params.file_name);
+            record_extracted_member(
+                &mut state,
+                &mut out,
+                params,
+                name,
+                file.to_vec(),
+                description,
+            );
+        }
+    } else if ftype == "shortcut/windows" {
+        // Programs are appended to a shortcut that then cuts them out of itself.
+        let end = read_lnk(data).map_or(data.len(), |link| link.end);
+        if data.len() - end >= MIN_APPENDED {
+            state.container_format = "SHORTCUT".to_string();
+            let description = format!("What follows the end of {}", params.file_name);
+            let appended = data[end..].to_vec();
+            let name = "appended.bin".to_string();
+            record_extracted_member(&mut state, &mut out, params, name, appended, description);
         }
     } else if let Some(found) = identify_closed_container(data) {
         state.note_not_inspected(format!("{} cannot be opened for scanning", found.kind));

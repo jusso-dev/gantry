@@ -165,7 +165,8 @@ fn detect_masquerading(file_name: &str, detected_type: &str) -> Vec<String> {
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "jpg", "png",
         ];
         let exec_exts = [
-            "exe", "scr", "com", "bat", "cmd", "ps1", "vbs", "js", "hta", "pif",
+            "exe", "scr", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta",
+            "pif", "cpl", "msi", "jar", "lnk", "url",
         ];
         if decoy_exts.contains(&prev) && exec_exts.contains(&last) {
             findings.push(format!(
