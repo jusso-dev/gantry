@@ -116,7 +116,10 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
     if named(&[".rtf", ".txt"]) {
         return None;
     }
-    if named(&[".html", ".htm"]) || has(&["<html", "<!doctype html"]) && !named(&[".json"]) {
+    // Old Word files hold their text as it is, and nothing takes them for a page because of it.
+    let is_ole2 = bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+    let is_page = has(&["<html", "<!doctype html"]) && !named(&[".json"]) && !is_ole2;
+    if named(&[".html", ".htm"]) || is_page {
         return active_html(&String::from_utf8_lossy(bytes));
     }
     None
