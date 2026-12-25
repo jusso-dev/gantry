@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Back up, check, and restore with one command each:** `gantry --backup`, `--verify-backup`, and `--restore`. Gantry can keep running during a backup. Stored files that are already in the last backup are not copied again, so an hourly backup is cheap. A backup says which master key it needs, and never contains one.
 - Submissions and alerts can be exported as STIX 2.1 from their pages.
 - **The mail gateway shows what it does:** how many messages it delivered, changed, and held, on the status page, in `/metrics`, and at `GET /api/v4/system/smtp`.
 - **Accounts can be changed on the Users page:** name, email, clearance, roles, password, and whether they are active. The second factor of somebody who lost their device can be reset there too. Before, the page could only create and delete accounts, and making somebody an approver or auditor took the API.
@@ -96,6 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The backup guide copied things in the wrong order.** It copied the stored files before the database, so a file that arrived in between was in the database of the backup, but its content was not. If you use those scripts, change to `gantry --backup` and make a new backup.
 - **The policies page made up settings if it could not load them,** and saving then replaced the real policy. It now says that they could not be loaded.
 - **Editing a watched folder dropped its retention period,** and a connector or provider whose ID has capitals was saved as a second one.
 - **Filtering submissions by verdict only looked at the page that was shown.** It now finds all of them. Clicking a kind of record in the search results opens that kind, instead of finding nothing.

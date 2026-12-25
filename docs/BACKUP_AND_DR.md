@@ -19,143 +19,180 @@ Gantry is a single-binary stateful appliance whose entire runtime state lives in
 
 ---
 
-## 2. Online Backup (Zero Downtime — Recommended)
-
-Gantry runs SQLite in **WAL mode**. Plain file copies (`cp`/`tar`) of a live database can capture a torn snapshot. Always back up in this exact order:
-
-1. **Sync `filestore/` first** — blobs are content-addressed and immutable, so syncing before the database snapshot guarantees no dangling references for newly ingested files.
-2. **Take an atomic SQLite snapshot** using `sqlite3 ... ".backup ..."` (or `VACUUM INTO`).
-
-### Linux / Bare-Metal Script
+## 2. Make a Backup
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-DATA_DIR="${GANTRY_DATA_DIR:-/var/lib/gantry}"
-BACKUP_ROOT="/var/backups/gantry"
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-DEST="${BACKUP_ROOT}/${STAMP}"
-umask 077
-
-mkdir -p "${DEST}"
-
-# 1. Sync immutable content-addressed filestore (and optional local transfer staging)
-rsync -a "${DATA_DIR}/filestore/" "${DEST}/filestore/"
-[ -d "${DATA_DIR}/transfers" ] && rsync -a "${DATA_DIR}/transfers/" "${DEST}/transfers/"
-
-# 2. Atomic WAL-safe SQLite snapshot (zero downtime)
-sqlite3 "${DATA_DIR}/gantry.db" "PRAGMA busy_timeout=15000; .backup '${DEST}/gantry.db'"
-
-# 3. Verify SQLite integrity of the backup copy before shipping off-host
-sqlite3 "${DEST}/gantry.db" "PRAGMA quick_check;" | grep -qx "ok"
-
-# 4. Generate SHA-256 manifest (excluding private keys, which are escrowed separately)
-(cd "${DEST}" && sha256sum gantry.db > SHA256SUMS)
-
-# 5. Optional: compress & encrypt archive for off-host/air-gapped transfer
-# tar -C "${BACKUP_ROOT}" -cf - "${STAMP}" | zstd -T0 | age -r "<BACKUP_PUBLIC_KEY>" > "${DEST}.tar.zst.age"
-# rm -rf "${DEST}"
+gantry --data-dir /var/lib/gantry --backup /var/backups/gantry
 ```
 
-### Docker Compose Online Backup
+Gantry can keep running. The command makes a new directory, for example `/var/backups/gantry/gantry-20261225T030000Z`, and prints what is in it as JSON. It exits with `0` when the backup is complete. A backup that fails is removed and never gets its final name.
 
-Run a one-shot helper container mounting your named volume (`gantry_data`) so you do not need `sqlite3` installed on the host:
+| In the backup | Content |
+| :--- | :--- |
+| `gantry.db` | A consistent copy of the database |
+| `filestore/`, `transfers/` | The stored files as they are on disk. They stay encrypted if encryption at rest is on. |
+| `SHA256SUMS` | The digest of every file, in the format of `sha256sum`. You can check it without Gantry: `sha256sum -c SHA256SUMS` |
+| `backup.json` | Time, version, number of files, the head of the audit log, and the identifier of the master key that is needed |
+
+- **The keys are not in the backup.** Keep `gantry.master.key` and `agency_signing_key.pem` somewhere else.
+- **Later backups are small and quick.** Stored files never change, so files that are already in the newest backup in the same directory are not copied again. They share their disk space (hard links), and you can still delete any backup without damage to the others. This needs a file system with hard links; otherwise everything is copied.
+- **Run it as the user that Gantry runs as**, so that it can read the files. Only that user can read the backup.
+- **`missing_files`** in `backup.json` lists files that the database names but that were no longer stored. A few can be there if submissions were deleted during the backup.
+- If the machine stops in the middle of a backup, a directory `.gantry-….partial` stays behind. You can delete it.
+
+### Every hour with systemd
+
+```ini
+# /etc/systemd/system/gantry-backup.service
+[Unit]
+Description=Back up Gantry
+
+[Service]
+Type=oneshot
+User=gantry
+ExecStart=/usr/local/bin/gantry --data-dir /var/lib/gantry --backup /var/backups/gantry
+```
+
+```ini
+# /etc/systemd/system/gantry-backup.timer
+[Unit]
+Description=Back up Gantry every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
 
 ```bash
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "/backups/gantry-${STAMP}"
-
-docker run --rm \
-  -v gantry_data:/data:ro \
-  -v "/backups/gantry-${STAMP}:/backup" \
-  alpine:3.21 sh -eu -c '
-    apk add --no-cache sqlite rsync >/dev/null
-    rsync -a /data/filestore/ /backup/filestore/
-    [ -d /data/transfers ] && rsync -a /data/transfers/ /backup/transfers/
-    sqlite3 /data/gantry.db "PRAGMA busy_timeout=15000; .backup /backup/gantry.db"
-    sqlite3 /backup/gantry.db "PRAGMA quick_check;"
-  '
+install -d -m 0700 -o gantry -g gantry /var/backups/gantry
+systemctl enable --now gantry-backup.timer
 ```
 
-*(Note: SQLite `.backup` on a WAL database needs write permission to create/access the `-shm` file in `/data`; mount `gantry_data:/data` read-write if your host container engine blocks read-only WAL reads.)*
+### Docker Compose
 
-### Cold Backup (Maintenance Window / Air-Gapped Transfer)
+The image contains the command. Mount a place for backups next to `/data` in `docker-compose.yml`. User `65532` has to be able to write to it:
 
-If a brief maintenance window is acceptable:
+```yaml
+services:
+  gantry:
+    volumes:
+      - gantry_data:/data
+      - /srv/gantry-backups:/backups
+```
 
 ```bash
-systemctl stop gantry
-tar --exclude='gantry.master.key' --exclude='agency_signing_key.pem' \
-    -C /var/lib -cf - gantry | zstd -T0 > "/var/backups/gantry-cold-$(date -u +%Y%m%dT%H%M%SZ).tar.zst"
-systemctl start gantry
+install -d -m 0700 -o 65532 -g 65532 /srv/gantry-backups
+docker compose up -d
+docker compose exec gantry gantry --data-dir /data --backup /backups
 ```
+
+### Take it off the machine
+
+A backup on the same machine does not help when the machine is lost. Copy the finished directory to another place, encrypted, for example:
+
+```bash
+cd /var/backups/gantry
+tar -cf - gantry-20261225T030000Z | zstd -T0 | age -r "<BACKUP_PUBLIC_KEY>" > /mnt/offsite/gantry-20261225T030000Z.tar.zst.age
+```
+
+### Delete old backups
+
+Gantry does not delete backups. This removes backups that are older than 30 days:
+
+```bash
+find /var/backups/gantry -mindepth 1 -maxdepth 1 -name 'gantry-*' -mtime +30 -exec rm -rf {} +
+```
+
+After a data spill, remove every backup that was made since the file arrived. See [Removing a File That Should Not Be Here](ADMIN_GUIDE.md#3-removing-a-file-that-should-not-be-here-data-spill).
+
+### Without the command
+
+If you use your own backup tool, stop Gantry, or copy in this order while it runs:
+
+1. **The database first**, with `sqlite3 /var/lib/gantry/gantry.db ".backup '/path/gantry.db'"`. Never copy a live database with `cp` or `tar`.
+2. **Then `filestore/` and `transfers/`.**
+
+Files that arrive in between are then copied without being needed. In the opposite order, the database can name files that are not in the backup. *Versions of this guide before 25 December 2026 gave the opposite order. Backups made with those scripts can lack files that arrived while the backup ran; make a new backup.*
 
 ---
 
 ## 3. Recommended Backup Cadence & RPO / RTO Targets
 
-| Deployment Tier | Database (`gantry.db`) | Filestore (`filestore/`) | Keys & Config | Target RPO | Target RTO |
+| Deployment Tier | Backup | Copy off the machine | Keys & Config | Target RPO | Target RTO |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Standard Single-Node** | Hourly `.backup` + nightly off-host copy | Nightly incremental `rsync` / `restic` | On creation & rotation (separate vault) | 1 hour | < 15 min |
-| **Enterprise / Regulated** | Every 15 min `.backup` or continuous WAL shipping (e.g. Litestream / ZFS snapshots) | Hourly incremental sync to secondary storage | HSM / KMS / offline break-glass escrow | 1–15 min | < 10 min |
-| **Air-Gapped / High-Assurance** | Scheduled local `.backup` + signed export to write-once / removable media | Incremental sync to air-gapped archive | Dual-custody offline escrow | Per transfer cycle | < 30 min |
+| **Standard Single-Node** | `--backup` every hour | Every night | On creation & rotation (separate vault) | 1 hour | < 15 min |
+| **Enterprise / Regulated** | `--backup` every 15 min, or file system snapshots | Every hour | HSM / KMS / offline break-glass escrow | 1–15 min | < 10 min |
+| **Air-Gapped / High-Assurance** | `--backup` before every transfer cycle | Write-once or removable media | Dual-custody offline escrow | Per transfer cycle | < 30 min |
 
-> **Retention Tip:** Gantry's built-in expiry housekeeping automatically purges expired submissions and orphaned filestore blobs according to your retention window. Align backup retention with your agency's legal/audit retention policy (for example, 30 daily + 12 monthly encrypted snapshots).
+These are targets to plan with, not measurements. How long a restore takes depends on how many files are stored: measure it when you test a restore.
+
+> **Retention Tip:** Gantry's built-in expiry housekeeping automatically purges expired submissions and orphaned filestore blobs according to your retention window. Align backup retention with your agency's legal/audit retention policy (for example, 30 daily + 12 monthly encrypted backups).
 
 ---
 
-## 4. Verified Restore Procedure
+## 4. Check and Restore
 
-Always test restores on a staging host quarterly.
+### Check a backup
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-DATA_DIR="${GANTRY_DATA_DIR:-/var/lib/gantry}"
-BACKUP_DIR="/var/backups/gantry/20261221T000000Z"
-
-# 1. Stop Gantry completely before touching data files
-systemctl stop gantry
-
-# 2. Remove stale WAL/SHM sidecars so SQLite never replays old frames
-rm -f "${DATA_DIR}/gantry.db-wal" "${DATA_DIR}/gantry.db-shm"
-
-# 3. Restore database and filestore
-install -d -m 0700 "${DATA_DIR}" "${DATA_DIR}/filestore"
-install -m 0600 "${BACKUP_DIR}/gantry.db" "${DATA_DIR}/gantry.db"
-rsync -a --delete "${BACKUP_DIR}/filestore/" "${DATA_DIR}/filestore/"
-[ -d "${BACKUP_DIR}/transfers" ] && rsync -a --delete "${BACKUP_DIR}/transfers/" "${DATA_DIR}/transfers/"
-
-# 4. Restore escrowed cryptographic keys (if file-based rather than env-injected)
-# install -m 0600 /escrow/gantry.master.key      "${DATA_DIR}/gantry.master.key"
-# install -m 0600 /escrow/agency_signing_key.pem "${DATA_DIR}/agency_signing_key.pem"
-
-# 5. Fix ownership for the gantry service user
-chown -R gantry:gantry "${DATA_DIR}"
-
-# 6. Verify SQLite integrity AND the SHA-256 tamper-evident audit hash chain
-sqlite3 "${DATA_DIR}/gantry.db" "PRAGMA integrity_check;"
-gantry --data-dir "${DATA_DIR}" --verify-audit-log
-
-# 7. Start Gantry and confirm readiness + kernel sandbox health
-systemctl start gantry
-gantry --healthcheck
-gantry --sandbox-selftest
+gantry --verify-backup /var/backups/gantry/gantry-20261225T030000Z
 ```
 
+This reads every file and compares it with its digest, checks the database, and checks the hash chain of the audit log. It needs no key and changes nothing. It exits with `0` if the backup can be restored and with `1` if not, and says what is wrong. Run it on the copy that you would restore from.
+
+The digests find damage. They do not prove who made the backup: somebody who can write to it can also write new digests. Keep backups where the administrators of Gantry cannot change them, or sign them.
+
+### Restore
+
+```bash
+# 1. Stop Gantry, and keep what is there until the restored system works
+systemctl stop gantry
+mv /var/lib/gantry /var/lib/gantry.old
+install -d -m 0700 -o gantry -g gantry /var/lib/gantry
+
+# 2. Check and restore. The data directory must be empty; nothing is overwritten.
+sudo -u gantry gantry --data-dir /var/lib/gantry --restore /var/backups/gantry/gantry-20261225T030000Z
+
+# 3. Put the keys back from where you keep them (if you use key files)
+install -m 0600 -o gantry -g gantry /escrow/gantry.master.key /var/lib/gantry/gantry.master.key
+install -m 0600 -o gantry -g gantry /escrow/agency_signing_key.pem /var/lib/gantry/agency_signing_key.pem
+
+# 4. Check, and start
+sudo -u gantry gantry --data-dir /var/lib/gantry --verify-audit-log
+systemctl start gantry
+gantry --healthcheck
+```
+
+If the backup is encrypted, the command names the master key that is needed. The key files can also be in the data directory before you restore.
+
+With Docker Compose, restore into a new, empty volume:
+
+```bash
+docker compose stop gantry
+docker compose run --rm -v gantry_restored:/data gantry --data-dir /data --restore /backups/gantry-20261225T030000Z
+```
+
+Then put the keys into the new volume, use it for `/data` in `docker-compose.yml`, and start Gantry.
+
+**Test a restore every quarter** on another machine or into another directory. A backup that was never restored is a hope, not a backup.
+
 ### Post-Restore Verification Checklist
-1. `gantry --data-dir "$DATA_DIR" --verify-audit-log` exits `0` (confirms unbroken SHA-256 `audit_log` chain).
-2. `gantry --healthcheck` exits `0` (confirms HTTP `/readyz`, SQLite read/write, and filestore access).
-3. `gantry --sandbox-selftest` exits `0` (confirms `seccomp-bpf` + `setrlimit` worker isolation on Linux).
-4. Log in with an administrator account (with MFA if enabled), verify **Sanitize & transfer → Policies** and **System → Status** load cleanly, and run a test file through **Clean file**.
+1. `gantry --data-dir "$DATA_DIR" --verify-audit-log` exits `0` (the hash chain of the audit log is unbroken).
+2. `gantry --healthcheck` exits `0` (Gantry answers, and its database and filestore are there).
+3. `gantry --sandbox-selftest` exits `0` (the worker sandbox works, on Linux).
+4. Log in as an administrator, open **Sanitize & transfer → Policies** and **System → Status**, and run a test file through **Clean file**.
+5. Compare the last entry of the audit log with your SIEM. What happened after the backup is only there.
 
 ---
 
 ## 5. Common Pitfalls to Avoid
 
-- **Copying a live `gantry.db` with `cp`/`tar`:** Can corrupt the restored DB or drop recent WAL transactions. Always use `sqlite3 .backup` or stop the service first.
-- **Leaving stale `-wal`/`-shm` files on restore:** Always delete `gantry.db-wal` and `gantry.db-shm` before restoring `gantry.db`.
-- **Forgetting `gantry.master.key`:** If `GANTRY_ENCRYPT_AT_REST=true` was enabled, restoring `gantry.db` and `filestore/` without the exact original 256-bit master key will prevent decrypting `user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`, and stored file blobs. Gantry refuses to start in that case and names the key it needs, rather than making a new one.
-- **Bundling private keys inside unencrypted backups:** Keep `gantry.master.key` and `agency_signing_key.pem` in separate secret storage from your database/filestore backups.
+- **Copying a live `gantry.db` with `cp` or `tar`:** the copy can be damaged or lack the last changes. Use `--backup`, or stop Gantry first.
+- **Copying the files before the database:** the backup can lack files that the database names. Use `--backup`, or copy the database first.
+- **Mixing an old database with a leftover `gantry.db-wal`:** restore into an empty directory. `--restore` insists on it.
+- **Forgetting `gantry.master.key`:** with `GANTRY_ENCRYPT_AT_REST=true`, stored files and secrets (`user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`) cannot be read without the exact original key. Gantry refuses to start in that case and names the key it needs, rather than making a new one.
+- **Keys and data in one place:** keep `gantry.master.key` and `agency_signing_key.pem` away from the backups.
+- **Restoring deleted files:** a backup still has what was deleted after it was made. After a restore, delete it again.

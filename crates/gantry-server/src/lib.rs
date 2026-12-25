@@ -2,6 +2,7 @@
 
 mod audit_detail;
 pub mod auth;
+pub mod backup;
 pub mod cdr_sandbox;
 mod client_ip;
 pub mod config;

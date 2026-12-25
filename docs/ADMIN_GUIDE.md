@@ -610,39 +610,24 @@ Under the **Detection** section in the left rail:
 
 Gantry uses SQLite in **WAL mode** (`gantry.db`, `gantry.db-wal`, `gantry.db-shm`). **Never** copy a live `gantry.db` with plain `cp` or `tar` — you can capture a torn/corrupt snapshot. Always sync `filestore/` **before** taking the atomic SQLite snapshot so every referenced blob is present.
 
-**Online Backup (Zero Downtime):**
+**Back up while Gantry runs:**
 
 ```bash
-BACKUP_DIR="/backups/gantry-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$BACKUP_DIR"
-
-# 1. Sync immutable content-addressed filestore (and watched-folder state if used)
-rsync -a /data/filestore/ "${BACKUP_DIR}/filestore/"
-[ -d /data/transfers ] && rsync -a /data/transfers/ "${BACKUP_DIR}/transfers/"
-
-# 2. Consistent online SQLite backup (safe while Gantry is serving traffic)
-sqlite3 /data/gantry.db "PRAGMA busy_timeout=15000; .backup '${BACKUP_DIR}/gantry.db'"
-sqlite3 "${BACKUP_DIR}/gantry.db" "PRAGMA quick_check;"
+gantry --data-dir /data --backup /backups            # makes /backups/gantry-<time>
+gantry --verify-backup /backups/gantry-<time>        # exits 0 if it can be restored
 ```
 
-*(Escrow `gantry.master.key` and `agency_signing_key.pem` separately from data backups — see [BACKUP_AND_DR.md](BACKUP_AND_DR.md).)*
+The keys are not in the backup. Keep `gantry.master.key` and `agency_signing_key.pem` somewhere else, and copy the backup to another machine.
 
-**Restore Procedure:**
+**Restore** into an empty data directory, with Gantry stopped:
 
 ```bash
-# 1. Stop Gantry completely before replacing database files
-docker compose stop gantry
-
-# 2. Remove stale WAL/SHM sidecars and restore the backup
-rm -f /data/gantry.db-wal /data/gantry.db-shm
-cp "${BACKUP_DIR}/gantry.db" /data/gantry.db
-rsync -a --delete "${BACKUP_DIR}/filestore/" /data/filestore/
-
-# 3. Verify SQLite + audit hash chain, start Gantry, and verify readiness
+gantry --data-dir /data --restore /backups/gantry-<time>
+# Put the keys back, then:
 gantry --data-dir /data --verify-audit-log
-docker compose start gantry
-curl -fsS http://127.0.0.1:8080/readyz
 ```
+
+Schedules, Docker Compose, and the complete steps are in the [guide](BACKUP_AND_DR.md).
 
 ### 3. Removing a File That Should Not Be Here (Data Spill)
 
@@ -669,7 +654,7 @@ Report the spill through your agency's incident process before you start. It may
 | **`500` errors or missing files after somebody submits malware** | Antivirus software on the host quarantines or blocks the samples that Gantry stores in its data folder. | Exclude the data folder (`--data-dir`) from real-time and scheduled scans on the host, or set `GANTRY_ENCRYPT_AT_REST=true`, so that files stored from then on are not recognised. |
 | **`429 API rate limit exceeded`** | A single client IP exceeded `GANTRY_API_RATE_LIMIT_RPM` (default `600` req/min). Behind a reverse proxy, every client shares one budget unless `GANTRY_TRUSTED_PROXIES` names the proxy. | Check `X-RateLimit-Remaining` and `Retry-After` headers; raise `--api-rate-limit-rpm` (or set `0` to disable and rate limit at the proxy) for high-volume ingest gateways. |
 | **Transfer webhook callbacks fail with `GANTRY_CALLBACK_ALLOWED_HOSTS` error** | Outbound callbacks fail closed unless target hostnames are explicitly whitelisted and resolve to globally routable HTTPS IPs. | Set `GANTRY_CALLBACK_ALLOWED_HOSTS=host1.example.org,host2.example.org` and `GANTRY_CALLBACK_SECRET=<secret>` in Gantry's environment. |
-| **Locked-out `admin` account (lost password or lost MFA device)** | `GANTRY_ADMIN_PASSWORD` only seeds a brand-new database; it does not overwrite an existing `admin` row. | 1. Stop Gantry and take an SQLite backup.<br>2. Start Gantry briefly bound **only to `127.0.0.1:8080`** with `GANTRY_NO_AUTH=true` (never on `0.0.0.0`!).<br>3. Rotate the `admin` password via `POST /api/v4/user/admin` (and reset MFA via `DELETE /api/v4/user/admin/mfa` if locked out of TOTP).<br>4. Immediately restart Gantry with `GANTRY_NO_AUTH=false` and verify normal login. |
+| **Locked-out `admin` account (lost password or lost MFA device)** | `GANTRY_ADMIN_PASSWORD` only seeds a brand-new database; it does not overwrite an existing `admin` row. | 1. Make a backup (`--backup`) and stop Gantry.<br>2. Start Gantry briefly bound **only to `127.0.0.1:8080`** with `GANTRY_NO_AUTH=true` (never on `0.0.0.0`!).<br>3. Rotate the `admin` password via `POST /api/v4/user/admin` (and reset MFA via `DELETE /api/v4/user/admin/mfa` if locked out of TOTP).<br>4. Immediately restart Gantry with `GANTRY_NO_AUTH=false` and verify normal login. |
 
 ---
 

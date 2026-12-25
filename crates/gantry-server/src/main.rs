@@ -9,6 +9,7 @@ use clap::Parser;
 use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
+use gantry_server::backup;
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
     run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
@@ -101,6 +102,43 @@ fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         if !report.valid {
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(root) = &cfg.backup {
+        let (directory, manifest) = backup::create(&cfg.data_dir, root)?;
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        eprintln!("Backed up to {}", directory.display());
+        eprintln!("The keys are not in it. Keep gantry.master.key and agency_signing_key.pem somewhere else.");
+        return Ok(());
+    }
+
+    if let Some(directory) = &cfg.verify_backup {
+        let (manifest, problems) = backup::verify(directory)?;
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        if problems.is_empty() {
+            eprintln!("The backup is complete and undamaged.");
+            return Ok(());
+        }
+        for problem in problems {
+            eprintln!("Problem: {problem}");
+        }
+        std::process::exit(1);
+    }
+
+    if let Some(directory) = &cfg.restore {
+        let manifest = backup::restore(directory, &cfg.data_dir)?;
+        eprintln!(
+            "Restored {} files from {} into {}",
+            manifest.files,
+            manifest.created_at.to_rfc3339(),
+            cfg.data_dir.display()
+        );
+        if let Some(key) = &manifest.master_key_id {
+            eprintln!(
+                "It is encrypted. Put the master key {key} in place before you start Gantry."
+            );
         }
         return Ok(());
     }

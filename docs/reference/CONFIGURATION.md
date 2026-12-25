@@ -105,7 +105,7 @@ Source: `crates/gantry-server/src/config.rs`, `crates/gantry-server/src/main.rs`
 ### `--data-dir` / `GANTRY_DATA_DIR`
 
 - Created if missing, with mode `0700` on Unix.
-- Also used by `--verify-audit-log` to find `gantry.db`.
+- Also used by `--verify-audit-log`, `--backup`, and `--restore`.
 - The container image sets `GANTRY_DATA_DIR=/data`.
 - Example: `--data-dir /var/lib/gantry`
 
@@ -397,8 +397,6 @@ When a key is active, new writes of these values are encrypted:
 | Threat intelligence platform connectors | `tip_connectors` table |
 | File content | `filestore/` blobs (`GNTE1` envelope bound to the file's SHA-256) |
 
-The flag help text and `docs/BACKUP_AND_DR.md` list only `user_mfa`, `siem_sinks` and `sso_providers`; `tip_connectors` is also encrypted.
-
 - Existing plaintext values and blobs are still readable after encryption is enabled. They are not re-encrypted; only new writes are.
 - No key rotation or re-encryption command exists in the code.
 
@@ -467,12 +465,15 @@ Example: `GANTRY_CDR_SANDBOX=false` (development only)
 
 ## 8. One-shot command-line modes
 
-These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--healthcheck`.
+These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--backup`, `--verify-backup`, `--restore`, `--healthcheck`.
 
 | Flag | Value | Exit codes | Description |
 | :--- | :--- | :--- | :--- |
 | `--healthcheck [URL]` | Optional URL; default when given without a value: `http://127.0.0.1:8080/readyz` | `0` healthy (HTTP 2xx); `1` otherwise | HTTP GET with a 5-second timeout and no redirects. Used by the container `HEALTHCHECK`; needs no `curl`. |
 | `--verify-audit-log` | (none) | `0` chain valid; `1` tampered; `2` could not open or query | Opens `<data-dir>/gantry.db` read-only, verifies the SHA-256 hash chain over `audit_log`, prints a JSON report. Does not migrate or modify the database. |
+| `--backup <DIRECTORY>` | Directory for backups | `0` complete; `1` failed | Backs up `--data-dir` into a new directory under this one while Gantry runs, and prints what is in it as JSON. The keys are not included. See `docs/BACKUP_AND_DR.md`. |
+| `--verify-backup <BACKUP>` | One backup | `0` can be restored; `1` cannot | Compares every file of the backup with its digest, and checks its database and audit log. Changes nothing. |
+| `--restore <BACKUP>` | One backup | `0` restored; `1` failed | Checks the backup and restores it into `--data-dir`, which must be empty except for the two key files. |
 | `--sandbox-selftest` | (none) | `0` on success; non-zero on failure | Applies the worker sandbox and runs a small CDR job. With `--sandbox-selftest-probe=<open|socket|exec>`, then attempts that forbidden action; on Linux with seccomp the process is expected to be killed. Fails with an error if the probe was not killed. |
 | `--help`, `-h` | (none) | `0` | Built-in clap help. Hidden flags are not listed. |
 | `--version`, `-V` | (none) | `0` | Built-in clap version. |
@@ -483,6 +484,7 @@ Examples:
 gantry --healthcheck
 gantry --healthcheck https://gantry.example.gov.au:8443/readyz
 gantry --data-dir /data --verify-audit-log
+gantry --data-dir /data --backup /backups
 gantry --sandbox-selftest --sandbox-selftest-probe=socket
 ```
 
@@ -898,7 +900,7 @@ Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): callback delivery, SI
 | `agency_signing_key.pem` | Server, if no other signing key source | Ed25519 signing key (PKCS#8 PEM) | `0600` (enforced on load) | A new key is generated on next start; distribute the new public key (see §6). |
 | `bootstrap-admin-password.txt` | Server, first boot without `GANTRY_ADMIN_PASSWORD` | Generated admin password | `0600` | No impact once the password has been changed. Delete after first sign-in. |
 
-Back up `gantry.db` (online SQLite backup) and `filestore/` together. Store `gantry.master.key` and `agency_signing_key.pem` separately. Full procedure: `docs/BACKUP_AND_DR.md`.
+Back up with `gantry --backup`, which copies `gantry.db`, `filestore/` and `transfers/` together. Store `gantry.master.key` and `agency_signing_key.pem` separately. Full procedure: `docs/BACKUP_AND_DR.md`.
 
 ---
 
@@ -1191,6 +1193,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `--tls-client-ca` / `GANTRY_TLS_CLIENT_CA` | 4 |
 | `--tls-key` / `GANTRY_TLS_KEY` | 4 |
 | `--verify-audit-log` | 8 |
+| `--verify-backup` | 8 |
 | `GANTRY_CALLBACK_ALLOWED_HOSTS` | 11 |
 | `GANTRY_CAPE_URL`, `GANTRY_CAPE_TOKEN` | 13 |
 | `GANTRY_CLAMD_ADDR`, `CLAMD_ADDR`, `GANTRY_CLAMAV_FAIL_CLOSED` | 12 |

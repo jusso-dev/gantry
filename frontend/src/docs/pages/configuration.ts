@@ -267,13 +267,16 @@ GANTRY_MASTER_KEY_FILE=/run/secrets/gantry_master_key`,
         id: 'one-shot',
         heading: 'One-shot command-line modes',
         paragraphs: [
-          'These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--healthcheck`.',
+          'These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--backup`, `--verify-backup`, `--restore`, `--healthcheck`.',
         ],
         table: t(
           ['Flag', 'Value', 'Exit codes', 'What it does'],
           [
             ['`--healthcheck [URL]`', 'Optional URL; default when given without a value: `http://127.0.0.1:8080/readyz`', '`0` healthy (HTTP 2xx); `1` otherwise', 'HTTP GET with a 5-second timeout and no redirects. Used by the container `HEALTHCHECK`; needs no `curl`.'],
             ['`--verify-audit-log`', '(none)', '`0` chain valid; `1` tampered; `2` could not open or query', 'Opens `<data-dir>/gantry.db` read-only, verifies the SHA-256 hash chain over `audit_log`, prints a JSON report. Does not migrate or modify the database.'],
+            ['`--backup <DIRECTORY>`', 'Directory for backups', '`0` complete; `1` failed', 'Backs up `--data-dir` into a new directory under this one while Gantry runs, and prints what is in it as JSON. The keys are not included. See `docs/BACKUP_AND_DR.md`.'],
+            ['`--verify-backup <BACKUP>`', 'One backup', '`0` can be restored; `1` cannot', 'Compares every file of the backup with its digest, and checks its database and audit log. Changes nothing.'],
+            ['`--restore <BACKUP>`', 'One backup', '`0` restored; `1` failed', 'Checks the backup and restores it into `--data-dir`, which must be empty except for the two key files.'],
             ['`--sandbox-selftest`', '(none)', '`0` on success; non-zero on failure', 'Applies the worker sandbox and runs a small CDR job. With `--sandbox-selftest-probe=<open|socket|exec>` it then attempts that forbidden action; on Linux with seccomp the process is expected to be killed. Fails if the probe was not killed.'],
             ['`--help`, `-h`', '(none)', '`0`', 'Built-in help. Hidden flags are not listed.'],
             ['`--version`, `-V`', '(none)', '`0`', 'Built-in version.'],
@@ -285,6 +288,7 @@ GANTRY_MASTER_KEY_FILE=/run/secrets/gantry_master_key`,
           content: `gantry --healthcheck
 gantry --healthcheck https://gantry.example.gov.au:8443/readyz
 gantry --data-dir /data --verify-audit-log
+gantry --data-dir /data --backup /backups
 gantry --sandbox-selftest --sandbox-selftest-probe=socket`,
         },
         callout: {

@@ -126,14 +126,16 @@ docker exec gantry /usr/local/bin/gantry --healthcheck`,
         id: 'backups',
         heading: 'Backups and recovery',
         paragraphs: [
-          'All persistent state lives under `--data-dir` (`./data` by default, `/data` in the container): `gantry.db` (SQLite in WAL mode) and `filestore/`. Back them up together using an online SQLite backup so you never copy a half-written WAL file. Store `gantry.master.key` and `agency_signing_key.pem` separately from the data backups. The full procedure is in `docs/BACKUP_AND_DR.md` in the repository.',
+          'All persistent state lives under `--data-dir` (`./data` by default, `/data` in the container): `gantry.db` (SQLite in WAL mode) and `filestore/`. `gantry --backup` copies them together while Gantry runs, and `gantry --verify-backup` checks the copy. The keys are not in a backup: keep `gantry.master.key` and `agency_signing_key.pem` somewhere else. Schedules and Docker Compose are covered by `docs/BACKUP_AND_DR.md` in the repository.',
         ],
         code: {
-          label: 'Online backup of the database and filestore',
+          label: 'Back up, check, and restore',
           language: 'bash',
-          content: `sqlite3 /data/gantry.db "PRAGMA busy_timeout=15000; .backup '/backups/gantry-$(date +%F).db'"
-sqlite3 /backups/gantry-$(date +%F).db "PRAGMA quick_check;"   # expect: ok
-rsync -a /data/filestore/ /backups/filestore/
+          content: `gantry --data-dir /data --backup /backups          # makes /backups/gantry-<time>
+gantry --verify-backup /backups/gantry-<time>      # exits 0 if it can be restored
+
+# Restore into an empty data directory, with Gantry stopped. Then put the keys back.
+gantry --data-dir /data --restore /backups/gantry-<time>
 
 # Verify the audit log hash chain (read-only)
 gantry --data-dir /data --verify-audit-log`,

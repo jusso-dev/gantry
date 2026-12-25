@@ -1234,6 +1234,43 @@ impl Datastore {
         Ok(store)
     }
 
+    /// Copy the database at `from` to a new file, as it is at one moment, while it is in use.
+    pub fn snapshot(from: impl AsRef<Path>, to: impl AsRef<Path>) -> StoreResult<()> {
+        let conn = rusqlite::Connection::open_with_flags(
+            from,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        let to = to.as_ref();
+        conn.execute("VACUUM INTO ?1", params![to.to_string_lossy()])?;
+        #[cfg(unix)]
+        restrict_file_mode_0600(to);
+        Ok(())
+    }
+
+    /// What SQLite finds wrong with the database file.
+    pub fn integrity_problems(&self) -> StoreResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("PRAGMA integrity_check(20)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut problems = rows.collect::<Result<Vec<_>, _>>()?;
+        problems.retain(|row| row != "ok");
+        Ok(problems)
+    }
+
+    /// The digests of all files whose content should be stored, in order.
+    pub fn stored_file_digests(&self) -> StoreResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT sha256 FROM files ORDER BY sha256")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The master key that encrypts the secrets and files, if they are encrypted.
+    pub fn master_key_id(&self) -> StoreResult<Option<String>> {
+        master_key_used(&*self.conn()?)
+    }
+
     /// Open an existing SQLite database strictly read-only without running migrations
     /// (used by `--verify-audit-log` so verification can never alter or launder the chain).
     pub fn open_read_only(path: impl AsRef<Path>) -> StoreResult<Self> {

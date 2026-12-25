@@ -21,7 +21,7 @@ Gantry can be evaluated and piloted now, on a single server. These four things s
 | :--- | :--- |
 | Penetration test and IRAP assessment | Both need accredited assessors. The [ISM controls matrix](ISM_CONTROLS_MATRIX.md) and `scripts/generate-assurance-bundle.sh` give them a starting point. |
 | High availability | One SQLite writer and one local file store (`LocalFileStore` is the only `BlobStore`). Live events, rate limits, and sign-in throttling are held in memory. Several servers would need a shared database, shared storage, and a shared queue. |
-| Recovery is manual | [Backup and restore](BACKUP_AND_DR.md) are documented scripts. There is no built-in backup command. |
+| Recovery is manual | [Backup, check, and restore](BACKUP_AND_DR.md) are commands (`--backup`, `--verify-backup`, `--restore`). A schedule, a copy on another machine, and the move to a new server are for the administrator to set up. |
 
 ### Likely to be raised
 

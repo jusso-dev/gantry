@@ -28,7 +28,7 @@ pub struct ServerConfig {
     pub tls_client_ca: Option<PathBuf>,
 
     /// Enable AES-256-GCM application-level encryption at rest for SQLite secrets (`user_mfa`,
-    /// `siem_sinks`, `sso_providers`) and sharded filestore blobs (ISM-0459 / ISM-1080).
+    /// `siem_sinks`, `sso_providers`, `tip_connectors`) and sharded filestore blobs (ISM-0459 / ISM-1080).
     #[arg(long, env = "GANTRY_ENCRYPT_AT_REST", default_value_t = false)]
     pub encrypt_at_rest: bool,
 
@@ -192,6 +192,18 @@ pub struct ServerConfig {
     /// Optional syscall probe to execute after locking down `--sandbox-selftest` (`open`, `socket`, `exec`).
     #[arg(long, hide = true)]
     pub sandbox_selftest_probe: Option<String>,
+
+    /// Back up `--data-dir` into a new directory under this one, and exit. Gantry can keep running.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub backup: Option<PathBuf>,
+
+    /// Check a backup made with `--backup`, and exit (`0` if it can be restored, `1` if not).
+    #[arg(long, value_name = "BACKUP")]
+    pub verify_backup: Option<PathBuf>,
+
+    /// Restore a backup made with `--backup` into `--data-dir`, which must be empty, and exit.
+    #[arg(long, value_name = "BACKUP")]
+    pub restore: Option<PathBuf>,
 
     /// Verify the SHA-256 tamper-evident hash chain over `audit_log` in `--data-dir` and exit
     /// (`0` if valid, `1` if tampered).
