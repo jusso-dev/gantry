@@ -309,6 +309,12 @@ pub fn safe_name(raw: &str, fallback: &str) -> String {
     format!("{}{ext}", &clean[..end])
 }
 
+/// Whether `c` turns the text after it around, so that `invoice\u{202E}fdp.exe` shows as
+/// `invoiceexe.pdf`.
+pub(crate) fn turns_text(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 fn is_unseen(c: char) -> bool {
     c.is_control()
         || matches!(

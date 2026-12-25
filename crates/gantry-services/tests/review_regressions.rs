@@ -377,3 +377,89 @@ fn a_terminal_code_without_an_end_takes_nothing_with_it() {
         assert_eq!(out, "one,two\n1,0;title\n3,\n5,\n7,8\n", "{name}");
     }
 }
+
+#[test]
+fn names_in_archives_do_not_show_as_others() {
+    // The second shows as "invoiceexe.txt" in most programs, and the third is written in Hebrew.
+    const NAMES: [&str; 3] = [
+        "a/plan.txt",
+        "a/invoice\u{202e}txt.exe.txt",
+        "\u{5d3}\u{5d5}\u{5d7}.txt",
+    ];
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut seven = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    for name in NAMES {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"hello\n").unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(6);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, name, &b"hello\n"[..]).unwrap();
+        let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        seven
+            .push_archive_entry(entry, Some(&b"hello\n"[..]))
+            .unwrap();
+    }
+    let zip = cdr("a.zip", &zip.finish().unwrap().into_inner());
+    let tar = cdr("a.tar", &tar.into_inner().unwrap());
+    let seven = cdr("a.7z", &seven.finish().unwrap().into_inner());
+
+    let in_zip: Vec<String> = zip::ZipArchive::new(Cursor::new(&zip.1))
+        .unwrap()
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect();
+    let in_tar: Vec<String> = tar::Archive::new(&tar.1[..])
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_str().unwrap().to_string())
+        .collect();
+    let in_seven: Vec<String> = sevenz_rust2::Archive::read(&mut Cursor::new(&seven.1), &"".into())
+        .unwrap()
+        .files
+        .iter()
+        .map(|f| f.name().to_string())
+        .collect();
+    for (names, outcome) in [(in_zip, zip.0), (in_tar, tar.0), (in_seven, seven.0)] {
+        assert_eq!(outcome, CdrOutcome::Sanitised, "{names:?}");
+        assert!(!names.concat().contains('\u{202e}'), "{names:?}");
+        for kept in ["a/plan.txt", "a/invoicetxt.exe.txt", NAMES[2]] {
+            assert!(names.iter().any(|n| n == kept), "{names:?}");
+        }
+    }
+}
+
+#[test]
+fn names_of_attachments_do_not_show_as_others() {
+    let encoded = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let word = format!("=?utf-8?B?{}?=", encoded("b\u{202e}txt.exe.txt"));
+    for (name, filename, shown) in [
+        (
+            "; name=\"a.txt\"".to_string(),
+            "; filename*=utf-8''a%E2%80%AEtxt.exe.txt".to_string(),
+            "atxt.exe.txt",
+        ),
+        // The two are the same without the character, and mail programs show either.
+        (
+            format!("; name=\"{word}\""),
+            "; filename=\"btxt.exe.txt\"".to_string(),
+            "btxt.exe.txt",
+        ),
+    ] {
+        let mail = format!(
+            "From: a@b.example\r\nTo: c@d.example\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+             --b\r\nContent-Type: text/plain{name}\r\nContent-Disposition: attachment{filename}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+            encoded("hello\n")
+        );
+        let (outcome, out) = cdr("a.eml", mail.as_bytes());
+        assert_eq!(outcome, CdrOutcome::Sanitised);
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("%E2%80%AE") && !out.contains(&word), "{out}");
+        assert_eq!(out.matches(shown).count(), 2, "{out}");
+        assert_eq!(cdr("a.eml", out.as_bytes()).0, CdrOutcome::Clean);
+    }
+}

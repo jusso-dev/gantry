@@ -132,7 +132,15 @@ fn is_executable_member(file_type: &str, member_path: &str, member_bytes: &[u8])
     EXEC_EXTS.iter().any(|ext| trimmed.ends_with(ext))
 }
 
-fn has_unsafe_trailing_chars(raw: &str) -> bool {
+fn is_misleading(c: char) -> bool {
+    c.is_control() || super::file_name::turns_text(c)
+}
+
+/// Whether a name shows as another one, or Windows leaves out the end of a part of it.
+pub(super) fn has_misleading_chars(raw: &str) -> bool {
+    if raw.contains(is_misleading) {
+        return true;
+    }
     let check_path = raw.strip_suffix('/').unwrap_or(raw);
     check_path
         .split(['/', '\\'])
@@ -266,12 +274,12 @@ fn replace_member_basename(member_path: &str, new_basename: &str) -> String {
     }
 }
 
-/// Normalise an unsafe archive entry path (Zip Slip / Windows drive prefix / trailing dots/spaces)
+/// Normalise an unsafe archive entry path (Zip Slip / Windows drive prefix / misleading characters)
 /// into a guaranteed-safe relative path, deterministically deduplicating collisions.
-fn normalise_unsafe_path(raw: &str, seen_lower: &BTreeSet<String>) -> String {
+pub(super) fn normalise_unsafe_path(raw: &str, seen_lower: &BTreeSet<String>) -> String {
     let cleaned_slashes: String = raw
         .chars()
-        .filter(|&c| (c as u32) >= 0x20 && (c as u32) != 0x7F)
+        .filter(|&c| !is_misleading(c))
         .map(|c| if c == '\\' { '/' } else { c })
         .collect();
 
@@ -295,7 +303,7 @@ fn normalise_unsafe_path(raw: &str, seen_lower: &BTreeSet<String>) -> String {
         "unnamed".to_string()
     } else {
         let joined = segments.join("/");
-        if is_zip_slip_path(&joined) || has_unsafe_trailing_chars(&joined) {
+        if is_zip_slip_path(&joined) || has_misleading_chars(&joined) {
             "unnamed".to_string()
         } else {
             joined
@@ -703,7 +711,7 @@ pub(crate) fn protect_archive(
         }
 
         // Evaluate Zip Slip / unsafe entry paths BEFORE skipping directory entries
-        let path_is_unsafe = is_zip_slip_path(&orig_name) || has_unsafe_trailing_chars(&orig_name);
+        let path_is_unsafe = is_zip_slip_path(&orig_name) || has_misleading_chars(&orig_name);
         if is_dir {
             if path_is_unsafe {
                 match policy.archive.unsafe_entry_paths {
@@ -2469,7 +2477,7 @@ pub(crate) fn protect_tar_archive(
 
         // Tar-Slip / unsafe path check
         let mut target_path = orig_name.clone();
-        if is_zip_slip_path(&orig_name) || has_unsafe_trailing_chars(&orig_name) {
+        if is_zip_slip_path(&orig_name) || has_misleading_chars(&orig_name) {
             let strip = collector.apply(
                 policy.archive.unsafe_entry_paths,
                 5001,

@@ -376,6 +376,15 @@ fn declared_part_names(ct: &[(String, String)], cd: &[(String, String)]) -> Vec<
     names
 }
 
+/// Whether one of the names of a part shows as another one.
+fn has_turned_name(ct: &[(String, String)], cd: &[(String, String)]) -> bool {
+    let mut names = param_name_candidates(cd, "filename");
+    names.extend(param_name_candidates(ct, "name"));
+    names
+        .iter()
+        .any(|name| name.contains(file_name::turns_text))
+}
+
 /// True when a part labelled `text/plain` actually holds a binary or container format.
 fn is_disguised_binary(bytes: &[u8]) -> bool {
     const MAGIC: [&[u8]; 9] = [
@@ -2085,13 +2094,19 @@ fn process_mime_entity(
         entity_modified = true;
     }
     // Clients disagree on which of several names wins, so keep only the one inspected here.
-    if part_names.len() > 1 {
+    let is_turned = has_turned_name(&ct_params, &cd_params);
+    if part_names.len() > 1 || is_turned {
+        let why = if is_turned {
+            format!("Attachment name shows as another one; renamed to '{safe_att_name}'")
+        } else {
+            format!("Attachment declared conflicting filenames; kept only '{safe_att_name}'")
+        };
         ctx.collector.record_remedy(
             6003,
             "EML-ATTACH",
             "email.attachments",
             format!("{location_prefix}/{safe_att_name}"),
-            format!("Attachment declared conflicting filenames; kept only '{safe_att_name}'"),
+            why,
             "high",
         );
         set_or_replace_header(

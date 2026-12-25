@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - **Terminal codes are taken out of tables too.** A CSV file kept the characters that make a terminal clear its screen, rename its window, or hide text from whoever looks at the file there. Text files lost them already. So do characters that change the direction of text or that nobody sees, now also in text files with HTML tags in them.
+- **Names in archives and mails cannot pose as others.** A character that turns text around makes `invoice…fdp.exe` look like `invoiceexe.pdf`. Programs were blocked under such names too, but the names of files in cleaned ZIP, TAR, and 7z archives and of attachments kept the character. It is taken out now, and an archive is blocked if the policy does not allow unsafe paths.
 - **XML with characters that XML does not allow is refused,** like other broken XML. It was delivered, although programs that keep to the standard cannot read it.
 - **The token of an Azure managed identity is only sent to Azure Blob Storage.** A connector with a mistyped address sent it to whoever was there.
 - **Words split by newer kinds of invisible characters are recognised.** Tag characters, further variation selectors, and fillers in the middle of `PROTECTED` or of a card number hid it from the checks. A marking that is spelled entirely with invisible characters is found as well.

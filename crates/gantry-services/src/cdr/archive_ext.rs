@@ -21,7 +21,10 @@ use gantry_models::{
 };
 use sevenz_rust2::{Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, Password};
 
-use super::archive::{dedup_archive_path, output_member_path, protect_tar_archive};
+use super::archive::{
+    dedup_archive_path, has_misleading_chars, normalise_unsafe_path, output_member_path,
+    protect_tar_archive,
+};
 use super::{
     is_timed_out, is_zip_slip_path, make_item, protect_bytes_with_budget, sha256_hex,
     ReportCollector, MIN_EXPANSION_FLOOR_BYTES,
@@ -445,26 +448,6 @@ pub(crate) fn protect_compressed_stream(
     inner_rep.original_sha256 = original_sha256.to_string();
     inner_rep.sanitized_sha256 = out_sha;
     (inner_rep, Some(recompressed))
-}
-
-fn sanitize_member_path(raw: &str) -> String {
-    let norm = raw.replace('\\', "/");
-    let parts: Vec<&str> = norm
-        .split('/')
-        .filter(|seg| {
-            !seg.is_empty()
-                && *seg != "."
-                && *seg != ".."
-                && !(seg.len() >= 2
-                    && seg.as_bytes()[0].is_ascii_alphabetic()
-                    && seg.as_bytes()[1] == b':')
-        })
-        .collect();
-    if parts.is_empty() {
-        "member.bin".to_string()
-    } else {
-        parts.join("/")
-    }
 }
 
 fn is_exec_member_7z(file_type: &str, path: &str, bytes: &[u8]) -> bool {
@@ -904,14 +887,14 @@ pub(crate) fn protect_7z_archive(
 
     for (orig_name, member_bytes) in extracted {
         let mut effective_name = orig_name.clone();
-        if is_zip_slip_path(&orig_name) {
+        if is_zip_slip_path(&orig_name) || has_misleading_chars(&orig_name) {
             let strip = collector.apply(
                 policy.archive.unsafe_entry_paths,
                 5002,
                 "ARCH-ZIPSLIP",
                 "archive.unsafe_entry_paths",
                 &orig_name,
-                format!("Sanitized unsafe path traversal member '{orig_name}' in 7z archive"),
+                format!("Sanitized unsafe path '{orig_name}' in 7z archive"),
                 "high",
             );
             if collector.disallowed {
@@ -937,7 +920,7 @@ pub(crate) fn protect_7z_archive(
                 );
             }
             if strip {
-                effective_name = sanitize_member_path(&orig_name);
+                effective_name = normalise_unsafe_path(&orig_name, &seen_paths);
             }
         }
         // Keep both files when names collide or differ only in case, under distinct names.
