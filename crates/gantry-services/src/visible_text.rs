@@ -4,6 +4,7 @@
 //! but searching the file itself finds neither.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -371,27 +372,22 @@ const RTF_SEPARATE: &[&str] = &[
     "title",
 ];
 
-/// The text that an RTF document hides, a line for each place that has some.
-pub(crate) fn rtf_hidden_text(source: &str) -> String {
-    let (all, shown) = (rtf_text(source, false), rtf_text(source, true));
-    // What is shown is all of the text with parts left out.
-    let mut shown = shown.chars().peekable();
-    let mut hidden = String::new();
-    for c in all.chars() {
-        if shown.next_if_eq(&c).is_some() {
-            if !hidden.is_empty() && !hidden.ends_with('\n') {
-                hidden.push('\n');
-            }
-        } else {
-            hidden.push(c);
-        }
-    }
-    hidden
-}
-
 /// The text of an RTF document. Formatting codes may appear anywhere, even inside a word:
 /// `\b PROT\b0 ECTED`.
 fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
+    let mut out = String::with_capacity(source.len() / 2);
+    rtf_letters(source, |_, c, is_hidden| {
+        if !(is_invisible(c) || leave_out_hidden && is_hidden) {
+            out.push(c);
+        }
+    });
+    out
+}
+
+/// Every character that an RTF document shows or hides: where it is, what it is, and whether it is
+/// hidden. A break between lines or cells has no place, because the document falls apart without it,
+/// and a character that only repeats the one before it is given as NUL.
+pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char, bool)) {
     #[derive(Clone, Copy)]
     struct Group {
         is_data: bool,
@@ -400,7 +396,6 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
         /// How many characters after `\u` repeat it for programs that do not know Unicode.
         repeats: usize,
     }
-    let mut out = String::with_capacity(source.len() / 2);
     let mut group = Group {
         is_data: false,
         is_hidden: false,
@@ -411,7 +406,9 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
     let mut to_skip = 0;
     let mut i = 0;
     while let Some(c) = source[i..].chars().next() {
+        let start = i;
         i += c.len_utf8();
+        let mut is_break = false;
         let shown = match c {
             '{' => {
                 outer.push(group);
@@ -421,7 +418,7 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
             }
             '}' => {
                 if group.is_separate {
-                    out.push('\n');
+                    visit(i..i, '\n', false);
                 }
                 group = outer.pop().unwrap_or(group);
                 to_skip = 0;
@@ -437,7 +434,10 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
                     i = end;
                     match word {
                         "par" | "line" | "sect" | "page" | "column" | "row" | "cell"
-                        | "nestcell" | "nestrow" => '\n',
+                        | "nestcell" | "nestrow" => {
+                            is_break = true;
+                            '\n'
+                        }
                         "tab" | "emspace" | "enspace" | "qmspace" => ' ',
                         "emdash" | "endash" => '-',
                         "lquote" | "rquote" => '\'',
@@ -445,8 +445,9 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
                         "u" => {
                             to_skip = group.repeats;
                             let code = number.unwrap_or(0).rem_euclid(0x10000) as u32;
-                            if !(group.is_data || leave_out_hidden && group.is_hidden) {
-                                out.extend(char::from_u32(code).filter(|&c| !is_invisible(c)));
+                            if !group.is_data {
+                                let c = char::from_u32(code).unwrap_or('\0');
+                                visit(start..i, c, group.is_hidden);
                             }
                             continue;
                         }
@@ -473,7 +474,7 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
                             group.is_data |= RTF_DATA.binary_search(&word).is_ok();
                             if RTF_SEPARATE.binary_search(&word).is_ok() {
                                 group.is_separate = true;
-                                out.push('\n');
+                                visit(i..i, '\n', false);
                             }
                             continue;
                         }
@@ -499,13 +500,14 @@ fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
             }
             other => other,
         };
-        if to_skip > 0 {
-            to_skip -= 1;
-        } else if !(group.is_data || leave_out_hidden && group.is_hidden) && !is_invisible(shown) {
-            out.push(shown);
+        let is_repeated = to_skip > 0;
+        to_skip -= usize::from(is_repeated);
+        if !group.is_data {
+            let shown = if is_repeated { '\0' } else { shown };
+            let start = if is_break { i } else { start };
+            visit(start..i, shown, group.is_hidden);
         }
     }
-    out
 }
 
 /// Read a control word such as `fs24 ` at `start`. Returns its name, its number, and where it ends,
@@ -687,7 +689,7 @@ fn find_closing(source: &str, from: usize, name: &str) -> usize {
 }
 
 /// Decode the character reference at the start of `text`, returning it and its length.
-fn character_reference(text: &str) -> Option<(impl Iterator<Item = char>, usize)> {
+pub(crate) fn character_reference(text: &str) -> Option<(impl Iterator<Item = char>, usize)> {
     /// Names a browser also accepts without the closing semicolon, even in the middle of a word.
     const WITHOUT_SEMICOLON: [(&str, char); 10] = [
         ("shy", '\u{200B}'),

@@ -19,6 +19,7 @@ import type {
   CdrSysPolicy,
   HtmlSvgPolicy,
   ImagePolicy,
+  TextPolicy,
   OoxmlPolicy,
   PdfPolicy,
   PolicyAction,
@@ -246,6 +247,15 @@ const IMAGE_RULES: Array<RuleDefinition<keyof ImagePolicy>> = [
   },
 ];
 
+const TEXT_RULES: Array<RuleDefinition<keyof TextPolicy>> = [
+  {
+    key: 'hidden_ai_instructions',
+    label: 'Hidden Instructions for an AI',
+    description: 'White, tiny, or invisible text that tells an AI what to do. An assistant that reads the file may follow it. Sanitise takes it out, and blocks the file if that is not possible.',
+    risk: 'High',
+  },
+];
+
 function normalizeOnDisallowedMember(raw: string): ArchiveDisallowedAction {
   switch (raw.trim().toLowerCase()) {
     case 'sanitise':
@@ -437,7 +447,7 @@ function PolicyMatrixSection<T extends object>({
           <p className="text-[11px] text-[var(--color-muted)]">{subtitle}</p>
         </div>
         <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)] whitespace-nowrap">
-          {rules.length} controls
+          {rules.length === 1 ? '1 control' : `${rules.length} controls`}
         </span>
       </div>
 
@@ -751,6 +761,7 @@ export function PoliciesPage() {
       ...OOXML_RULES.map((r) => draft.ooxml[r.key]),
       ...HTML_SVG_RULES.map((r) => draft.html_svg[r.key]),
       ...IMAGE_RULES.map((r) => draft.images[r.key]),
+      ...TEXT_RULES.map((r) => draft.text[r.key]),
       draft.archive.executables,
       draft.archive.unsafe_entry_paths ?? 'sanitise',
     ];
@@ -1055,7 +1066,19 @@ export function PoliciesPage() {
               }
             />
 
-            {/* Category 5: Archives (ZIP) */}
+            {/* Category 5: Text */}
+            <PolicyMatrixSection
+              title="Text"
+              subtitle="Text that nobody sees, in PDFs, Office documents, web pages, and email."
+              rules={TEXT_RULES}
+              values={draft.text}
+              disabled={!isAdmin}
+              onRuleChange={(key, action) =>
+                updateDraft((p) => ({ ...p, text: { ...p.text, [key]: action } }))
+              }
+            />
+
+            {/* Category 6: Archives (ZIP) */}
             <section className="g-surface overflow-hidden">
               <div className="g-panel-header">
                 <div>

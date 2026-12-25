@@ -1,6 +1,7 @@
 //! Finds text that a file has and nobody sees, and instructions in it that are meant for an AI.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,13 +22,13 @@ use crate::sdk::{
     ServiceOutput, ServiceRequest,
 };
 use crate::visible_text::{
-    displayed_text, find_end_of_element, message_in_invisible_characters, rtf_hidden_text,
+    displayed_text, find_end_of_element, is_invisible, message_in_invisible_characters, rtf_letters,
 };
 use crate::xml_text::decode_xml_part;
 
 const SERVICE_NAME: &str = "HiddenTextAnalyzer";
 const SERVICE_VERSION: &str = "1.0.0";
-const MAX_UNPACKED: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_UNPACKED: usize = 64 * 1024 * 1024;
 const MAX_NESTING: usize = 2;
 const MAX_REPORTED: usize = 50;
 /// Spaces and single letters are hidden all the time.
@@ -238,20 +239,20 @@ fn report(bytes: &[u8], file_type: &str) -> ServiceOutput {
 }
 
 /// Some of the text in a file.
-struct Part {
-    place: String,
-    text: String,
-    is_hidden: bool,
+pub(crate) struct Part {
+    pub(crate) place: String,
+    pub(crate) text: String,
+    pub(crate) is_hidden: bool,
     how: &'static str,
 }
 
-struct Search {
+pub(crate) struct Search {
     unpacked: usize,
-    parts: Vec<Part>,
+    pub(crate) parts: Vec<Part>,
 }
 
 impl Search {
-    fn of(bytes: &[u8], file_type: &str) -> Self {
+    pub(crate) fn of(bytes: &[u8], file_type: &str) -> Self {
         let mut search = Self {
             unpacked: 0,
             parts: Vec::new(),
@@ -323,11 +324,19 @@ impl Search {
         {
             let text = as_text(bytes);
             if text.trim_start().starts_with("{\\rtf") {
-                self.add(place, "marked as hidden", true, rtf_hidden_text(&text));
+                let hidden = hidden_of(&rtf_pieces(&text));
+                self.add(place, "marked as hidden", true, hidden);
             } else if text.contains('<') {
-                for (how, hidden) in html_hidden_text(&text) {
-                    self.add(place, how, true, hidden);
+                // Words that belong together can be in elements of their own.
+                let mut hidden = String::new();
+                for element in html_hidden_text(&text) {
+                    if element.how == COMMENT {
+                        self.add(place, COMMENT, true, element.text);
+                    } else {
+                        hidden = hidden + &element.text + "\n";
+                    }
                 }
+                self.add(place, NOT_SHOWN, true, hidden);
             }
             let shown = displayed_text(&text).unwrap_or_default();
             self.add(place, "", false, shown + "\n\n" + &text);
@@ -346,10 +355,7 @@ impl Search {
                 continue;
             };
             let left = MAX_UNPACKED.saturating_sub(self.unpacked) as u64;
-            let is_text = [".xml", ".xhtml", ".html"]
-                .iter()
-                .any(|end| name.ends_with(end));
-            if !is_text || entry.size() > left {
+            if !has_text(&name) || entry.size() > left {
                 continue;
             }
             let mut content = Vec::new();
@@ -366,12 +372,9 @@ impl Search {
                 continue;
             };
             let text = office_text(&xml);
-            self.add(
-                &within(&name),
-                "white, tiny, or marked as hidden",
-                true,
-                text.hidden,
-            );
+            let hidden = hidden_of(&text.pieces);
+            let how = "white, tiny, or marked as hidden";
+            self.add(&within(&name), how, true, hidden);
             let is_aside = name.starts_with("docProps/") || name == "meta.xml";
             let how = if is_aside {
                 "a property of the document"
@@ -383,7 +386,14 @@ impl Search {
     }
 }
 
-fn as_text(bytes: &[u8]) -> String {
+/// Whether a part of a ZIP file with this name holds text.
+pub(crate) fn has_text(name: &str) -> bool {
+    [".xml", ".xhtml", ".html"]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+pub(crate) fn as_text(bytes: &[u8]) -> String {
     let wide = |unit: fn([u8; 2]) -> u16| {
         let (units, _) = bytes[2..].as_chunks::<2>();
         let units: Vec<u16> = units.iter().map(|u| unit(*u)).collect();
@@ -396,10 +406,31 @@ fn as_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Some text, and where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub(crate) place: Range<usize>,
+    pub(crate) text: String,
+    pub(crate) is_hidden: bool,
+}
+
+/// What is hidden, with a line for each place that has some.
+fn hidden_of(pieces: &[Piece]) -> String {
+    let mut out = String::new();
+    for piece in pieces {
+        if piece.is_hidden {
+            out.push_str(&piece.text);
+        } else if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[derive(Default)]
-struct OfficeText {
-    all: String,
-    hidden: String,
+pub(crate) struct OfficeText {
+    pub(crate) all: String,
+    pub(crate) pieces: Vec<Piece>,
 }
 
 /// How a run of letters looks, as far as it decides whether anybody sees it.
@@ -449,20 +480,33 @@ impl Look {
 
 /// The text of a part of a Word, PowerPoint, or OpenDocument file, and what is hidden of it by how a
 /// run of letters looks.
-fn office_text(xml: &str) -> OfficeText {
+pub(crate) fn office_text(xml: &str) -> OfficeText {
     let mut out = OfficeText::default();
     let mut reader = Reader::from_str(xml);
     let mut look = Look::default();
     let mut in_settings = false;
+    let mut end = 0;
     loop {
+        let event = reader.read_event();
+        let start = std::mem::replace(&mut end, reader.buffer_position() as usize);
         let mut add = |text: &str| {
             out.all.push_str(text);
-            if look.is_unseen() {
-                out.hidden.push_str(text);
+            let is_hidden = look.is_unseen();
+            match out.pieces.last_mut() {
+                Some(last) if last.is_hidden == is_hidden && last.place.end == start => {
+                    last.place.end = end;
+                    last.text.push_str(text);
+                }
+                _ => out.pieces.push(Piece {
+                    place: start..end,
+                    text: text.to_string(),
+                    is_hidden,
+                }),
             }
         };
-        match reader.read_event() {
+        match event {
             Ok(Event::Text(e)) => add(&e.xml_content(XmlVersion::default())),
+            Ok(Event::CData(e)) => add(&e.xml_content(XmlVersion::default())),
             Ok(Event::GeneralRef(e)) => {
                 let name = e.xml_content(XmlVersion::default());
                 match e.resolve_char_ref() {
@@ -493,9 +537,11 @@ fn office_text(xml: &str) -> OfficeText {
                 "p" | "h" | "si" | "row" | "tr" | "title" | "subject" | "description"
                 | "keywords" | "creator" | "category" | "comment" => {
                     out.all.push_str("\n\n");
-                    if !out.hidden.is_empty() {
-                        out.hidden.push('\n');
-                    }
+                    out.pieces.push(Piece {
+                        place: end..end,
+                        text: "\n".to_string(),
+                        is_hidden: false,
+                    });
                 }
                 _ => {}
             },
@@ -505,9 +551,39 @@ fn office_text(xml: &str) -> OfficeText {
     }
 }
 
-/// The text of the elements of a page that their settings hide, and its comments.
-fn html_hidden_text(source: &str) -> Vec<(&'static str, String)> {
-    let mut found: Vec<(&'static str, String)> = Vec::new();
+/// The text of an RTF document.
+pub(crate) fn rtf_pieces(source: &str) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    rtf_letters(source, |place, c, is_hidden| {
+        let text = Some(c).filter(|&c| !is_invisible(c));
+        match pieces.last_mut() {
+            Some(last) if last.is_hidden == is_hidden && last.place.end == place.start => {
+                last.place.end = place.end;
+                last.text.extend(text);
+            }
+            _ => pieces.push(Piece {
+                place,
+                text: String::from_iter(text),
+                is_hidden,
+            }),
+        }
+    });
+    pieces
+}
+
+/// An element that a page does not show, or a comment.
+pub(crate) struct HiddenElement {
+    pub(crate) place: Range<usize>,
+    pub(crate) name: String,
+    pub(crate) text: String,
+    how: &'static str,
+}
+
+const NOT_SHOWN: &str = "white, tiny, or not shown on the page";
+
+/// The elements of a page that their settings hide, and its comments.
+pub(crate) fn html_hidden_text(source: &str) -> Vec<HiddenElement> {
+    let mut found = Vec::new();
     let mut at = 0;
     while let Some(next) = source[at..].find('<') {
         at += next;
@@ -515,8 +591,14 @@ fn html_hidden_text(source: &str) -> Vec<(&'static str, String)> {
             let end = source[at + 4..]
                 .find("-->")
                 .map_or(source.len(), |end| at + 4 + end);
-            found.push((COMMENT, source[at + 4..end].to_string()));
-            at = end;
+            let text = source[at + 4..end].to_string();
+            let start = std::mem::replace(&mut at, (end + 3).min(source.len()));
+            found.push(HiddenElement {
+                place: start..at,
+                name: String::new(),
+                text,
+                how: COMMENT,
+            });
             continue;
         }
         let Some(tag) = parse_start_tag(source, at) else {
@@ -525,7 +607,7 @@ fn html_hidden_text(source: &str) -> Vec<(&'static str, String)> {
         };
         let name = tag.local_name.to_ascii_lowercase();
         let start = tag.end.max(at + 1);
-        at = start;
+        let from = std::mem::replace(&mut at, start);
         const EMPTY: [&str; 9] = [
             "img", "br", "hr", "input", "meta", "link", "area", "col", "wbr",
         ];
@@ -535,7 +617,12 @@ fn html_hidden_text(source: &str) -> Vec<(&'static str, String)> {
         let end = find_end_of_element(source, start, &name);
         let text = &source[start..end];
         let text = displayed_text(text).unwrap_or_else(|| text.to_string());
-        found.push(("white, tiny, or not shown on the page", text));
+        found.push(HiddenElement {
+            place: from..end,
+            name,
+            text,
+            how: NOT_SHOWN,
+        });
         at = end;
     }
     found

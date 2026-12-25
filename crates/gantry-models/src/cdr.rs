@@ -443,6 +443,14 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         risk_level: "low",
         description: "Sanitization provenance watermark applied to reconstructed artifact",
     },
+    // Text of any file (7001..=7019)
+    CdrCatalogueEntry {
+        id: 7001,
+        code: "TEXT-AI-ORDERS",
+        category: "text.hidden_ai_instructions",
+        risk_level: "high",
+        description: "Instructions for an AI in text that nobody sees",
+    },
     // Engine / System (9001..=9019)
     CdrCatalogueEntry {
         id: 9001,
@@ -867,6 +875,23 @@ impl Default for ArchivePolicyRules {
     }
 }
 
+/// What to do about the text of a document, a page, or an email.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextPolicyRules {
+    /// Text that nobody sees, such as white letters, if it tells an AI what to do. `Sanitise` takes it
+    /// out, and refuses the file if that cannot be done.
+    #[serde(default = "default_sanitise")]
+    pub hidden_ai_instructions: PolicyAction,
+}
+
+impl Default for TextPolicyRules {
+    fn default() -> Self {
+        Self {
+            hidden_ai_instructions: PolicyAction::Sanitise,
+        }
+    }
+}
+
 /// Named enterprise CDR policy governing all supported pure-Rust CDR engines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CdrPolicy {
@@ -889,6 +914,8 @@ pub struct CdrPolicy {
     pub image: ImagePolicyRules,
     #[serde(default)]
     pub archive: ArchivePolicyRules,
+    #[serde(default)]
+    pub text: TextPolicyRules,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
     /// Ephemeral caller-supplied candidate passwords used only in memory to decrypt
@@ -919,6 +946,7 @@ impl CdrPolicy {
             html_svg: HtmlSvgPolicyRules::default(),
             image: ImagePolicyRules::default(),
             archive: ArchivePolicyRules::default(),
+            text: TextPolicyRules::default(),
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
         }
@@ -983,6 +1011,9 @@ impl CdrPolicy {
                 max_nested_archives: default_max_nested_archives(),
                 write_manifest: true,
                 write_placeholders: true,
+            },
+            text: TextPolicyRules {
+                hidden_ai_instructions: PolicyAction::Disallow,
             },
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
@@ -1049,6 +1080,9 @@ impl CdrPolicy {
                 max_nested_archives: default_max_nested_archives(),
                 write_manifest: true,
                 write_placeholders: true,
+            },
+            text: TextPolicyRules {
+                hidden_ai_instructions: PolicyAction::Allow,
             },
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),

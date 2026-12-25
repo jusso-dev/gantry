@@ -12,6 +12,7 @@ pub mod embedded;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
+mod hidden_orders;
 mod hidden_text;
 pub mod icap_av;
 mod lockfiles;

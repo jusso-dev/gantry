@@ -687,6 +687,10 @@ export interface ImagePolicy {
   qr_codes: PolicyAction;
 }
 
+export interface TextPolicy {
+  hidden_ai_instructions: PolicyAction;
+}
+
 export type ArchiveDisallowedAction = PolicyAction;
 
 export interface ArchivePolicy {
@@ -724,6 +728,7 @@ export interface CdrPolicy {
   html_svg: HtmlSvgPolicy;
   images: ImagePolicy;
   image?: ImagePolicy;
+  text: TextPolicy;
   archive: ArchivePolicy;
   sys: CdrSysPolicy;
   updated_at?: string;

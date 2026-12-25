@@ -2,7 +2,9 @@
 #![no_main]
 use gantry_fuzz::{active_content, named_file};
 use gantry_models::{CdrOutcome, CdrPolicy};
-use gantry_services::{cdr::collect_mime_leaves, protect_bytes};
+use gantry_services::{
+    ai_instructions, cdr::collect_mime_leaves, protect_bytes, HiddenTextAnalyzerService,
+};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -20,6 +22,15 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Some(found) = active_content(name, &output, 0) {
         panic!("delivered {name} contains {found}");
+    }
+    // The scanner reads some files, such as a mail with a broken part, that the check goes without.
+    let hidden = HiddenTextAnalyzerService::hidden(&output, name);
+    let orders = hidden.iter().map(|text| ai_instructions::find(text));
+    for found in orders {
+        assert!(
+            !ai_instructions::are_orders(&found),
+            "delivered {name} hides orders for an AI: {found:?}"
+        );
     }
     let (again, second) = protect_bytes(&output, "", &report.sanitized_filename, &policy);
     let unchanged = second

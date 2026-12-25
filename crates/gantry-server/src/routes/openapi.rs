@@ -1276,6 +1276,12 @@ fn component_schemas() -> Value {
                         "write_manifest": { "type": "boolean" },
                         "write_placeholders": { "type": "boolean" }
                     }
+                },
+                "text": {
+                    "type": "object",
+                    "properties": {
+                        "hidden_ai_instructions": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
                 }
             }
         },

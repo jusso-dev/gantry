@@ -46,6 +46,8 @@ use gantry_models::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::hidden_orders::{hidden_orders, without_hidden_orders};
+use crate::qr_codes::shortened;
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
     ServiceOutput, ServiceRequest,
@@ -852,11 +854,38 @@ fn reject_polyglot(
     started: Instant,
     reason: &str,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    refuse(
+        ("SYS-POLYGLOT", "sys.structure", 9006),
+        bytes,
+        file_type,
+        filename,
+        safe_name,
+        original_sha256,
+        policy,
+        started,
+        reason,
+    )
+}
+
+/// The report on a file that is not released, for what the catalogue has under a code, a category, and
+/// a number.
+#[allow(clippy::too_many_arguments)]
+fn refuse(
+    (code, category, id): (&str, &str, u32),
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    safe_name: &str,
+    original_sha256: &str,
+    policy: &CdrPolicy,
+    started: Instant,
+    reason: &str,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut collector = ReportCollector::new();
     collector.record_issue(
-        9006,
-        "SYS-POLYGLOT",
-        "sys.structure",
+        id,
+        code,
+        category,
         safe_name,
         reason,
         "high",
@@ -1000,6 +1029,19 @@ pub(crate) fn protect_bytes_with_budget(
     shared_uncompressed: &mut u64,
     started: Instant,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let refuse_orders = |original_sha256: &str, why: &str| {
+        refuse(
+            ("TEXT-AI-ORDERS", "text.hidden_ai_instructions", 7001),
+            bytes,
+            file_type,
+            filename,
+            &sanitize_filename_component(filename),
+            original_sha256,
+            policy,
+            started,
+            why,
+        )
+    };
     let (mut report, mut out) = clean_with_matching_engine(
         bytes,
         file_type,
@@ -1010,6 +1052,35 @@ pub(crate) fn protect_bytes_with_budget(
         shared_uncompressed,
         started,
     );
+    // Cleaning shows the text that Word hides, and then it is too late to tell which it was.
+    if out.is_some() && report.engine == "ooxml-cdr" {
+        match without_orders(bytes, &report.engine, file_type, filename, policy) {
+            Ok(None) => {}
+            Ok(Some((bytes, item))) => {
+                let original_sha256 = std::mem::take(&mut report.original_sha256);
+                let original_size = report.original_size;
+                (report, out) = clean_with_matching_engine(
+                    &bytes,
+                    file_type,
+                    filename,
+                    policy,
+                    depth,
+                    nested_archives,
+                    shared_uncompressed,
+                    started,
+                );
+                report.original_sha256 = original_sha256;
+                report.original_size = original_size;
+                if report.outcome == CdrOutcome::Clean {
+                    report.outcome = CdrOutcome::Sanitised;
+                    report.result_code = ProcessingResultCode::Sanitised.code();
+                    report.result_label = ProcessingResultCode::Sanitised.label().to_string();
+                }
+                report.sanitisation_items.push(item);
+            }
+            Err(why) => return refuse_orders(&report.original_sha256, &why),
+        }
+    }
     // Without its control characters, `<scr\0ipt>` is a tag, and text can start like an email. So
     // what comes out gets the checks that a new file does, unless the name settles what it is.
     let is_page = file_name::opens_as_web_page(filename) || file_name::opens_as_svg(filename);
@@ -1045,6 +1116,23 @@ pub(crate) fn protect_bytes_with_budget(
         (report, out) = (next, next_out);
     }
     let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    if let Some(cleaned) = out.as_ref().filter(|_| released) {
+        let (engine, file_type) = (&report.engine, &report.file_type);
+        let name = &report.sanitized_filename;
+        match without_orders(cleaned, engine, file_type, name, policy) {
+            Ok(None) => {}
+            Ok(Some((cleaned, item))) => {
+                report.sanitized_size = cleaned.len();
+                report.sanitized_sha256 = sha256_hex(&cleaned);
+                report.outcome = CdrOutcome::Sanitised;
+                report.result_code = ProcessingResultCode::Sanitised.code();
+                report.result_label = ProcessingResultCode::Sanitised.label().to_string();
+                report.sanitisation_items.push(item);
+                out = Some(cleaned);
+            }
+            Err(why) => return refuse_orders(&report.original_sha256, &why),
+        }
+    }
     let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
     // Removing part of a page or table can join up the rest into the start of a PDF.
     let became_pdf = matches!(report.engine.as_str(), "html-svg-cdr" | "csv-cdr")
@@ -1095,6 +1183,50 @@ pub(crate) fn protect_bytes_with_budget(
         started,
         &why,
     )
+}
+
+/// The file without what it tells an AI in text that nobody sees, and a line for the report. `None` if
+/// there is no such text. Fails if the policy does not want such files, or if some of it is left.
+fn without_orders(
+    bytes: &[u8],
+    engine: &str,
+    file_type: &str,
+    filename: &str,
+    policy: &CdrPolicy,
+) -> Result<Option<(Vec<u8>, CdrReportItem)>, String> {
+    let file_type = match engine {
+        // Members of an archive are looked at one by one.
+        "archive-cdr" | "image-cdr" => return Ok(None),
+        "email-cdr" => "document/email",
+        "ooxml-cdr" | "odf-cdr" | "epub-cdr" => "document/office",
+        _ => file_type,
+    };
+    if policy.text.hidden_ai_instructions == PolicyAction::Allow {
+        return Ok(None);
+    }
+    let Some(orders) = hidden_orders(bytes, file_type) else {
+        return Ok(None);
+    };
+    let orders = shortened(&orders);
+    if policy.text.hidden_ai_instructions == PolicyAction::Disallow {
+        return Err(format!(
+            "Rejected hidden instructions for an AI: \"{orders}\""
+        ));
+    }
+    let out = without_hidden_orders(bytes, file_type).ok_or_else(|| {
+        format!("Rejected hidden instructions for an AI that cannot be taken out: \"{orders}\"")
+    })?;
+    let item = make_item(
+        7001,
+        "TEXT-AI-ORDERS",
+        "text.hidden_ai_instructions",
+        filename,
+        format!("Took out hidden instructions for an AI: \"{orders}\""),
+        "high",
+        "sanitised",
+        1,
+    );
+    Ok(Some((out, item)))
 }
 
 /// Whether files of this type run when they are opened.

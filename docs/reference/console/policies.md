@@ -76,11 +76,11 @@ There are no tabs on this page.
 
 This strip counts the controls in the current draft set to each action:
 
-- all PDF, OOXML, HTML/SVG and image rules;
+- all PDF, OOXML, HTML/SVG, image and text rules;
 - archive `Executables Inside Archive`;
 - archive `Unsafe Entry Paths / Zip Slip`.
 
-That is 33 controls. `On Disallowed Member` and the toggles are not counted. The counts update live as you edit, before saving.
+That is 35 controls. `On Disallowed Member` and the toggles are not counted. The counts update live as you edit, before saving.
 
 ## Controls
 
@@ -101,7 +101,7 @@ That is 33 controls. `On Disallowed Member` and the toggles are not counted. The
 | `Delete` | Danger button, custom policies only, administrators only | — | Backend rejects built-in names (400) and policies still used by a Gatekeeper profile (409) | `DELETE /api/v4/cdr/policy/{name}/`. Asks first (**Delete this policy?**). Disabled while saving or deleting. |
 | `Save Policy` / `Saving…` | Primary button, administrators only | — | See [Backend validation and clamping](#backend-validation-and-clamping) | `PUT /api/v4/cdr/policy/{name}/` with the full draft. Enabled even when nothing has changed. Disabled only while a save is running. |
 
-### Rule matrices (PDF, OOXML, HTML & SVG, Images)
+### Rule matrices (PDF, OOXML, HTML & SVG, Images, Text)
 
 Every rule row has:
 
@@ -183,6 +183,16 @@ Subtitle: "Binary segment reconstruction stripping metadata chunks and appended 
 | `EXIF / XMP / Text Metadata` | `images.metadata` (saved as both `images` and `image`) | Low | s / s / a |
 | `Trailing Polyglot Data` | `images.trailing_data` | High | s / d / s |
 | `QR Codes` | `images.qr_codes` | Medium | a / s / a |
+
+#### `Text`
+
+Subtitle: "Text that nobody sees, in PDFs, Office documents, web pages, and email."
+
+| Label | Key | Risk | Server default D / S / P |
+| --- | --- | --- | --- |
+| `Hidden Instructions for an AI` | `text.hidden_ai_instructions` | High | s / d / a |
+
+`Sanitise` takes out white, tiny, or invisible text that tells an AI what to do, and messages spelled with invisible characters. Other hidden text stays. If the text cannot be taken out, the file is blocked.
 
 ### `Archives (ZIP)`
 

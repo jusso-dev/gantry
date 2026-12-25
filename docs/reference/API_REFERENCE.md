@@ -4730,6 +4730,7 @@ There are 41 switches. Preset values:
 | `image.metadata` | sanitise | sanitise | allow |
 | `image.trailing_data` | sanitise | disallow | sanitise |
 | `image.qr_codes` | allow | sanitise | allow |
+| `text.hidden_ai_instructions` | sanitise | disallow | allow |
 | `archive.recursive_cdr` (bool) | true | true | true |
 | `archive.max_depth` (u32) | 3 | 3 | 3 |
 | `archive.max_files` (usize) | 64 | 64 | 64 |
@@ -4876,6 +4877,7 @@ Reserved ranges: 1001–1029 PDF; 2001–2029 OOXML; 3001–3019 HTML/SVG; 4001�
 | 6011 | ODF-IMAGE | odf.embedded_images | medium |
 | 6012 | ODF-MALFORMED | odf.structure | high |
 | 6013 | CDR-WATERMARK | cdr.watermark | low |
+| 7001 | TEXT-AI-ORDERS | text.hidden_ai_instructions | high |
 | 9001 | SYS-TOOLARGE | sys.limits | high |
 | 9002 | SYS-ZEROBYTES | sys.limits | medium |
 | 9003 | SYS-STREAMBOMB | sys.limits | high |

@@ -26,7 +26,7 @@ pub use cdr::{
     cdr_catalogue, compute_complexity_level, lookup_cdr_id, ArchiveManifest, ArchiveManifestEntry,
     ArchiveMemberReport, ArchivePolicyRules, CdrAnalysisReport, CdrCatalogueEntry, CdrOutcome,
     CdrPolicy, CdrReportItem, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules,
-    PdfPolicyRules, PolicyAction, ProcessingResultCode, SysPolicyLimits,
+    PdfPolicyRules, PolicyAction, ProcessingResultCode, SysPolicyLimits, TextPolicyRules,
 };
 pub use common::{
     error_cache_key, generate_sid, hash_params, list_entry_id, result_cache_key, ApiEnvelope,

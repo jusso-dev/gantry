@@ -660,6 +660,7 @@ Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantr
 - **PDFs:** external links (`PDF-URI`) are `CDR-2` items. `/Info` metadata (`PDF-META`), internal links and the page to show first (`PDF-GOTO`), signatures (`PDF-SIG`), unreachable objects or incremental updates (`PDF-PRUNE`), and re-encoded pictures (`PDF-IMAGE`) are listed in the table but do not score, unless they could not be made safe.
 - **OOXML:** external links (`OOXML-EXTREL`), hidden data and field codes are `CDR-2` items. Document properties (`OOXML-META`), comments, tracked changes, custom XML, internal links, fonts, pictures and signatures are listed but do not score.
 - **QR codes** stay, and `IMG-QRCODE` lists what they say. `strict` paints over them.
+- **Hidden instructions for an AI** are taken out (`TEXT-AI-ORDERS`, `CDR-1`), and so are messages spelled with invisible characters. Other hidden text stays, because white letters are often meant to be read on a dark background, and nothing in the text says so. If the orders cannot be taken out, the file is blocked. `strict` blocks it in any case.
 - **Images:** metadata (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`) and saving the picture again (`IMG-REENCODE`) are listed but do not score.
 - **Web pages, drawings, and email:** style sheets (`HTML-LINK`, `HTML-STYLE` for `<style>`), the standard document type of SVG (`SVG-DOCTYPE`), and mail headers that show the route of a message (`EML-HEADER`) do not score. Scripts, event handlers, frames, and forwarding to another page do. In an email, what is found in the body or an attachment scores under its own code.
 - **Text formats:** comments, and writing XML, JSON, and text in a uniform way (`XML-COMMENT`, `XML-CANON`, `JSON-CANON`, `TXT-REBUILT`) do not score.
@@ -675,7 +676,7 @@ Other presets (`strict`, `permissive`) exist, but the pipeline service always us
 - A chart or table inside an OpenDocument file is rebuilt like the document around it. Other embedded objects are removed, and nothing in the document points to them any more.
 - Fields, such as a page number, a date, or the title on a cover page, are kept as the text that they show. Fields that load something or start a program (`DDE`, `LINK`, `INCLUDETEXT`, `INCLUDEPICTURE`) are removed in RTF files together with their text.
 
-### 9.3 Permanent catalogue (65 items)
+### 9.3 Permanent catalogue (66 items)
 
 The catalogue gives each finding a permanent numeric ID. The "Scores as" column shows how the code maps to a heuristic in the service.
 
@@ -740,6 +741,7 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 6011 | `ODF-IMAGE` | odf.embedded_images | medium | OpenDocument embedded image pixel-re-encoded | None; CDR-2 if it was blocked |
 | 6012 | `ODF-MALFORMED` | odf.structure | high | Malformed OpenDocument archive or Zip Slip path rejected | CDR-1 (fallback) |
 | 6013 | `CDR-WATERMARK` | cdr.watermark | low | Sanitization provenance watermark applied to reconstructed artifact | CDR-1 (fallback); this code is never emitted |
+| 7001 | `TEXT-AI-ORDERS` | text.hidden_ai_instructions | high | Instructions for an AI in text that nobody sees | CDR-1 (fallback) |
 | 9001 | `SYS-TOOLARGE` | sys.limits | high | Input file exceeds maximum permitted byte size | CDR-1 (fallback) |
 | 9002 | `SYS-ZEROBYTES` | sys.limits | medium | Input file is zero bytes | CDR-1 (fallback) |
 | 9003 | `SYS-STREAMBOMB` | sys.limits | high | Decompression stream bomb or expansion ratio limit exceeded | CDR-1 (fallback) |

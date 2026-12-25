@@ -10,7 +10,7 @@ use chrono::Utc;
 use gantry_models::{
     cdr_catalogue, ApiEnvelope, ArchivePolicyRules, CdrAnalysisReport, CdrCatalogueEntry,
     CdrOutcome, CdrPolicy, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules, PdfPolicyRules,
-    PolicyAction, SysPolicyLimits,
+    PolicyAction, SysPolicyLimits, TextPolicyRules,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -230,6 +230,12 @@ struct ImagePolicyInput {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct TextPolicyInput {
+    #[serde(default)]
+    hidden_ai_instructions: Option<PolicyAction>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ArchivePolicyInput {
     #[serde(default)]
     recursive_cdr: Option<bool>,
@@ -282,6 +288,8 @@ pub struct CdrPolicyInput {
     images: Option<ImagePolicyInput>,
     #[serde(default)]
     archive: Option<ArchivePolicyInput>,
+    #[serde(default)]
+    text: Option<TextPolicyInput>,
 }
 
 fn merge_policy_input(
@@ -391,6 +399,13 @@ fn merge_policy_input(
         None => base.image,
     };
 
+    let text = TextPolicyRules {
+        hidden_ai_instructions: input
+            .text
+            .and_then(|t| t.hidden_ai_instructions)
+            .unwrap_or(base.text.hidden_ai_instructions),
+    };
+
     let archive = match input.archive {
         Some(a) => {
             let on_disallowed_member = match a.on_disallowed_member {
@@ -440,6 +455,7 @@ fn merge_policy_input(
         html_svg,
         image,
         archive,
+        text,
         updated_at: Utc::now(),
         decryption_passwords: Vec::new(),
     })

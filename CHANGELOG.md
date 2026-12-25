@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Hidden instructions for an AI are found** in PDFs, Office files, web pages, and emails. Assistants that summarise documents or sort applications read white and tiny letters that no person sees, and may do what they say. The scanner also lists all other text that nobody sees, and reads messages that are spelled with invisible characters.
+- **Hidden instructions for an AI are taken out of the cleaned copy.** Other hidden text stays, because white letters are often meant to be read on a dark background. If the instructions cannot be taken out, the file is blocked. A CDR policy can also block every file that has some, as `strict` does in new installations, or let them pass (**Hidden Instructions for an AI** under **Text**).
 - **QR codes are read, wherever they are:** in pictures, PDFs, Office documents, web pages, emails, and their attachments, and also when they are drawn with rectangles, text characters, or the cells of a table, so that there is no picture to look at. Gantry reports where each one leads, and warns about links that hide it and about emails that ask people to scan one.
 - **What a QR code says is checked for markings and sensitive data.** A code can carry text out in what looks like a decoration.
 - **A CDR policy can paint over QR codes** (**QR Codes** under **Images**). The built-in `strict` policy of new installations does, and the others keep them.
@@ -246,6 +247,7 @@ The first published version. The upgrade notes are for people who built Gantry f
 
 ### Upgrade notes
 - **The built-in `strict` CDR policy of existing installations keeps QR codes.** To paint over them, set **QR Codes** to **Sanitise**, or reset the policy.
+- **All CDR policies of existing installations take hidden instructions for an AI out of files,** also `strict` and `permissive`. In new installations, `strict` blocks such files, and `permissive` lets them pass.
 - **Requests with a misspelt or unknown setting get a 400.** They were accepted before, without the setting. Check scripts that call the API. Errors in JSON are 400 now, not 422.
 - **Sync each threat intelligence platform once from the start,** with `POST /api/v4/intel/tip/{id}/sync?full=true`. Earlier syncs left out indicators (see Fixed).
 - **Files are held if a DLP policy has a blocking or redacting rule that cannot be used.** Such rules were skipped before without a word. The message names the rule; correct it under **Gatekeeper → DLP**.
