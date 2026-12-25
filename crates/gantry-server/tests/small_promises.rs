@@ -272,3 +272,48 @@ async fn a_transfer_policy_is_checked_when_it_is_saved() {
         assert_eq!(status, 400, "{field}: {reply}");
     }
 }
+
+/// A rule that finds nothing must not look like one that protects something.
+#[tokio::test]
+async fn a_dlp_rule_that_cannot_work_is_refused_and_never_skipped() {
+    let server = Server::new();
+    let boss = server.person("boss", true);
+    let policy = |pattern: &str, count: usize| {
+        let rule = |n: usize| {
+            json!({ "id": format!("R{n}"), "name": format!("Docket {n}"), "pattern": pattern,
+                    "category": "custom", "severity": "high", "action": "block" })
+        };
+        let rules: Vec<_> = (0..count).map(rule).collect();
+        json!({ "name": "ours", "custom_rules": rules })
+    };
+    let path = "/api/v4/dlp/policy/ours";
+    for (pattern, count, why) in [
+        ("CAB-(", 1, "unclosed group"),
+        ("(a{1000}){1000}", 1, "too complicated"),
+        ("", 1, "has no pattern"),
+        ("CAB-[0-9]+", 65, "only the first 64"),
+    ] {
+        let body = policy(pattern, count);
+        let (status, reply) = server.call(&boss, "put", path, &body).await;
+        assert!(status == 400 && reply.contains(why), "{pattern}: {reply}");
+    }
+    let body = policy("CAB-[0-9]+", 64);
+    let (status, reply) = server.call(&boss, "put", path, &body).await;
+    assert_eq!(status, 200, "{reply}");
+
+    // One that was stored by an older version stops files instead of letting them through.
+    let db = server.engine.db();
+    db.put_dlp_policy_json("ours", false, &policy("CAB-(", 1))
+        .unwrap();
+    let mut profile = db.get_gatekeeper_profile("default").unwrap().unwrap();
+    profile.dlp_policy_name = "ours".to_string();
+    db.put_gatekeeper_profile(&profile).unwrap();
+    let transfer = json!({ "file_name": "a.txt", "content": "CAB-1", "profile": "default" });
+    let (status, reply) = server
+        .call(&boss, "post", "/api/v4/transfer/submit", &transfer)
+        .await;
+    assert!(
+        status == 409 && reply.contains("Docket 0"),
+        "{status} {reply}"
+    );
+}

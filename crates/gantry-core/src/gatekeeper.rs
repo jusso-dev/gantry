@@ -258,67 +258,25 @@ fn evaluate_stages_1_to_3(
         });
     } else {
         let mut effective_dlp = dlp_policy.clone();
-        // F-bee7457758: Apply DlpGateMode overrides consistently to all built-in categories
-        // (including `pii_action`) as well as `custom_rules`.
-        match profile.dlp_mode {
-            DlpGateMode::Off => {}
-            DlpGateMode::Detect => {
-                if effective_dlp.secrets_action == DlpAction::Block {
-                    effective_dlp.secrets_action = DlpAction::Detect;
-                }
-                if effective_dlp.financial_action == DlpAction::Block {
-                    effective_dlp.financial_action = DlpAction::Detect;
-                }
-                if effective_dlp.gov_id_action == DlpAction::Block {
-                    effective_dlp.gov_id_action = DlpAction::Detect;
-                }
-                if effective_dlp.pii_action == DlpAction::Block {
-                    effective_dlp.pii_action = DlpAction::Detect;
-                }
-                for rule in &mut effective_dlp.custom_rules {
-                    if rule.action == DlpAction::Block {
-                        rule.action = DlpAction::Detect;
-                    }
-                }
-            }
-            DlpGateMode::Redact => {
-                if effective_dlp.secrets_action != DlpAction::Allow {
-                    effective_dlp.secrets_action = DlpAction::Redact;
-                }
-                if effective_dlp.financial_action != DlpAction::Allow {
-                    effective_dlp.financial_action = DlpAction::Redact;
-                }
-                if effective_dlp.gov_id_action != DlpAction::Allow {
-                    effective_dlp.gov_id_action = DlpAction::Redact;
-                }
-                if effective_dlp.pii_action != DlpAction::Allow {
-                    effective_dlp.pii_action = DlpAction::Redact;
-                }
-                for rule in &mut effective_dlp.custom_rules {
-                    if rule.action != DlpAction::Allow {
-                        rule.action = DlpAction::Redact;
-                    }
-                }
-            }
-            DlpGateMode::Block => {
-                if effective_dlp.secrets_action != DlpAction::Allow {
-                    effective_dlp.secrets_action = DlpAction::Block;
-                }
-                if effective_dlp.financial_action != DlpAction::Allow {
-                    effective_dlp.financial_action = DlpAction::Block;
-                }
-                if effective_dlp.gov_id_action != DlpAction::Allow {
-                    effective_dlp.gov_id_action = DlpAction::Block;
-                }
-                if effective_dlp.pii_action != DlpAction::Allow {
-                    effective_dlp.pii_action = DlpAction::Block;
-                }
-                for rule in &mut effective_dlp.custom_rules {
-                    if rule.action != DlpAction::Allow {
-                        rule.action = DlpAction::Block;
-                    }
-                }
-            }
+        // The mode of the profile comes before what the policy says, for what Gantry knows by itself
+        // and for custom rules alike. What the policy allows is not looked for in any mode.
+        let mode = profile.dlp_mode;
+        let enforced = |action: DlpAction| match (mode, action) {
+            (_, DlpAction::Allow) => DlpAction::Allow,
+            (DlpGateMode::Redact, _) => DlpAction::Redact,
+            (DlpGateMode::Block, _) => DlpAction::Block,
+            (DlpGateMode::Detect, DlpAction::Block) => DlpAction::Detect,
+            (DlpGateMode::Off | DlpGateMode::Detect | DlpGateMode::Policy, action) => action,
+        };
+        let built_in = [
+            &mut effective_dlp.secrets_action,
+            &mut effective_dlp.financial_action,
+            &mut effective_dlp.gov_id_action,
+            &mut effective_dlp.pii_action,
+        ];
+        let custom = effective_dlp.custom_rules.iter_mut();
+        for action in built_in.into_iter().chain(custom.map(|r| &mut r.action)) {
+            *action = enforced(*action);
         }
 
         let input_ref = working_bytes.as_deref().unwrap_or(bytes);
@@ -1101,6 +1059,7 @@ fn escalate_action(current: GatekeeperAction, next: GatekeeperAction) -> Gatekee
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gantry_services::dlp::{DlpCategory, DlpCustomRule, DlpSeverity};
 
     #[test]
     fn dlp_redact_mode_fails_closed_on_unredactable_binary() {
@@ -1222,5 +1181,47 @@ mod tests {
             .find(|s| s.stage == "deep_cdr")
             .expect("deep_cdr stage");
         assert_eq!(cdr_stage.status, "error");
+    }
+
+    /// Only that mode does what the policy says. The others report, redact, or block everything.
+    #[test]
+    fn a_dlp_policy_counts_as_it_was_written_if_the_profile_says_so() {
+        let cdr = CdrPolicy::preset_default();
+        let mut dlp = DlpPolicy::preset_default();
+        dlp.pii_action = DlpAction::Redact;
+        dlp.custom_rules = vec![DlpCustomRule {
+            id: "D".to_string(),
+            name: "Docket".to_string(),
+            pattern: "CAB-[0-9]+".to_string(),
+            category: DlpCategory::Custom,
+            severity: DlpSeverity::High,
+            action: DlpAction::Block,
+        }];
+        let check = |text: &str, mode: DlpGateMode| {
+            let mut profile = GatekeeperProfile::preset_default();
+            profile.dlp_mode = mode;
+            profile.cdr_enabled = false;
+            let eval = evaluate_gatekeeper(
+                text.as_bytes(),
+                "a.txt",
+                0,
+                "TLP:CLEAR",
+                &profile,
+                &cdr,
+                &dlp,
+            );
+            let text = eval.output_bytes.map(|b| String::from_utf8(b).unwrap());
+            (eval.decision.allowed, text)
+        };
+        assert!(!check("See CAB-1", DlpGateMode::Policy).0);
+        assert!(check("See CAB-1", DlpGateMode::Detect).0);
+        let (is_allowed, text) = check("Ask jo@agency.test", DlpGateMode::Policy);
+        assert!(is_allowed);
+        assert!(text.unwrap().contains("[REDACTED]"));
+        // The policy only reports this, and the profile has no say in it.
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        let (is_allowed, text) = check(key, DlpGateMode::Policy);
+        assert!(is_allowed && text.is_none_or(|t| t.contains(key)));
+        assert!(!check(key, DlpGateMode::Block).0);
     }
 }

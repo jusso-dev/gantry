@@ -24,7 +24,11 @@ import { useToast } from '../context/ToastContext';
 import { classificationChoices, getTlpStyle } from '../lib/classification';
 import { bytesToSize, downloadJsonFile, formatRelativeTime } from '../lib/format';
 import { Field } from '../components/Field';
+import { DlpPolicyDialog } from '../components/DlpPolicyDialog';
+import { ThreatPlatforms } from '../components/ThreatPlatforms';
 import { useConfirm } from '../hooks/useConfirm';
+import { BUILTIN_DLP_POLICIES } from '../lib/dlpPolicy';
+import type { DlpAction, DlpCategory, DlpPolicy, DlpSeverity } from '../lib/dlpPolicy';
 
 // ============================================================================
 // Local Types (100% aligned with gantry-models & gantry-services contracts)
@@ -34,7 +38,7 @@ type WorkbenchTab = 'profiles' | 'dlp' | 'sbom' | 'feeds';
 
 type GatekeeperAction = 'allow' | 'sanitize' | 'quarantine' | 'block';
 type EncryptedArchiveAction = 'allow' | 'quarantine' | 'block';
-type DlpGateMode = 'off' | 'detect' | 'redact' | 'block';
+type DlpGateMode = 'off' | 'detect' | 'redact' | 'block' | 'policy';
 type CveSeverityGate = 'none' | 'critical' | 'high' | 'medium' | 'low';
 
 interface TrueTypeCheckResult {
@@ -88,31 +92,6 @@ interface GatekeeperEvalResponse {
   decision: GatekeeperDecision;
   output_base64?: string | null;
   filename?: string;
-}
-
-type DlpAction = 'allow' | 'detect' | 'redact' | 'block';
-type DlpSeverity = 'low' | 'medium' | 'high' | 'critical';
-type DlpCategory = 'secret' | 'financial' | 'government_id' | 'pii' | 'custom';
-
-interface DlpCustomRule {
-  id: string;
-  name: string;
-  pattern: string;
-  category: DlpCategory;
-  severity: DlpSeverity;
-  action: DlpAction;
-}
-
-interface DlpPolicy {
-  name: string;
-  description: string;
-  enabled: boolean;
-  secrets_action: DlpAction;
-  financial_action: DlpAction;
-  gov_id_action: DlpAction;
-  pii_action: DlpAction;
-  redaction_marker: string;
-  custom_rules: DlpCustomRule[];
 }
 
 interface DlpFinding {
@@ -281,7 +260,7 @@ const EMPTY_PROFILE_DRAFT: GatekeeperProfile = {
   verify_true_type: true,
   block_on_type_mismatch: false,
   max_threat_score: 500,
-  dlp_mode: 'detect',
+  dlp_mode: 'policy',
   dlp_policy_name: 'default',
   cdr_enabled: true,
   cdr_policy_name: 'default',
@@ -596,14 +575,23 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
 // Tab 1: Gatekeeper Profiles & 5-Stage Live Evaluation Bench
 // ============================================================================
 
+/** `names`, and `current` even if there is no such policy any more, so that it is not lost unseen. */
+function withCurrent(names: string[], current: string): string[] {
+  return current === '' || names.includes(current) ? names : [current, ...names];
+}
+
 function GatekeeperProfilesTab({
   isAdmin,
   profiles,
+  dlpPolicyNames,
+  cdrPolicyNames,
   loadingProfiles,
   onRefreshProfiles,
 }: {
   isAdmin: boolean;
   profiles: GatekeeperProfile[];
+  dlpPolicyNames: string[];
+  cdrPolicyNames: string[];
   loadingProfiles: boolean;
   onRefreshProfiles: () => Promise<void>;
 }) {
@@ -921,7 +909,7 @@ function GatekeeperProfilesTab({
                           <dt className="text-[11px] text-[var(--color-muted)]">DLP</dt>
                           <dd>
                             <StatusIndicator
-                              label={formatSnakeLabel(profile.dlp_mode)}
+                              label={profile.dlp_mode === 'policy' ? 'By policy' : formatSnakeLabel(profile.dlp_mode)}
                               tone={getActionTone(profile.dlp_mode)}
                             />
                           </dd>
@@ -1077,33 +1065,44 @@ function GatekeeperProfilesTab({
                   }
                   className="g-input"
                 >
+                  <option value="policy">As the DLP policy says</option>
+                  <option value="detect">Report only, even what the policy blocks</option>
+                  <option value="redact">Redact everything that is found</option>
+                  <option value="block">Block everything that is found</option>
                   <option value="off">Off</option>
-                  <option value="detect">Detect</option>
-                  <option value="redact">Redact inline</option>
-                  <option value="block">Block</option>
                 </select>
               </Field>
 
-              <Field label="DLP policy name" compact>
-                <input
-                  type="text"
+              <Field label="DLP policy" compact>
+                <select
                   value={editingProfile.dlp_policy_name}
                   onChange={(e) =>
                     setEditingProfile({ ...editingProfile, dlp_policy_name: e.target.value })
                   }
                   className="g-input font-mono"
-                />
+                >
+                  {withCurrent(dlpPolicyNames, editingProfile.dlp_policy_name).map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
               </Field>
 
-              <Field label="CDR policy name" compact>
-                <input
-                  type="text"
+              <Field label="CDR policy" compact>
+                <select
                   value={editingProfile.cdr_policy_name}
                   onChange={(e) =>
                     setEditingProfile({ ...editingProfile, cdr_policy_name: e.target.value })
                   }
                   className="g-input font-mono"
-                />
+                >
+                  {withCurrent(cdrPolicyNames, editingProfile.cdr_policy_name).map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
               </Field>
 
               <Field label="CVE severity gate" compact>
@@ -1544,10 +1543,16 @@ function GatekeeperProfilesTab({
 // ============================================================================
 
 function ProactiveDlpTab({
+  isAdmin,
+  profiles,
+  loadError,
   policies,
   loadingPolicies,
   onRefreshPolicies,
 }: {
+  isAdmin: boolean;
+  profiles: GatekeeperProfile[];
+  loadError: string | null;
   policies: DlpPolicy[];
   loadingPolicies: boolean;
   onRefreshPolicies: () => Promise<void>;
@@ -1569,8 +1574,40 @@ function ProactiveDlpTab({
 
   const policyNames = useMemo(() => {
     if (policies.length > 0) return policies.map((p) => p.name);
-    return ['default', 'strict', 'redact'];
+    return BUILTIN_DLP_POLICIES;
   }, [policies]);
+
+  const { confirm, confirmDialog } = useConfirm();
+  const [editing, setEditing] = useState<DlpPolicy | 'new' | null>(null);
+
+  const removePolicy = async (name: string) => {
+    const isBuiltin = BUILTIN_DLP_POLICIES.includes(name);
+    const isSure = await confirm({
+      title: isBuiltin ? 'Reset this policy?' : 'Delete this policy?',
+      confirmLabel: isBuiltin ? 'Reset policy' : 'Delete policy',
+      message: isBuiltin ? (
+        <>
+          All changes that were made to <strong>{name}</strong> are lost, and the settings that came
+          with Gantry apply again.
+        </>
+      ) : (
+        <>
+          The rules of <strong>{name}</strong> are deleted.
+        </>
+      ),
+    });
+    if (!isSure) return;
+    try {
+      await apiRequest<unknown>(`/api/v4/dlp/policy/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+      });
+      toast.success(`${isBuiltin ? 'Reset' : 'Deleted'} ${name}`);
+      if (!isBuiltin && name === selectedPolicy) setSelectedPolicy('default');
+      await onRefreshPolicies();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'The policy could not be changed');
+    }
+  };
 
   const handleScan = async () => {
     setScanError(null);
@@ -1646,6 +1683,21 @@ function ProactiveDlpTab({
 
   return (
     <div className="space-y-5">
+      {confirmDialog}
+      {editing && (
+        <DlpPolicyDialog
+          policy={editing === 'new' ? null : editing}
+          policies={policies}
+          uses={profiles
+            .filter((p) => editing !== 'new' && p.dlp_policy_name === editing.name)
+            .map((p) => ({ profile: p.name, mode: p.dlp_mode }))}
+          onClose={() => setEditing(null)}
+          onSaved={(name) => {
+            setSelectedPolicy(name);
+            void onRefreshPolicies();
+          }}
+        />
+      )}
       {/* Active DLP Policies */}
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header flex-wrap">
@@ -1658,18 +1710,26 @@ function ProactiveDlpTab({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void onRefreshPolicies()}
-            disabled={loadingPolicies}
-            className="g-btn-secondary h-8"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingPolicies ? 'animate-spin' : ''}`}
-              strokeWidth={1.75}
-            />
-            Refresh
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void onRefreshPolicies()}
+              disabled={loadingPolicies}
+              className="g-btn-secondary h-8"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingPolicies ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+              />
+              Refresh
+            </button>
+            {isAdmin && policies.length > 0 && (
+              <button type="button" onClick={() => setEditing('new')} className="g-btn-primary h-8">
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                New policy
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="p-4">
@@ -1678,84 +1738,125 @@ function ProactiveDlpTab({
               <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
               Loading DLP policies...
             </div>
+          ) : loadError ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 text-xs text-[var(--verdict-critical)]"
+            >
+              <span>The DLP policies could not be loaded: {loadError}</span>
+              <button type="button" onClick={() => void onRefreshPolicies()} className="g-btn-secondary h-8">
+                Try again
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               {policies.map((policy) => {
                 const active = selectedPolicy === policy.name;
                 return (
-                  <button
+                  <div
                     key={policy.name}
-                    type="button"
-                    onClick={() => setSelectedPolicy(policy.name)}
-                    className={`text-left rounded-[var(--radius-sm)] border p-3.5 space-y-2.5 transition-colors duration-[var(--dur-short)] cursor-pointer ${
+                    className={`flex flex-col rounded-[var(--radius-sm)] border transition-colors duration-[var(--dur-short)] ${
                       active
                         ? 'border-[var(--color-ink)] bg-[var(--color-accent-soft)]'
                         : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:border-[var(--color-rule-strong)]'
                     }`}
                   >
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-[13px] font-semibold font-mono text-[var(--color-ink)]">
-                        {policy.name}
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--color-muted)] truncate">
-                        {policy.redaction_marker || '[REDACTED]'}
-                      </span>
-                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setSelectedPolicy(policy.name)}
+                      className="flex-1 text-left p-3.5 space-y-2.5 cursor-pointer"
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="min-w-0 break-words text-[13px] font-semibold font-mono text-[var(--color-ink)]">
+                          {policy.name}
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--color-muted)] truncate">
+                          {policy.redaction_marker || '[REDACTED]'}
+                        </span>
+                      </div>
 
-                    {policy.description && (
-                      <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
-                        {policy.description}
-                      </p>
+                      {!policy.enabled && (
+                        <p className="text-xs font-medium text-[var(--verdict-critical)]">
+                          Off: nothing is looked for where it is used.
+                        </p>
+                      )}
+
+                      {policy.description && (
+                        <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
+                          {policy.description}
+                        </p>
+                      )}
+
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-2.5 border-t border-[var(--color-rule)] text-xs">
+                        <div className="flex items-center justify-between gap-1">
+                          <dt className="text-[var(--color-muted)]">Secrets</dt>
+                          <dd>
+                            <StatusIndicator
+                              label={formatSnakeLabel(policy.secrets_action)}
+                              tone={getActionTone(policy.secrets_action)}
+                            />
+                          </dd>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <dt className="text-[var(--color-muted)]">Financial</dt>
+                          <dd>
+                            <StatusIndicator
+                              label={formatSnakeLabel(policy.financial_action)}
+                              tone={getActionTone(policy.financial_action)}
+                            />
+                          </dd>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <dt className="text-[var(--color-muted)]" title="AU TFN / Medicare / US SSN">
+                            Gov IDs
+                          </dt>
+                          <dd>
+                            <StatusIndicator
+                              label={formatSnakeLabel(policy.gov_id_action)}
+                              tone={getActionTone(policy.gov_id_action)}
+                            />
+                          </dd>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <dt className="text-[var(--color-muted)]">PII</dt>
+                          <dd>
+                            <StatusIndicator
+                              label={formatSnakeLabel(policy.pii_action)}
+                              tone={getActionTone(policy.pii_action)}
+                            />
+                          </dd>
+                        </div>
+                      </dl>
+
+                      <div className="flex items-center justify-between text-[11px] text-[var(--color-muted)] pt-1 tabular-nums">
+                        <span>Custom rules: {policy.custom_rules?.length ?? 0}</span>
+                        <span className={active ? 'text-[var(--color-ink)] font-medium' : ''}>
+                          {active ? 'Selected' : 'Select'}
+                        </span>
+                      </div>
+                    </button>
+                    {isAdmin && (
+                      <div className="flex items-center justify-end gap-1.5 px-3.5 pb-3">
+                        <button
+                          type="button"
+                          onClick={() => void removePolicy(policy.name)}
+                          aria-label={`${BUILTIN_DLP_POLICIES.includes(policy.name) ? 'Reset' : 'Delete'} ${policy.name}`}
+                          className="g-btn-ghost h-7 px-2 text-[11px]"
+                        >
+                          {BUILTIN_DLP_POLICIES.includes(policy.name) ? 'Reset' : 'Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditing(policy)}
+                          aria-label={`Edit ${policy.name}`}
+                          className="g-btn-secondary h-7 px-2.5 text-[11px]"
+                        >
+                          Edit
+                        </button>
+                      </div>
                     )}
-
-                    <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-2.5 border-t border-[var(--color-rule)] text-xs">
-                      <div className="flex items-center justify-between gap-1">
-                        <dt className="text-[var(--color-muted)]">Secrets</dt>
-                        <dd>
-                          <StatusIndicator
-                            label={formatSnakeLabel(policy.secrets_action)}
-                            tone={getActionTone(policy.secrets_action)}
-                          />
-                        </dd>
-                      </div>
-                      <div className="flex items-center justify-between gap-1">
-                        <dt className="text-[var(--color-muted)]">Financial</dt>
-                        <dd>
-                          <StatusIndicator
-                            label={formatSnakeLabel(policy.financial_action)}
-                            tone={getActionTone(policy.financial_action)}
-                          />
-                        </dd>
-                      </div>
-                      <div className="flex items-center justify-between gap-1">
-                        <dt className="text-[var(--color-muted)]" title="AU TFN / Medicare / US SSN">
-                          Gov IDs
-                        </dt>
-                        <dd>
-                          <StatusIndicator
-                            label={formatSnakeLabel(policy.gov_id_action)}
-                            tone={getActionTone(policy.gov_id_action)}
-                          />
-                        </dd>
-                      </div>
-                      <div className="flex items-center justify-between gap-1">
-                        <dt className="text-[var(--color-muted)]">PII</dt>
-                        <dd>
-                          <StatusIndicator
-                            label={formatSnakeLabel(policy.pii_action)}
-                            tone={getActionTone(policy.pii_action)}
-                          />
-                        </dd>
-                      </div>
-                    </dl>
-
-                    <div className="flex items-center justify-between text-[11px] text-[var(--color-muted)] pt-1 tabular-nums">
-                      <span>Custom rules: {policy.custom_rules?.length ?? 0}</span>
-                      <span className={active ? 'text-[var(--color-ink)] font-medium' : ''}>
-                        {active ? 'Selected' : 'Select'}
-                      </span>
-                    </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -2869,6 +2970,8 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
         </div>
       </section>
 
+      {isAdmin && <ThreatPlatforms />}
+
       {/* Lower Two-Column Grid: Feed Importer + IOC Lookup */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
         {/* Threat Feed Importer */}
@@ -3235,6 +3338,7 @@ export function GatekeeperPage() {
   const [loadingProfiles, setLoadingProfiles] = useState(false);
 
   const [dlpPolicies, setDlpPolicies] = useState<DlpPolicy[]>([]);
+  const [dlpError, setDlpError] = useState<string | null>(null);
   const [loadingDlpPolicies, setLoadingDlpPolicies] = useState(false);
 
   const loadProfiles = useCallback(async () => {
@@ -3256,11 +3360,20 @@ export function GatekeeperPage() {
     try {
       const raw = await apiRequest<{ items: DlpPolicy[] } | DlpPolicy[]>('/api/v4/dlp/policy');
       setDlpPolicies(normalizeList<DlpPolicy>(raw));
-    } catch {
-      // Keep fallback presets usable if endpoint is transiently unreachable
+      setDlpError(null);
+    } catch (err) {
+      setDlpError(err instanceof Error ? err.message : 'no answer');
     } finally {
       setLoadingDlpPolicies(false);
     }
+  }, []);
+
+  const [cdrPolicyNames, setCdrPolicyNames] = useState<string[]>([]);
+  useEffect(() => {
+    apiRequest<{ items: Array<{ name: string }> } | Array<{ name: string }>>('/api/v4/cdr/policy')
+      .then((raw) => setCdrPolicyNames(normalizeList<{ name: string }>(raw).map((p) => p.name)))
+      // The name that a profile has now can still be kept.
+      .catch(() => setCdrPolicyNames([]));
   }, []);
 
   useEffect(() => {
@@ -3337,12 +3450,17 @@ export function GatekeeperPage() {
           <GatekeeperProfilesTab
             isAdmin={isAdmin}
             profiles={profiles}
+            dlpPolicyNames={dlpPolicies.map((p) => p.name)}
+            cdrPolicyNames={cdrPolicyNames}
             loadingProfiles={loadingProfiles}
             onRefreshProfiles={loadProfiles}
           />
         )}
         {activeTab === 'dlp' && (
           <ProactiveDlpTab
+            isAdmin={isAdmin}
+            profiles={profiles}
+            loadError={dlpError}
             policies={dlpPolicies}
             loadingPolicies={loadingDlpPolicies}
             onRefreshPolicies={loadDlpPolicies}

@@ -112,11 +112,11 @@ pub use threat_feeds::{
 };
 pub use tip::{
     build_stix_bundle_for_alert, build_stix_bundle_for_submission, build_tip_http_client,
-    lookup_tip_ioc, parse_misp_attributes_response, parse_stix_bundle_to_badlist,
-    parse_stix_pattern_to_badlist, push_submission_to_tip, sync_tip_connector, test_tip_connector,
-    tlp_label_for_classification, TipConnectorConfig, TipConnectorPublic, TipKind, TipPushResult,
-    TipSyncBatch, TipSyncSummary, TipTestResult, STIX_TLP_AMBER_ID, STIX_TLP_AMBER_STRICT_ID,
-    STIX_TLP_CLEAR_ID, STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
+    fetch_tip_page, lookup_tip_ioc, parse_misp_attributes_response, parse_stix_bundle_to_badlist,
+    parse_stix_pattern_to_badlist, push_submission_to_tip, test_tip_connector, tip_source_name,
+    tlp_label_for_classification, TipConnectorConfig, TipConnectorPublic, TipKind, TipPage,
+    TipPushResult, TipResume, TipSyncSummary, TipTestResult, STIX_TLP_AMBER_ID,
+    STIX_TLP_AMBER_STRICT_ID, STIX_TLP_CLEAR_ID, STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
 };
 pub use visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
 pub use yara_scanner::{

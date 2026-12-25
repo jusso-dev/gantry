@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::external_intel::is_tlp_red;
+use crate::external_intel::{is_tlp_red, root_cause};
 use crate::net_guard::client_for;
 
 const TIP_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -121,9 +121,26 @@ pub struct TipConnectorConfig {
     /// Enable outbound push of malicious Gantry findings to this connector (OpenCTI / MISP).
     #[serde(default = "default_true")]
     pub enable_outbound_push: bool,
-    /// Optional ISO-8601 cursor for incremental TAXII 2.1 / MISP polling.
+    /// Everything that the platform had at this time has been fetched.
     #[serde(default)]
     pub last_sync_at: Option<DateTime<Utc>>,
+    /// Minutes between syncs. With `0`, somebody has to start each of them.
+    #[serde(default)]
+    pub sync_interval_minutes: u32,
+    /// Where to go on, if the last sync did not get to the end.
+    #[serde(default)]
+    pub resume: Option<TipResume>,
+    /// Why the last sync failed, if it did.
+    #[serde(default)]
+    pub last_sync_error: Option<String>,
+}
+
+/// A sync that has not got to the end yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipResume {
+    pub started_at: DateTime<Utc>,
+    /// What the platform calls the next page.
+    pub cursor: String,
 }
 
 fn default_true() -> bool {
@@ -144,6 +161,7 @@ pub struct TipConnectorPublic {
     pub url: String,
     pub has_api_token: bool,
     pub has_basic_auth: bool,
+    pub username: Option<String>,
     pub collection_id: Option<String>,
     pub opencti_connector_id: Option<String>,
     pub filter_tags: Vec<String>,
@@ -151,6 +169,10 @@ pub struct TipConnectorPublic {
     pub enable_live_lookup: bool,
     pub enable_outbound_push: bool,
     pub last_sync_at: Option<DateTime<Utc>>,
+    pub sync_interval_minutes: u32,
+    pub last_sync_error: Option<String>,
+    /// Whether there is more to fetch than has been fetched so far.
+    pub is_catching_up: bool,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -174,6 +196,7 @@ impl TipConnectorConfig {
                     .password
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty()),
+            username: self.username.clone(),
             collection_id: self.collection_id.clone(),
             opencti_connector_id: self.opencti_connector_id.clone(),
             filter_tags: self.filter_tags.clone(),
@@ -181,6 +204,9 @@ impl TipConnectorConfig {
             enable_live_lookup: self.enable_live_lookup,
             enable_outbound_push: self.enable_outbound_push,
             last_sync_at: self.last_sync_at,
+            sync_interval_minutes: self.sync_interval_minutes,
+            last_sync_error: self.last_sync_error.clone(),
+            is_catching_up: self.resume.is_some(),
             updated_at,
         }
     }
@@ -197,13 +223,17 @@ pub struct TipTestResult {
     pub latency_ms: u64,
 }
 
-/// Result returned by `sync_tip_connector` before persisting into `Datastore`.
-#[derive(Debug, Clone)]
-pub struct TipSyncBatch {
+/// Indicators from one page of a platform.
+#[derive(Debug, Clone, Default)]
+pub struct TipPage {
     pub entries: Vec<BadlistEntry>,
+    /// Badlist IDs of indicators that the platform has taken back, or that are out of date.
+    pub withdrawn: Vec<String>,
     pub raw_objects_seen: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
+    /// Where the next page starts, if there is one.
+    pub next: Option<String>,
 }
 
 /// Summary returned by `POST /api/v4/intel/tip/{id}/sync`.
@@ -213,8 +243,12 @@ pub struct TipSyncSummary {
     pub kind: TipKind,
     pub raw_objects_seen: usize,
     pub imported: usize,
+    /// Taken off the badlist, because the platform has taken them back.
+    pub withdrawn: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
+    /// Whether everything was fetched. If not, the next sync goes on from here.
+    pub is_complete: bool,
     pub synced_at: DateTime<Utc>,
 }
 
@@ -678,23 +712,44 @@ pub fn parse_stix_bundle_to_badlist(
     default_classification: &str,
     max_entries: usize,
 ) -> (Vec<BadlistEntry>, usize, Vec<String>) {
-    let cap = max_entries.clamp(1, MAX_STIX_OBJECTS_HARD_CAP);
-    let parsed: Value = match serde_json::from_str(raw_json) {
-        Ok(v) => v,
+    let page = match serde_json::from_str(raw_json) {
+        Ok(bundle) => read_stix_bundle(&bundle, source_name, default_classification, max_entries),
         Err(e) => return (Vec::new(), 0, vec![format!("Invalid STIX 2.1 JSON: {e}")]),
     };
+    (page.entries, page.skipped, page.errors)
+}
 
+/// When an indicator stops counting, if it says so.
+fn valid_until(indicator: &Value) -> Option<DateTime<Utc>> {
+    let until = indicator.get("valid_until")?.as_str()?;
+    let until = DateTime::parse_from_rfc3339(until).ok()?;
+    Some(until.with_timezone(&Utc))
+}
+
+/// Whether the platform has taken an indicator back, or it is out of date.
+fn is_withdrawn(indicator: &Value) -> bool {
+    indicator.get("revoked").and_then(Value::as_bool) == Some(true)
+        || valid_until(indicator).is_some_and(|until| until <= Utc::now())
+}
+
+fn read_stix_bundle(
+    parsed: &Value,
+    source_name: &str,
+    default_classification: &str,
+    max_entries: usize,
+) -> TipPage {
+    let cap = max_entries.clamp(1, MAX_STIX_OBJECTS_HARD_CAP);
     let objects: Vec<&Value> = if let Some(arr) = parsed.get("objects").and_then(Value::as_array) {
         arr.iter().collect()
     } else if let Some(arr) = parsed.as_array() {
         arr.iter().collect()
     } else {
-        return (
-            Vec::new(),
-            0,
-            vec!["STIX 2.1 payload must contain an 'objects' array".to_string()],
-        );
+        return TipPage {
+            errors: vec!["STIX 2.1 payload must contain an 'objects' array".to_string()],
+            ..TipPage::default()
+        };
     };
+    let mut withdrawn = Vec::new();
 
     // Pass 1: collect custom marking-definition objects so TLP references resolve accurately.
     let mut marking_defs: HashMap<String, StixMarkingDef> = HashMap::new();
@@ -745,6 +800,12 @@ pub fn parse_stix_bundle_to_badlist(
                 extracted = parse_stix_pattern_to_badlist(pattern, source_name, &reason, &cls);
                 if extracted.is_empty() {
                     skipped += 1;
+                }
+                if is_withdrawn(obj) {
+                    withdrawn.extend(extracted.drain(..).map(|entry| entry.id));
+                }
+                for entry in &mut extracted {
+                    entry.expiry_ts = valid_until(obj);
                 }
             }
             "file" => {
@@ -841,7 +902,14 @@ pub fn parse_stix_bundle_to_badlist(
         errors.push(unreadable_marking_note(unreadable));
     }
 
-    (entries, skipped, errors)
+    TipPage {
+        entries,
+        withdrawn,
+        raw_objects_seen: objects.len(),
+        skipped,
+        errors,
+        next: None,
+    }
 }
 
 // ============================================================================
@@ -1407,15 +1475,22 @@ async fn test_tip_connector_inner(
     }
 }
 
-/// Pull inbound IOCs from OpenCTI, MISP, or TAXII 2.1 into a batch of Gantry `BadlistEntry` items.
-pub async fn sync_tip_connector(
+/// Objects on each page. A platform may send fewer.
+const TIP_PAGE: usize = 1_000;
+const OPENCTI_PAGE: usize = 500;
+
+/// Fetch one page of what is new since the last complete sync: the first one, or that at `cursor`.
+pub async fn fetch_tip_page(
     cfg: &TipConnectorConfig,
-    max_entries: usize,
-) -> anyhow::Result<TipSyncBatch> {
-    let cap = max_entries.clamp(1, MAX_STIX_OBJECTS_HARD_CAP);
+    cursor: Option<&str>,
+) -> anyhow::Result<TipPage> {
     let client = build_tip_http_client(&cfg.url).await?;
     let headers = build_auth_headers(cfg)?;
-    let source_name = format!("tip:{}:{}", cfg.kind.as_str(), cfg.id);
+    let source_name = tip_source_name(cfg);
+    // The clocks of two machines differ. What is fetched twice does no harm.
+    let since = cfg
+        .last_sync_at
+        .map(|at| at - chrono::Duration::minutes(10));
 
     match cfg.kind {
         TipKind::Taxii2 => {
@@ -1425,58 +1500,71 @@ pub async fn sync_tip_connector(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("TAXII 2.1 connector requires 'collection_id'"))?;
-            let mut url = format!(
-                "{}/collections/{col}/objects/?limit={cap}",
+            let url = format!(
+                "{}/collections/{col}/objects/",
                 cfg.url.trim_end_matches('/')
             );
-            if let Some(since) = cfg.last_sync_at {
-                url.push_str(&format!(
-                    "&added_after={}",
-                    since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                ));
+            let mut query = vec![("limit", TIP_PAGE.to_string())];
+            let after = cursor.and_then(|c| c.strip_prefix("after:"));
+            if let Some(after) = after {
+                query.push(("added_after", after.to_string()));
+            } else if let Some(since) = since {
+                let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                query.push(("added_after", since));
+            }
+            if let Some(next) = cursor.and_then(|c| c.strip_prefix("next:")) {
+                query.push(("next", next.to_string()));
             }
             let resp = client
                 .get(&url)
+                .query(&query)
                 .headers(headers)
                 .send()
                 .await
-                .map_err(|e| anyhow!("TAXII 2.1 objects fetch failed: {e}"))?;
+                .map_err(|e| anyhow!("the TAXII server could not be asked: {}", root_cause(&e)))?;
+            let last_added = resp.headers().get("x-taxii-date-added-last");
+            let last_added = last_added.and_then(|v| v.to_str().ok());
+            let last_added = last_added.map(|date| format!("after:{date}"));
             let body = read_bounded_json(resp).await?;
-            let raw_objects_seen = body
-                .get("objects")
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let serialized = serde_json::to_string(&body)?;
-            let (entries, skipped, errors) = parse_stix_bundle_to_badlist(
-                &serialized,
-                &source_name,
-                &cfg.default_classification,
-                cap,
-            );
-            Ok(TipSyncBatch {
-                entries,
-                raw_objects_seen,
-                skipped,
-                errors,
-            })
+            let mut page = match body.get("objects") {
+                Some(_) => read_stix_bundle(
+                    &body,
+                    &source_name,
+                    &cfg.default_classification,
+                    MAX_STIX_OBJECTS_HARD_CAP,
+                ),
+                // That is how a server says that there is nothing.
+                None => TipPage::default(),
+            };
+            if body.get("more").and_then(Value::as_bool) == Some(true) {
+                let next = body.get("next").and_then(Value::as_str);
+                let next = next.map(|next| format!("next:{next}")).or(last_added);
+                page.next = Some(next.ok_or_else(|| {
+                    anyhow!("the TAXII server has more, but does not say where to go on")
+                })?);
+            }
+            Ok(page)
         }
         TipKind::Opencti => {
             let url = opencti_graphql_url(&cfg.url);
             let query = r#"
-                query GantrySyncIndicators($first: Int!) {
-                    indicators(first: $first, orderBy: created_at, orderMode: desc) {
+                query GantrySyncIndicators($first: Int!, $after: ID) {
+                    indicators(first: $first, after: $after, orderBy: created_at, orderMode: desc) {
                         edges {
                             node {
                                 id
                                 name
                                 pattern
                                 pattern_type
+                                created_at
+                                revoked
+                                valid_until
                                 x_opencti_score
                                 confidence
                                 objectMarking { definition_type definition }
                             }
                         }
+                        pageInfo { hasNextPage endCursor }
                     }
                 }
             "#;
@@ -1485,11 +1573,11 @@ pub async fn sync_tip_connector(
                 .headers(headers)
                 .json(&json!({
                     "query": query,
-                    "variables": { "first": cap.min(500) }
+                    "variables": { "first": OPENCTI_PAGE, "after": cursor }
                 }))
                 .send()
                 .await
-                .map_err(|e| anyhow!("OpenCTI GraphQL sync failed: {e}"))?;
+                .map_err(|e| anyhow!("OpenCTI could not be asked: {}", root_cause(&e)))?;
             let body = read_bounded_json(resp).await?;
             if let Some(errs) = body.get("errors").and_then(Value::as_array) {
                 if !errs.is_empty() {
@@ -1503,9 +1591,15 @@ pub async fn sync_tip_connector(
                 .unwrap_or_default();
             let raw_objects_seen = edges.len();
             let mut entries = Vec::new();
+            let mut withdrawn = Vec::new();
             let mut seen = BTreeSet::new();
             let mut skipped = 0usize;
             let mut unreadable = 0usize;
+            let info = body.pointer("/data/indicators/pageInfo");
+            let more = info
+                .and_then(|i| i.get("hasNextPage"))
+                .and_then(Value::as_bool);
+            let mut is_last = more != Some(true);
 
             for edge in &edges {
                 let Some(node) = edge.get("node") else {
@@ -1540,15 +1634,21 @@ pub async fn sync_tip_connector(
                 let cls = marking.classification;
                 let reason = format!("OpenCTI (score={score}): {name}");
                 let parsed = parse_stix_pattern_to_badlist(pattern, &source_name, &reason, &cls);
+                let made = text(node, "created_at");
+                let made = DateTime::parse_from_rfc3339(&made).ok();
+                if made.zip(since).is_some_and(|(made, since)| made < since) {
+                    // The newest come first, so the rest was fetched the last time.
+                    is_last = true;
+                    break;
+                }
                 if parsed.is_empty() {
                     skipped += 1;
+                } else if is_withdrawn(node) {
+                    withdrawn.extend(parsed.into_iter().map(|entry| entry.id));
                 } else {
                     unreadable += usize::from(marking.unreadable);
-                    for e in parsed {
-                        if entries.len() >= cap {
-                            skipped += 1;
-                            break;
-                        }
+                    for mut e in parsed {
+                        e.expiry_ts = valid_until(node);
                         if !add_or_raise(&mut entries, &mut seen, e) {
                             skipped += 1;
                         }
@@ -1556,26 +1656,37 @@ pub async fn sync_tip_connector(
                 }
             }
 
-            Ok(TipSyncBatch {
+            let end = info
+                .and_then(|i| i.get("endCursor"))
+                .and_then(Value::as_str);
+            Ok(TipPage {
                 entries,
+                withdrawn,
                 raw_objects_seen,
                 skipped,
                 errors: (unreadable > 0)
                     .then(|| unreadable_marking_note(unreadable))
                     .into_iter()
                     .collect(),
+                next: end.filter(|_| !is_last).map(str::to_string),
             })
         }
         TipKind::Misp => {
             let url = format!("{}/attributes/restSearch", cfg.url.trim_end_matches('/'));
+            let number: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(1);
             let mut payload = json!({
                 "returnFormat": "json",
                 "to_ids": 1,
                 "type": ["sha256", "md5", "sha1", "domain", "ip-dst", "ip-src", "url"],
-                "limit": cap.min(10_000),
+                "limit": TIP_PAGE,
+                "page": number,
                 // Off by default in MISP. Without it a `tlp:red` set on the event is not returned.
                 "includeEventTags": true,
             });
+            if let Some(since) = since {
+                // That of the last change to an attribute.
+                payload["timestamp"] = json!(since.timestamp().to_string());
+            }
             if !cfg.filter_tags.is_empty() {
                 payload["tags"] = json!(cfg.filter_tags);
             }
@@ -1585,20 +1696,35 @@ pub async fn sync_tip_connector(
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|e| anyhow!("MISP attributes restSearch failed: {e}"))?;
+                .map_err(|e| anyhow!("MISP could not be asked: {}", root_cause(&e)))?;
             let body = read_bounded_json(resp).await?;
-            parse_misp_attributes_response(&body, &source_name, &cfg.default_classification, cap)
+            let mut page = parse_misp_attributes_response(
+                &body,
+                &source_name,
+                &cfg.default_classification,
+                MAX_STIX_OBJECTS_HARD_CAP,
+            )?;
+            // MISP does not say whether there is more.
+            if page.raw_objects_seen >= TIP_PAGE {
+                page.next = Some((number + 1).to_string());
+            }
+            Ok(page)
         }
     }
 }
 
-/// Parse a MISP `/attributes/restSearch` JSON response into a `TipSyncBatch`.
+/// The name of a connector as the source of badlist entries.
+pub fn tip_source_name(cfg: &TipConnectorConfig) -> String {
+    format!("tip:{}:{}", cfg.kind.as_str(), cfg.id)
+}
+
+/// Parse a MISP `/attributes/restSearch` JSON response.
 pub fn parse_misp_attributes_response(
     body: &Value,
     source_name: &str,
     default_classification: &str,
     max_entries: usize,
-) -> anyhow::Result<TipSyncBatch> {
+) -> anyhow::Result<TipPage> {
     let attrs = body
         .pointer("/response/Attribute")
         .or_else(|| body.get("Attribute"))
@@ -1709,11 +1835,12 @@ pub fn parse_misp_attributes_response(
     if unreadable > 0 {
         errors.push(unreadable_marking_note(unreadable));
     }
-    Ok(TipSyncBatch {
+    Ok(TipPage {
         entries,
         raw_objects_seen: attrs.len(),
         skipped,
         errors,
+        ..TipPage::default()
     })
 }
 

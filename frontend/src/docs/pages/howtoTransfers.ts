@@ -599,9 +599,9 @@ export const PAGES: DocPage[] = [
         ],
         bullets: [
           'Name, and `Built-in` for built-ins.',
-          'Flow line: `<source> → <target> · One-way`, `<source> ⇄ <target> · Bi-directional`, `<source> ↔ <target> · Lateral` or `<source> × <target> · Restricted` (missing domains show as `SOURCE` / `TARGET`).',
-          'Description and control tags: `High→Low approval`, `Low→High approval`, `Deep CDR`, `Proactive DLP`, `Blocks High→Low`.',
-          'Footer: `Max target: <classification>` (or `Unbounded`) and Use policy (reads Selected for the current policy). Use policy sets Directional policy, copies the policy’s domains into the form and shows `Applied directional policy "<name>" to transfer form.` It does not change classifications.',
+          'Flow line: `<source> → <target> · To higher, same, lower classification`, with the directions that the policy allows.',
+          'Description, `Highest destination`, what the policy asks for (such as `Approval to go lower` or `Cleaned`), and a `Weak:` line for what it leaves out.',
+          'Use policy (reads Selected for the current policy) sets Directional policy, copies the policy’s domains into the form and shows `Applied directional policy "<name>" to transfer form.` It does not change classifications.',
           'Refresh reloads `GET /api/v4/transfer/policy`.',
         ],
         callout: {

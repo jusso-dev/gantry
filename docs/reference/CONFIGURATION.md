@@ -1018,7 +1018,7 @@ These are changed at run time from the console or API, take effect without a res
 | Users and roles | **Users** (`/admin/users`, admin only) | `/api/v4/user/{username}` | `--ism-password-policy` applies. |
 | User settings and API keys | **Account** (`/account`) | `/api/v4/user/settings/{username}`, `/api/v4/auth/apikey` | |
 | SIEM sinks | **Status** (`/status`) → **Add sink** | `/api/v4/system/sinks` | Encrypted at rest when enabled (§15). |
-| Threat intelligence platform connectors | No console page found | `/api/v4/intel/tip`, `/api/v4/intel/tip/{id}` | Encrypted at rest when enabled. |
+| Threat intelligence platforms (OpenCTI, MISP, TAXII 2.1) | **Gatekeeper** → **Threat feeds** | `/api/v4/intel/tip`, `/api/v4/intel/tip/{id}` | Encrypted at rest when enabled. |
 | Data diode channels | | `GET /api/v4/diode/channels` | |
 
 Read-only views of the effective configuration: `GET /api/v4/help/configuration`, `GET /api/v4/system/status`, `GET /api/v4/system/icap`, `GET /api/v4/system/mde`, `GET /api/v4/system/classification`, `GET /api/v4/av/health`.

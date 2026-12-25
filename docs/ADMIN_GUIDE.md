@@ -348,20 +348,31 @@ A **Gatekeeper Profile** chains five controls into a single deterministic verdic
 
 Create custom channel profiles (e.g. `email`, `web`, `usb`, `api`, `cross_domain`) in the **Profiles** tab or via `PUT /api/v4/gatekeeper/profile/{name}`, then test them live against sample files using the built-in evaluator (`POST /api/v4/gatekeeper/evaluate`).
 
-### 2. Configuring Proactive DLP Policies & Custom Regex Rules (API only)
+### 2. Configuring Proactive DLP Policies & Custom Regex Rules (**DLP** tab)
 
-The **DLP** tab only lists policies and runs test scans; it has **no controls to create, edit or delete DLP policies**. Manage policies with `PUT` / `DELETE /api/v4/dlp/policy/{name}` (admin). A `PUT` replaces the whole policy and the body must include `name`.
+Make and change policies under **Gatekeeper → DLP**, or with `PUT` / `DELETE /api/v4/dlp/policy/{name}`. A policy counts where a Gatekeeper profile names it, and **the DLP setting of the profile comes first**:
+
+| DLP setting of the profile | What happens |
+| :--- | :--- |
+| As the DLP policy says (`policy`) | Each kind and rule does what the policy says. The built-in `default` profile of new installations has this. |
+| Report only (`detect`) | What the policy blocks is only reported |
+| Redact everything (`redact`), Block everything (`block`) | Whatever the policy looks for is redacted or blocked |
+| Off (`off`) | Nothing is looked for |
+
+Directional policies with **It has no sensitive data** hold a file for anything that is found, also if it is only reported.
 
 Gantry ships with three built-in DLP policies (`GET /api/v4/dlp/policy`):
 - **`default`**: `detect` secrets, financial numbers, and government IDs; `allow` generic PII.
 - **`strict`**: `block` secrets, financial numbers, and government IDs; `detect` generic PII.
 - **`redact`**: inline `[REDACTED]` replacement across all four categories (works across plaintext, CSV, OOXML XML parts, and PDF text streams).
 
-To add organization-specific patterns (for example, Australian TFN/Medicare references, internal project codewords, or cabinet docket IDs):
-1. Fetch an existing policy with `GET /api/v4/dlp/policy/{name}` as a starting point.
-2. Set category actions (`secrets_action`, `financial_action`, `gov_id_action`, `pii_action`) and your preferred `redaction_marker` (default `[REDACTED]`).
-3. Under **Custom Rules**, add rules with `id`, `name`, `pattern` (Rust `regex` syntax — compiled size capped at 2 MiB to prevent ReDoS), `category`, `severity` (`low` / `medium` / `high` / `critical`), and `action` (`allow` / `detect` / `redact` / `block`).
-4. Save it with `PUT /api/v4/dlp/policy/{name}`, then test it in the **DLP** tab (`POST /api/v4/dlp/scan`) before attaching the policy to a Gatekeeper profile.
+To find your own patterns, such as docket numbers or project names, use **Add rule** in the form:
+
+1. Give the rule a name, a pattern ([regular expression](https://docs.rs/regex/latest/regex/#syntax) in the syntax of Rust), an action, and a severity. A policy can have 64 rules.
+2. Save. A pattern that cannot be used is refused, and the message says why.
+3. Try the policy under **Scan and redact**, then choose it in a Gatekeeper profile.
+
+A policy that an older version stored with a blocking or redacting rule that cannot be used now stops the files that it is for, and the message names the rule. Before, the rule was skipped.
 
 > **Note:** custom DLP rules and named DLP policies apply to Gatekeeper, ingest and transfer evaluation. The pipeline `ProactiveDlp` service uses only the built-in `default`, `strict` or `redact` preset (its `policy_mode` parameter), so custom rules do not affect submission scores.
 

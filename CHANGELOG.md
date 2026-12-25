@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **DLP policies can be made and changed in the console,** with rules for your own patterns. A pattern with a mistake is refused, with the reason next to it.
+- **Gatekeeper profiles can leave it to the DLP policy what happens,** with **As the DLP policy says**. Before, a profile used one action for everything, so a policy that blocks keys and reports email addresses could not be used as written. DLP and CDR policies are now chosen from lists.
+- **OpenCTI, MISP, and TAXII servers can be connected in the console, and are synced by themselves** as often as you choose. Failures are shown with the connection.
 - **Transfer policies can be made and changed in the console:** directions, approvals, words and caveats that hold a file, Purview labels, and passwords for locked files. Before, that took the API.
 - **`GANTRY_OUTBOUND_PROXY`: reach the internet through a web proxy.** VirusTotal, Defender, Sentinel, online vulnerability lookups, and everything else outside could not be used where servers have no direct way out. `GANTRY_OUTBOUND_PROXY_EXCEPT` lists what to connect to directly.
 - **`GANTRY_EXTRA_CA_FILE`: trust your own certificate authority.** Gantry only trusted public ones, so a SIEM, sign-in server, MISP, or webhook with a certificate from the organisation's own authority could not be used.
@@ -36,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **DLP rules with a mistake in the pattern were skipped without a word,** so what they should have blocked went through. They are refused when they are saved, and one that is stored already holds the file.
+- **Indicators that a platform withdrew stayed on the badlist.** They are taken off now, unless somebody else vouches for them too, and those with an end date stop then.
 - **A Purview label that was mapped to a mistyped marking protected nothing:** a file with it was neither treated as marked nor held. It is held now, and such an entry is refused when a transfer policy is saved.
 - **API keys that were entered on the Services page, and passwords for locked files in transfer policies, were stored unencrypted** even with encryption at rest on. They are encrypted now; those that are there already, at the next start. Older backups still have them in the clear, so consider replacing the keys.
 - A mistyped switch such as `GANTRY_CLAMAV_FAIL_CLOSED=ture` stops Gantry at start-up. It left the protection off without a word.
@@ -107,6 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Syncs with threat intelligence platforms were incomplete:** only the first page of a TAXII collection, always the same 2,000 attributes of MISP, and the newest 500 indicators of OpenCTI. All pages are fetched now, and a sync that was interrupted goes on where it stopped.
+- Scrolling over a number in a form changed it.
 - **The Services page refused addresses of ICAP scanners,** so they could only be set up through the environment.
 - The status of the scanners takes settings from the Services page into account. A scanner that was set up there was shown as "not configured", and its fail-closed setting as off.
 - The test of ClamAV fails if it does not detect the EICAR test file. It passed with a remark, so broken signatures went unnoticed. The tests of VirusTotal and MetaDefender use the configured address.
@@ -223,6 +230,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The first published version. The upgrade notes are for people who built Gantry from source before this.
 
 ### Upgrade notes
+- **Sync each threat intelligence platform once from the start,** with `POST /api/v4/intel/tip/{id}/sync?full=true`. Earlier syncs left out indicators (see Fixed).
+- **Files are held if a DLP policy has a blocking or redacting rule that cannot be used.** Such rules were skipped before without a word. The message names the rule; correct it under **Gatekeeper → DLP**.
+- The built-in `default` Gatekeeper profile of existing installations still only reports what its DLP policy finds. New installations do what the policy says. To change it, set its DLP mode to **As the DLP policy says**.
 - **Set `GANTRY_SMTP_CLASSIFICATION` if you use the mail gateway,** for example to `PROTECTED`. Without it, mail that is marked higher than the lowest level is held, as before.
 - **Submissions show an error if VirusTotal, MetaDefender, or CAPE could not be asked.** Such failures were invisible before, so errors may appear that are not new. Check the key and the limit of the service.
 - `GANTRY_DANGERZONE_CMD` is gone. It never had an effect.

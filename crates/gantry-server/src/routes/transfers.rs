@@ -773,6 +773,9 @@ fn build_download_response(bytes: Vec<u8>, filename: &str) -> Response {
     resp
 }
 
+/// As many as the decryption tries for one file.
+const MAX_POLICY_PASSWORDS: usize = 32;
+
 fn caller_has_explicit_role(user: &User, role: &str) -> bool {
     user.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
 }
@@ -1289,6 +1292,11 @@ pub async fn put_directional_policy(
         list.retain(|entry| !entry.trim().is_empty());
         let mut seen = std::collections::HashSet::new();
         list.retain(|entry| seen.insert(entry.clone()));
+    }
+    if policy.decryption_passwords.len() > MAX_POLICY_PASSWORDS {
+        return Err(ApiError::BadRequest(format!(
+            "A policy can have {MAX_POLICY_PASSWORDS} passwords for locked files. More are not tried"
+        )));
     }
     // No schema registry exists, so a named schema could never be checked. Refuse the setting
     // rather than accept a control that does nothing.

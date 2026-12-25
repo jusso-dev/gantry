@@ -667,6 +667,25 @@ pub async fn put_dlp_policy(
     let normalized_name = validate_identifier_name(&name, "DLP policy")?;
     let is_builtin = is_builtin(&BUILTIN_DLP_POLICY_NAMES, &normalized_name);
     policy.name = normalized_name;
+    let mut ids = std::collections::HashSet::new();
+    for rule in &mut policy.custom_rules {
+        rule.id = rule.id.trim().to_string();
+        rule.name = rule.name.trim().to_string();
+        if rule.id.is_empty() || rule.name.is_empty() {
+            return Err(ApiError::BadRequest(
+                "Every custom rule needs an 'id' and a 'name'".to_string(),
+            ));
+        }
+        if !ids.insert(rule.id.to_ascii_lowercase()) {
+            return Err(ApiError::BadRequest(format!(
+                "Two custom rules have the id '{}'",
+                rule.id
+            )));
+        }
+    }
+    if let Some(why) = policy.unusable_rule(false) {
+        return Err(ApiError::BadRequest(why));
+    }
 
     let value = serde_json::to_value(&policy)?;
     let before = state.db().get_dlp_policy_json(&policy.name)?;
@@ -1060,7 +1079,13 @@ pub(crate) fn merge_imported_badlist_entry(
         .max_classification(&existing.classification, &incoming.classification)
         .unwrap_or_else(|_| state.markings().restricted().to_string());
 
-    // Preserve existing `enabled`, `expiry_ts`, and `added`; merge provenance `sources`.
+    // A feed can make an entry last longer, but not give an end to one that has none.
+    existing.expiry_ts = existing
+        .expiry_ts
+        .zip(incoming.expiry_ts)
+        .map(|(old, new)| old.max(new))
+        .or(existing.expiry_ts);
+    // Preserve existing `enabled` and `added`; merge provenance `sources`.
     for inc_src in &incoming.sources {
         if let Some(cur) = existing
             .sources

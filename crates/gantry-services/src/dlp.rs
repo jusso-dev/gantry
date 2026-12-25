@@ -688,28 +688,68 @@ struct CompiledCustomRule<'a> {
 fn compile_custom_rules(policy: &DlpPolicy) -> Vec<CompiledCustomRule<'_>> {
     let mut compiled = Vec::new();
     for rule in policy.custom_rules.iter().take(MAX_CUSTOM_RULES) {
-        if rule.action == DlpAction::Allow
-            || rule.pattern.trim().is_empty()
-            || rule.pattern.len() > MAX_CUSTOM_PATTERN_BYTES
-        {
+        if rule.action == DlpAction::Allow {
             continue;
         }
-        match RegexBuilder::new(&rule.pattern)
-            .size_limit(MAX_CUSTOM_REGEX_SIZE)
-            .build()
-        {
+        match rule.compile() {
             Ok(regex) => compiled.push(CompiledCustomRule { rule, regex }),
-            Err(err) => {
-                tracing::warn!(
-                    rule_id = %rule.id,
-                    rule_name = %rule.name,
-                    error = %err,
-                    "Skipping invalid custom DLP regex rule"
-                );
-            }
+            Err(why) => tracing::warn!(rule = %rule.name, "a DLP rule is not used: {why}"),
         }
     }
     compiled
+}
+
+impl DlpCustomRule {
+    fn compile(&self) -> Result<Regex, String> {
+        if self.pattern.trim().is_empty() {
+            return Err("it has no pattern".to_string());
+        }
+        if self.pattern.len() > MAX_CUSTOM_PATTERN_BYTES {
+            return Err(format!(
+                "its pattern is longer than {MAX_CUSTOM_PATTERN_BYTES} bytes"
+            ));
+        }
+        let built = RegexBuilder::new(&self.pattern)
+            .size_limit(MAX_CUSTOM_REGEX_SIZE)
+            .build();
+        match built {
+            Ok(regex) => Ok(regex),
+            // The first line says only that there is an error, and the last one which.
+            Err(regex::Error::Syntax(text)) => {
+                let why = text.lines().last().unwrap_or_default();
+                Err(format!(
+                    "its pattern is wrong ({})",
+                    why.trim_start_matches("error: ")
+                ))
+            }
+            Err(_) => Err("its pattern is too complicated".to_string()),
+        }
+    }
+}
+
+impl DlpPolicy {
+    /// The first custom rule that cannot be used, and why. It would find nothing, whatever the policy
+    /// promises. With `enforced_only`, rules that only report are not looked at.
+    pub fn unusable_rule(&self, enforced_only: bool) -> Option<String> {
+        let is_enforced = |rule: &&DlpCustomRule| {
+            let enforces = matches!(rule.action, DlpAction::Block | DlpAction::Redact);
+            enforces || !enforced_only
+        };
+        for (index, rule) in self.custom_rules.iter().enumerate() {
+            if !is_enforced(&rule) {
+                continue;
+            }
+            let why = match rule.compile() {
+                _ if index >= MAX_CUSTOM_RULES => {
+                    format!("only the first {MAX_CUSTOM_RULES} rules are used")
+                }
+                Err(why) => why,
+                Ok(_) => continue,
+            };
+            return Some(format!("the rule '{}' cannot be used: {why}", rule.name));
+        }
+        None
+    }
 }
 
 // ============================================================================

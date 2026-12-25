@@ -4516,6 +4516,8 @@ curl -sS -X POST "https://gantry.example/api/v4/intel/ioc" \
 | `default_classification` | string | no | unrestricted marking | Normalised. An invalid marking returns 400. |
 | `enable_live_lookup` | bool | no | `true` | Used by `POST /intel/ioc` |
 | `enable_outbound_push` | bool | no | `true` | Used by `/push` |
+| `sync_interval_minutes` | integer | no | existing value, else `0` | How often Gantry syncs by itself, at most a week. `0`: only when somebody asks for it. |
+| `sign_in` | string | no | — | `token`, `password`, or `none`. What does not belong to it is forgotten. Omitted, everything stored is kept. |
 
 **Response:** `api_response` is a `TipConnectorPublic`.
 **Errors:**
@@ -4526,8 +4528,8 @@ curl -sS -X POST "https://gantry.example/api/v4/intel/ioc" \
 - `400` for an invalid classification
 
 **Behaviour notes:**
-- Secrets cannot be cleared through this endpoint, because an empty value keeps the stored one.
-- The previous `last_sync_at` is kept.
+- If the address leads to another server, the key or password has to be given again (`400`).
+- The previous `last_sync_at` is kept, unless the address, collection, or tags change. Then everything is fetched again.
 - The URL is only checked by prefix when saved. SSRF checks run when the connector is used:
   - cloud metadata hostnames (e.g. `metadata.google.internal`, `169.254.169.254`, `fd00:ec2::254`) are blocked;
   - link-local, unspecified, broadcast and multicast addresses are blocked;
@@ -4586,21 +4588,22 @@ curl -sS -X POST "https://gantry.example/api/v4/intel/tip" \
 | Param | In | Type | Required | Default | Notes |
 |---|---|---|---|---|---|
 | `id` | path | string | yes | — | Trimmed |
-| `max_entries` | query | usize | no | 2000 | Clamped to 1..50,000 |
+| `max_entries` | query | usize | no | 10000 | Clamped to 1..50,000. The sync stops after the page on which this many objects have been seen. |
+| `full` | query | bool | no | `false` | Fetch everything again, not only what is new |
 
-**Response:** `api_response` is a `TipSyncSummary`: `{ connector_id, kind, raw_objects_seen, imported, skipped, errors[], synced_at }`.
+**Response:** `api_response` is a `TipSyncSummary`: `{ connector_id, kind, raw_objects_seen, imported, withdrawn, skipped, errors[], is_complete, synced_at }`.
 **Errors:**
 - `404 "TIP connector '<id>' not found"`
 - `400 "TIP connector '<id>' is disabled"`
-- `400 "TIP sync failed: <e>"`
+- `400 "TIP sync failed: <reason>"`
 
 **Behaviour notes:**
-- Each entry's classification is normalised; if that fails, the unrestricted marking is used.
-- Entries above the admin's clearance are skipped.
-- Entries are written with `put_badlist` **directly**. Unlike `/feeds/import`, there is no merge with existing rows.
-- Store errors are capped at 50.
-- Updates `last_sync_at` on the connector.
-- Writes audit action `intel.tip.sync` with detail `{ kind, raw_objects_seen, imported, skipped }`, plus a SIEM sink event.
+- Fetches what is new since the last complete sync, page by page, for at most a minute. If there is more, `is_complete` is `false`, and the next sync goes on from there. That is also so after a failure.
+- Indicators that are revoked or out of date are taken off the badlist, unless somebody else vouches for them too. `valid_until` becomes the end of the entry.
+- Entries are merged with those that are there: a higher classification, other sources, and "disabled" stay.
+- Entries above the clearance of whoever asks are skipped. Automatic syncs act for `system` and skip none.
+- With `sync_interval_minutes`, Gantry syncs by itself. Failures are in `last_sync_error` of the connector.
+- Writes audit action `intel.tip.sync` with the numbers and, if it failed, the reason, plus a SIEM sink event.
 
 #### `POST /api/v4/intel/tip/{id}/push/{sid}`
 **Auth:** `AdminUser`.
@@ -4984,7 +4987,8 @@ All four presets have `verify_true_type: true` and `cdr_enabled: true`.
 - `filter_tags[]`
 - `default_classification`
 - `enable_live_lookup`, `enable_outbound_push`
-- `last_sync_at`, `updated_at`
+- `username`
+- `last_sync_at`, `sync_interval_minutes`, `last_sync_error`, `is_catching_up` (there is more to fetch), `updated_at`
 
 **Stored config** (`TipConnectorConfig`) also holds `api_token`, `username` and `password`, which are never returned. Its serde defaults are:
 - `enabled`, `enable_live_lookup` and `enable_outbound_push`: `true`

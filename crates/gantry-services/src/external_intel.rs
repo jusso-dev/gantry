@@ -233,7 +233,7 @@ async fn ask(service: &str, request: reqwest::RequestBuilder) -> anyhow::Result<
 }
 
 /// What went wrong with a request, without its address.
-fn root_cause(err: &reqwest::Error) -> String {
+pub(crate) fn root_cause(err: &reqwest::Error) -> String {
     let mut cause: &dyn std::error::Error = err;
     while let Some(deeper) = cause.source() {
         cause = deeper;

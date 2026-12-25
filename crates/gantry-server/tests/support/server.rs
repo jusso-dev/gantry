@@ -11,6 +11,8 @@ use tower::ServiceExt;
 /// Gantry with an empty data directory. Requests go straight to the router.
 pub struct Server {
     pub app: Router,
+    #[allow(dead_code)]
+    pub state: AppState,
     pub engine: GantryEngine,
     _dir: tempfile::TempDir,
 }
@@ -30,7 +32,8 @@ impl Server {
             AppState::new(engine.clone(), false, None, 500).with_runtime_flags(false, false);
         let state = state.with_defence_auth_policy(require_mfa, false);
         Self {
-            app: build_router(state),
+            app: build_router(state.clone()),
+            state,
             engine,
             _dir: dir,
         }

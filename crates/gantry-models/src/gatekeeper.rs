@@ -62,10 +62,15 @@ impl fmt::Display for EncryptedArchiveAction {
 #[serde(rename_all = "snake_case")]
 pub enum DlpGateMode {
     Off,
+    /// Report what the policy blocks.
     #[default]
     Detect,
+    /// Redact whatever the policy looks for.
     Redact,
+    /// Block whatever the policy looks for.
     Block,
+    /// Do what the policy says for each kind and rule.
+    Policy,
 }
 
 impl DlpGateMode {
@@ -73,6 +78,7 @@ impl DlpGateMode {
         match self {
             DlpGateMode::Off => "off",
             DlpGateMode::Detect => "detect",
+            DlpGateMode::Policy => "policy",
             DlpGateMode::Redact => "redact",
             DlpGateMode::Block => "block",
         }
@@ -220,7 +226,7 @@ impl GatekeeperProfile {
             verify_true_type: true,
             block_on_type_mismatch: false,
             max_threat_score: 500,
-            dlp_mode: DlpGateMode::Detect,
+            dlp_mode: DlpGateMode::Policy,
             dlp_policy_name: "default".to_string(),
             cdr_enabled: true,
             cdr_policy_name: "default".to_string(),
@@ -503,7 +509,7 @@ mod tests {
         assert!(def.verify_true_type);
         assert!(!def.block_on_type_mismatch);
         assert_eq!(def.max_threat_score, 500);
-        assert_eq!(def.dlp_mode, DlpGateMode::Detect);
+        assert_eq!(def.dlp_mode, DlpGateMode::Policy);
         assert_eq!(def.dlp_policy_name, "default");
         assert!(def.cdr_enabled);
         assert_eq!(def.cdr_policy_name, "default");

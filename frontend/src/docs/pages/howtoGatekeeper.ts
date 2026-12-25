@@ -27,7 +27,7 @@ export const PAGES: DocPage[] = [
             { cells: ['`Profiles`', 'Review channel profiles and test a file or pasted sample against one in the Evaluation test bench. Administrators can create, edit and delete profiles.', 'Everyone (edit: admin)'] },
             { cells: ['`DLP`', 'Scan pasted text or a .txt, .csv, .html, .docx, .xlsx or .pdf file for secrets, card numbers, government IDs and PII, and download a redacted copy.', 'Everyone'] },
             { cells: ['`SBOM & CVEs`', 'Extract components from a lockfile, archive or Windows PE binary, match them against the offline OSV database and export CycloneDX 1.5 JSON.', 'Everyone'] },
-            { cells: ['`Threat feeds`', 'Check MetaDefender Cloud quota, look up IOC reputation, and (administrators) import threat feeds.', 'Everyone (import: admin)'] },
+            { cells: ['`Threat feeds`', 'Check MetaDefender Cloud quota, look up IOC reputation, and (administrators) import threat feeds and connect threat intelligence platforms.', 'Everyone (import and platforms: admin)'] },
           ],
         },
       },
@@ -72,7 +72,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Set the profile fields',
-            body: 'Enter a `Profile name` (lowercase letters, digits, `-` or `_`, starting with a letter or digit, up to 64 characters). Set `Channel`, `Max threat score` (0–5000 in steps of 50, default 500), `On threat action`, `Description`, `DLP mode` (`Off`, `Detect`, `Redact inline`, `Block`), `DLP policy name`, `CDR policy name`, `CVE severity gate`, `Encrypted archives`, and the `Verify true file type`, `Block type mismatch`, `Enable CDR` and `Apply watermark` checkboxes.',
+            body: 'Enter a `Profile name` (lowercase letters, digits, `-` or `_`, starting with a letter or digit, up to 64 characters). Set `Channel`, `Max threat score` (0–5000 in steps of 50, default 500), `On threat action`, `Description`, `DLP mode` (`As the DLP policy says`, `Off`, or one action for everything that is found), `DLP policy`, `CDR policy`, `CVE severity gate`, `Encrypted archives`, and the `Verify true file type`, `Block type mismatch`, `Enable CDR` and `Apply watermark` checkboxes.',
           },
           {
             title: 'Click Save profile',
@@ -80,7 +80,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Test the profile',
-            body: 'Policy names are not checked when you save. Run an evaluation straight away: a misspelt policy only shows up then, as `CDR policy \'{name}\' not found` or `DLP policy \'{name}\' not found`.',
+            body: 'Run an evaluation with a file that should be stopped, and with one that should not.',
           },
           {
             title: 'Delete a custom profile',
@@ -90,7 +90,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'warn',
           title: 'Things to watch',
-          body: 'Clearing `Channel`, `DLP policy name` or `CDR policy name` keeps the previous stored value rather than clearing it.',
+          body: 'Any `DLP mode` but `As the DLP policy says` comes before the actions of the DLP policy: with `Report only`, nothing is blocked. Clearing `Channel` keeps the stored value.',
         },
       },
       {
@@ -124,7 +124,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Managing DLP policies',
-          body: 'The DLP tab cannot create, edit or delete policies. Custom policies are managed through `PUT` and `DELETE /api/v4/dlp/policy/{name}` (administrator).',
+          body: 'Administrators can use `New policy`, and `Edit` and `Reset` or `Delete` on each card. A policy says what happens with each kind of data, and can have up to 64 rules with patterns of your own. It counts where a profile names it, and the `DLP mode` of the profile comes first.',
         },
       },
       {
@@ -186,6 +186,29 @@ export const PAGES: DocPage[] = [
           body: 'API clients send `{ "kind": ..., "source": ..., "data": ... }` to `POST /api/v4/feeds/import` with an administrator session or an API key with the `E` ACL.',
         },
       },
+      {
+        id: 'threat-platforms',
+        heading: '7. Connect OpenCTI, MISP, or a TAXII server (administrators)',
+        steps: [
+          {
+            title: 'Add the platform',
+            body: 'On `Threat feeds`, under `Threat intelligence platforms`, click `Add platform`. Choose the kind, and enter the address and how to sign in. For TAXII, the address is that of the API root, and the collection ID is needed too.',
+          },
+          {
+            title: 'Test, then sync',
+            body: '`Test` signs in without fetching anything. `Sync` puts the indicators on the badlist, and takes off those that were withdrawn or are out of date. The first sync can take several rounds.',
+          },
+          {
+            title: 'Let it run by itself',
+            body: 'Click `Edit` and choose how often under `Sync`. If a sync fails, the reason is shown with the platform, and the next one goes on from there.',
+          },
+        ],
+        callout: {
+          tone: 'info',
+          title: 'Servers in your own network',
+          body: 'They can have private addresses. If their certificate comes from your own certificate authority, set `GANTRY_EXTRA_CA_FILE`. If Gantry goes through a web proxy, list their names in `GANTRY_OUTBOUND_PROXY_EXCEPT`.',
+        },
+      },
     ],
   },
 
@@ -232,7 +255,7 @@ export const PAGES: DocPage[] = [
           rows: [
             { cells: ['`File type`', '`Off` if true-type verification is off; otherwise `Block mismatch` or `Warn`.'] },
             { cells: ['`Score cap`', '`< {max_threat_score}`'] },
-            { cells: ['`DLP`', '`Off`, `Detect`, `Redact` or `Block`'] },
+            { cells: ['`DLP`', '`By policy`, `Off`, `Detect`, `Redact` or `Block`'] },
             { cells: ['`CDR`', 'The CDR policy name, or `Off`'] },
             { cells: ['`CVE gate`', '`None`, `Critical`, `High`, `Medium` or `Low`'] },
             { cells: ['`Encrypted / Threat`', '`{encrypted archive action} / {on threat action}`'] },
@@ -267,9 +290,9 @@ export const PAGES: DocPage[] = [
             { cells: ['`Max threat score`', '`500`; 0–5000, step 50', 'The threat stage trips when the score is at or above this value. Empty becomes 0.'] },
             { cells: ['`On threat action`', '`Block` (default), `Quarantine`, `Sanitize`, `Allow`', 'Applied when the score cap is hit. Also sets the fail-closed action for DLP, CDR and SBOM failures: `quarantine` if this is `Quarantine`, otherwise `block`.'] },
             { cells: ['`Description`', 'Empty', 'Free text. Empty is stored as empty.'] },
-            { cells: ['`DLP mode`', '`Off`, `Detect` (default), `Redact inline`, `Block`', 'How DLP findings affect the verdict.'] },
-            { cells: ['`DLP policy name`', '`default`', 'Not checked on save. Built-ins `default`, `strict` and `redact` always resolve; a missing name fails evaluation with 404.'] },
-            { cells: ['`CDR policy name`', '`default`', 'Not checked on save; a missing name fails evaluation with 404.'] },
+            { cells: ['`DLP mode`', '`As the DLP policy says` (default), `Off`, `Report only, even what the policy blocks`, `Redact everything that is found`, `Block everything that is found`', 'Any mode but the first comes before the actions of the policy.'] },
+            { cells: ['`DLP policy`', '`default`', 'Chosen from the policies that exist. If the policy is deleted later, evaluation fails with 404.'] },
+            { cells: ['`CDR policy`', '`default`', 'As above.'] },
             { cells: ['`CVE severity gate`', '`None (report only)` (default), `Block critical`, `Block high & critical`, `Block medium+`, `Block low+`', 'Minimum CVE severity that blocks.'] },
             { cells: ['`Encrypted archives`', '`Quarantine` (default), `Block`, `Allow`', 'Applied when CDR finds an encrypted archive or password-protected document.'] },
             { cells: ['`Verify true file type`', 'Ticked', 'Unticked: stage 01 is `skipped`.'] },
@@ -459,20 +482,14 @@ export const PAGES: DocPage[] = [
         ],
       },
       {
-        id: 'issues',
-        heading: 'Known issues',
-        bullets: [
-          'The DLP tab has no controls to create or edit DLP policies.',
-        ],
-      },
-      {
         id: 'api',
         heading: 'Related API endpoints',
         bullets: [
           '`GET /api/v4/gatekeeper/profile` — list profiles (signed in).',
           '`PUT` / `DELETE /api/v4/gatekeeper/profile/{name}` — save or delete a profile (admin).',
           '`POST /api/v4/gatekeeper/evaluate` — run an evaluation (signed in; body limit 100 MiB).',
-          '`GET /api/v4/dlp/policy` — list DLP policies (signed in); `PUT` / `DELETE /api/v4/dlp/policy/{name}` (admin, not used by the page).',
+          '`GET /api/v4/dlp/policy` — list DLP policies (signed in); `PUT` / `DELETE /api/v4/dlp/policy/{name}` — save, reset, or delete one (admin).',
+          '`/api/v4/intel/tip` — threat intelligence platforms (admin).',
           '`POST /api/v4/dlp/scan` — DLP scan (signed in).',
           '`POST /api/v4/sbom/assess` — SBOM and CVE assessment (signed in).',
           '`POST /api/v4/feeds/import` — threat feed import (admin; expects `data`).',

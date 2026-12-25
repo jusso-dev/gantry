@@ -51,8 +51,13 @@ pub(crate) fn dlp_policy(db: &Datastore, name: &str) -> ApiResult<DlpPolicy> {
         db.get_dlp_policy_json(n)
     })?;
     if let Some(stored) = stored {
-        return serde_json::from_value(stored)
-            .map_err(|e| ApiError::Internal(format!("Corrupt DLP policy '{name}': {e}")));
+        let policy: DlpPolicy = serde_json::from_value(stored)
+            .map_err(|e| ApiError::Internal(format!("Corrupt DLP policy '{name}': {e}")))?;
+        // Files would get through that the policy says it stops.
+        if let Some(why) = policy.unusable_rule(true).filter(|_| policy.enabled) {
+            return Err(ApiError::Conflict(format!("DLP policy '{name}': {why}")));
+        }
+        return Ok(policy);
     }
     // The built-in ones are only stored once somebody has changed them.
     if is_builtin(&BUILTIN_DLP_POLICY_NAMES, name) {

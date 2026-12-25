@@ -189,6 +189,10 @@ From top to bottom:
        - the optional `raw_summary.reason` text;
        - `Categories`, joined with " · ", or "No threat categories reported."
 
+3. **"Threat intelligence platforms"** (administrators only): the OpenCTI, MISP, and TAXII 2.1 servers that fill the badlist. Each row has the name, kind, and address, when it was last synced and how often that happens, and the error if the last sync failed.
+   - **Add platform** and **Edit** ask for the kind, name, address (for TAXII also the collection), how to sign in, how often to sync, the marking for indicators that have none, and, for MISP, which tags to fetch.
+   - **Test** signs in without fetching anything. **Sync** fetches what is new. **Delete** removes the connection; indicators that it brought stay on the badlist.
+
 ## Controls
 
 ### Profiles tab: Channel profiles panel
@@ -210,9 +214,9 @@ From top to bottom:
 | `Max threat score` | Number, `min=0`, `max=5000`, `step=50` | `500` | Browser constraint validation (the field is inside a `<form>`) blocks values below 0, above 5000, or not a multiple of 50. An empty field becomes `0`. The server rejects values below 0 with 400 `max_threat_score must be >= 0`. | `max_threat_score`. The threat stage trips when `threat_score >= max_threat_score`. |
 | `On threat action` | Select | `Block` (`block`, default), `Quarantine` (`quarantine`), `Sanitize` (`sanitize`), `Allow` (`allow`) | Enum only | `on_threat_action`. This action applies when the score cap is hit. It also sets the fail-closed action for DLP, CDR and SBOM failures: `quarantine` if this field is `quarantine`, otherwise `block`. |
 | `Description` | Text, placeholder `Describe the channel risk posture and controls` | Empty | None | `description`. An empty string is stored as empty. |
-| `DLP mode` | Select | `Off` (`off`), `Detect` (`detect`, default), `Redact inline` (`redact`), `Block` (`block`) | Enum only | `dlp_mode`. |
-| `DLP policy name` | Text (monospace) | `default` | Free text, lowercased by the server. If empty, the server keeps the existing or base value. **The server does not check that the policy exists when saving.** | `dlp_policy_name`. If the policy does not exist, evaluation fails with 404 `DLP policy '{name}' not found`. The built-in names `default`, `strict` and `redact` always resolve. |
-| `CDR policy name` | Text (monospace) | `default` | Same as above: not checked when saving. | `cdr_policy_name`. If the policy does not exist, evaluation fails with 404 `CDR policy '{name}' not found`. `default` always resolves. |
+| `DLP mode` | Select | `As the DLP policy says` (`policy`, default), `Off` (`off`), `Report only, even what the policy blocks` (`detect`), `Redact everything that is found` (`redact`), `Block everything that is found` (`block`) | Enum only | `dlp_mode`. Any mode but `policy` comes before the actions of the DLP policy. |
+| `DLP policy` | Select | The DLP policies; `default` | A policy that is no longer there stays in the list. The API does not check the name. | `dlp_policy_name`. If the policy does not exist, evaluation fails with 404 `DLP policy '{name}' not found`. |
+| `CDR policy` | Select | The CDR policies; `default` | As above | `cdr_policy_name`. If the policy does not exist, evaluation fails with 404 `CDR policy '{name}' not found`. |
 | `CVE severity gate` | Select | `None (report only)` (`none`, default), `Block critical` (`critical`), `Block high & critical` (`high`), `Block medium+` (`medium`), `Block low+` (`low`) | Enum only | `cve_gate`. |
 | `Encrypted archives` | Select | `Quarantine` (`quarantine`, default), `Block` (`block`), `Allow` (`allow`) | Enum only | `encrypted_archive_action`. Applied when CDR reports an encrypted archive or a password-protected document. |
 | `Verify true file type` | Checkbox | Ticked | — | `verify_true_type`. When unticked, stage 01 shows `skipped` ("Disabled by profile"). |
@@ -226,7 +230,7 @@ The built-in profiles are seeded at server start with `INSERT OR IGNORE`:
 
 | Profile | Channel | Score cap | Type mismatch | DLP mode (policy) | CDR policy (watermark) | CVE gate | Encrypted | On threat |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `default` | `general` | 500 | Warn | `detect` (`default`) | `default` (off) | `none` | `quarantine` | `block` |
+| `default` | `general` | 500 | Warn | `policy` (`default`); `detect` where an older version made it | `default` (off) | `none` | `quarantine` | `block` |
 | `zero-trust` | `web_upload` | 300 | Block | `redact` (`strict`) | `strict` (on) | `critical` | `block` | `block` |
 | `email-gateway` | `email` | 500 | Block | `block` (`default`) | `default` (off) | `high` | `quarantine` | `quarantine` |
 | `kiosk` | `kiosk` | 100 | Block | `block` (`strict`) | `strict` (on) | `high` | `block` | `block` |
@@ -263,7 +267,15 @@ The built-in profiles are seeded at server start with `INSERT OR IGNORE`:
 | `Download` (Redacted output) | Button | Shown only when `redacted_base64` is present | — | Downloads the decoded bytes. The server returns `filename` set to the submitted name, so the download keeps that name. The `redacted_` prefix in the code is only a fallback and is not used in practice. |
 | `Preview` / `Hide` | Toggle button | Shown only when the redacted bytes decode as UTF-8 text of 16 KiB or less with no NUL bytes | — | Shows or hides the **"Redacted UTF-8 preview"** `<pre>` block (maximum height 12rem, scrolls). |
 
-The DLP tab has **no controls to create, edit or delete DLP policies**. The page never calls `PUT` or `DELETE /api/v4/dlp/policy/{name}`.
+Administrators see **New policy** in the header, and **Edit** and **Reset** (built-in) or **Delete** (others) on each card.
+
+| Part of the form | Settings (field of the API) |
+| :--- | :--- |
+| Name and description | Name (only when it is made; it starts as a copy of another policy), description, and **This policy is on** (`enabled`). While it is off, nothing is looked for where it is used. |
+| **What Gantry knows by itself** | What happens with secrets, financial data, government IDs, and personal data (`secrets_action`, `financial_action`, `gov_id_action`, `pii_action`), and the text that replaces what is redacted (`redaction_marker`) |
+| **Custom rules** | Name, pattern, action, and severity of up to 64 rules (`custom_rules`). A pattern that cannot be used is refused with the reason next to it. |
+
+The form names the profiles that use the policy, and says so if the DLP mode of a profile comes before the policy.
 
 ### SBOM & CVEs tab
 
@@ -336,7 +348,7 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 
 1. On the `Profiles` tab, click `New profile`. The editor opens below the cards with the defaults listed in [Inline profile editor](#profiles-tab-inline-profile-editor-admin-only).
 2. Enter a `Profile name` (lowercase letters, digits, `-` or `_`, starting with a letter or digit, up to 64 characters).
-3. Set `Channel`, `Max threat score` (a multiple of 50 from 0 to 5000), `On threat action`, `Description`, `DLP mode`, `DLP policy name`, `CDR policy name`, `CVE severity gate` and `Encrypted archives`, and tick or untick the four checkboxes.
+3. Set `Channel`, `Max threat score` (a multiple of 50 from 0 to 5000), `On threat action`, `Description`, `DLP mode`, `DLP policy`, `CDR policy`, `CVE severity gate` and `Encrypted archives`, and tick or untick the four checkboxes.
 4. Click `Save profile`.
 5. **On success:** toast `Saved Gatekeeper profile "{name}"`. The editor closes, the card grid refreshes, and the new profile is selected in the test bench.
 6. **Failure paths:**
@@ -347,13 +359,13 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
    - Server validation: toast with the server message, for example `max_threat_score must be >= 0`.
 
    Saving an existing name overwrites that profile. The UI does not warn about this, because the name field is editable only in create mode.
-7. Optional: run an evaluation against the new profile to check it. Policy names are validated only at evaluation time.
+7. Optional: run an evaluation against the new profile to check it.
 
 ### Flow: edit a Gatekeeper profile (admin)
 
 1. Click the pencil icon on a card, built-ins included. The editor opens with the name locked.
 2. Change fields and click `Save profile`. Feedback is the same as when creating.
-3. Clearing `Channel`, `DLP policy name` or `CDR policy name` does not clear the stored value: the server keeps the previous one. Clearing `Description` stores an empty description.
+3. Clearing `Channel` does not clear the stored value: the server keeps the previous one. Clearing `Description` stores an empty description.
 4. Editing a built-in profile keeps its `Built-in` flag.
 
 ### Flow: delete a Gatekeeper profile (admin)
@@ -508,7 +520,10 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 | GET | `/api/v4/gatekeeper/profile/{name}` | `AuthUser` | Not used by this page |
 | POST | `/api/v4/gatekeeper/evaluate` | `AuthUser` | `Run evaluation` (body limit 100 MiB) |
 | GET | `/api/v4/dlp/policy` | `AuthUser` | DLP policy cards and select |
-| PUT / DELETE | `/api/v4/dlp/policy/{name}` | `AdminUser` | Not used by this page |
+| PUT / DELETE | `/api/v4/dlp/policy/{name}` | `AdminUser` | **New policy**, **Edit**, **Reset**, **Delete** |
+| GET / POST | `/api/v4/intel/tip` | `AdminUser` | List, **Add platform**, **Edit** |
+| DELETE | `/api/v4/intel/tip/{id}` | `AdminUser` | **Delete** |
+| POST | `/api/v4/intel/tip/{id}/test`, `/sync` | `AdminUser` | **Test**, **Sync** |
 | POST | `/api/v4/dlp/scan` | `AuthUser` | `Scan & redact` / `Scan content` |
 | POST | `/api/v4/sbom/assess` | `AuthUser` | `Assess SBOM & CVEs` |
 | POST | `/api/v4/feeds/import` | `AdminUser` | `Import feed` (payload in `data`; `content` accepted as an alias) |

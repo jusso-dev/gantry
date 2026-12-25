@@ -67,10 +67,38 @@ test('a built-in policy can be changed and reset', async ({ page }) => {
   await expect(page.getByText('2 approvers')).toHaveCount(0);
 });
 
+test('a policy is not weakened, and nothing is lost, without asking', async ({ page }) => {
+  await page.getByRole('button', { name: 'Edit external-exchange' }).click();
+  const approvers = dialog(page).getByLabel('People who have to approve');
+  await approvers.fill('3');
+  // Scrolling over a number is not a change to it.
+  await approvers.hover();
+  await page.mouse.wheel(0, 200);
+  await expect(approvers).toHaveValue('3');
+  await dialog(page).getByLabel('Files that go to a lower classification need approval').uncheck();
+  await dialog(page).getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByText('no longer need approval')).toBeVisible();
+  await dialog(page).last().getByRole('button', { name: 'Cancel' }).click();
+
+  // The same label twice: one of them would win unseen.
+  for (const n of [1, 2]) {
+    await dialog(page).getByRole('button', { name: 'Add label' }).click();
+    await expect(dialog(page).getByLabel(`Name or ID of label ${n}`)).toBeFocused();
+    await page.keyboard.type('Board only');
+    await dialog(page).getByLabel(`Marking of label ${n}`).selectOption({ index: n });
+  }
+  await dialog(page).getByRole('button', { name: 'Save' }).click();
+  await expect(dialog(page).getByText('"Board only" is listed twice.')).toBeVisible();
+  await dialog(page).getByRole('button', { name: 'Remove label Board only' }).last().click();
+  await expect(dialog(page).getByRole('button', { name: 'Add label' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByText('Close without saving?')).toBeVisible();
+});
+
 test('the one-way policy stays one-way', async ({ page }) => {
   await page.getByRole('button', { name: 'Edit one-way-low-to-high' }).click();
   await expect(dialog(page).getByLabel('To a system with a lower classification')).toBeDisabled();
   await expect(
-    dialog(page).getByLabel('Administrators may release files that failed a check')
+    dialog(page).getByLabel('Administrators may release files against this policy')
   ).toBeDisabled();
 });

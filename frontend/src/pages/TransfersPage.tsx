@@ -1958,24 +1958,29 @@ function DirectionalTransferTab({
           <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
             {policies.map((policy) => {
               const isSelected = policyName === policy.name;
+              const srcLabel = policy.source_domain || 'Source';
+              const dstLabel = policy.target_domain || 'Target';
+              const ways = [
+                policy.allow_low_to_high && 'higher',
+                policy.allow_lateral && 'same',
+                policy.allow_high_to_low && 'lower',
+              ].filter((way) => way !== false);
               const isOneWay = policy.allow_low_to_high && !policy.allow_high_to_low;
-              const srcLabel = policy.source_domain || 'SOURCE';
-              const dstLabel = policy.target_domain || 'TARGET';
-              const flowLabel = isOneWay
-                ? `${srcLabel} → ${dstLabel} · One-way`
-                : policy.allow_low_to_high && policy.allow_high_to_low
-                  ? `${srcLabel} ⇄ ${dstLabel} · Bi-directional`
-                  : policy.allow_lateral
-                    ? `${srcLabel} ↔ ${dstLabel} · Lateral`
-                    : `${srcLabel} × ${dstLabel} · Restricted`;
 
               const controls: string[] = [];
-              if (policy.require_human_approval_high_to_low) controls.push('High→Low approval');
-              if (policy.require_human_approval_low_to_high) controls.push('Low→High approval');
+              if (policy.allow_high_to_low && policy.require_human_approval_high_to_low)
+                controls.push('Approval to go lower');
+              if (policy.allow_low_to_high && policy.require_human_approval_low_to_high)
+                controls.push('Approval to go higher');
               if (policy.required_approvals > 1) controls.push(`${policy.required_approvals} approvers`);
-              if (policy.require_cdr_before_release) controls.push('Deep CDR');
-              if (policy.require_dlp_clean) controls.push('Proactive DLP');
-              if (!policy.allow_high_to_low) controls.push('Blocks High→Low');
+              if (policy.require_cdr_before_release) controls.push('Cleaned');
+              if (policy.require_dlp_clean) controls.push('No sensitive data');
+              const missing: string[] = [];
+              if (policy.allow_high_to_low && !policy.require_human_approval_high_to_low)
+                missing.push('goes lower without approval');
+              if (!policy.require_cdr_before_release) missing.push('not cleaned');
+              if (!policy.require_dlp_clean) missing.push('sensitive data is not held');
+              if (!policy.enforce_content_marking_match) missing.push('markings are not checked');
 
               return (
                 <div
@@ -1986,7 +1991,7 @@ function DirectionalTransferTab({
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-baseline justify-between gap-2">
-                      <div className="font-mono text-xs font-semibold text-[var(--color-ink)]">
+                      <div className="min-w-0 break-words font-mono text-xs font-semibold text-[var(--color-ink)]">
                         {policy.name}
                       </div>
                       {policy.is_builtin && (
@@ -2001,7 +2006,8 @@ function DirectionalTransferTab({
                         isOneWay ? 'text-[var(--color-teal)]' : 'text-[var(--verdict-suspicious)]'
                       }`}
                     >
-                      {flowLabel}
+                      {srcLabel} → {dstLabel} ·{' '}
+                      {ways.length === 0 ? 'Nothing may go' : `To ${ways.join(', ')} classification`}
                     </div>
 
                     {policy.description && (
@@ -2010,17 +2016,22 @@ function DirectionalTransferTab({
                       </p>
                     )}
 
+                    <div className="text-[11px] text-[var(--color-muted)]">
+                      Highest destination: {policy.max_target_classification || 'no limit'}
+                    </div>
                     {controls.length > 0 && (
-                      <div className="text-[11px] text-[var(--color-muted)] pt-0.5">
+                      <div className="text-[11px] text-[var(--color-muted)]">
                         {controls.join(' · ')}
+                      </div>
+                    )}
+                    {missing.length > 0 && (
+                      <div className="text-[11px] text-[var(--verdict-critical)]">
+                        Weak: {missing.join(', ')}
                       </div>
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--color-rule)]">
-                    <span className="text-[11px] font-mono text-[var(--color-muted)]">
-                      Max target: {policy.max_target_classification || 'Unbounded'}
-                    </span>
+                  <div className="flex items-center justify-end gap-2 pt-2.5 border-t border-[var(--color-rule)]">
                     <div className="flex items-center gap-1.5 shrink-0">
                       {isAdmin && (
                         <>

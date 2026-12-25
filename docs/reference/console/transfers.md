@@ -85,10 +85,10 @@ Selection: clicking a row (or pressing Enter/Space on it) selects it. If nothing
 
 1. **Directional policies** panel: header with **Refresh**; a grid of policy cards (three per row from the `md` breakpoint). Built-in policies are listed first (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`), then custom policies by name. Each card shows:
    - Policy name, and `Built-in` for built-ins.
-   - A flow line: `"<source> → <target> · One-way"` (low-to-high allowed, high-to-low not), `"<source> ⇄ <target> · Bi-directional"` (both allowed), `"<source> ↔ <target> · Lateral"` (lateral only), or `"<source> × <target> · Restricted"`. Missing domains show as `SOURCE` / `TARGET`.
+   - A flow line: `<source> → <target> · To higher, same, lower classification`, with the directions that the policy allows, or `Nothing may go`.
    - Description.
-   - Control tags (any that apply): `High→Low approval`, `Low→High approval`, `Deep CDR`, `Proactive DLP`, `Blocks High→Low`.
-   - Footer: `Max target: <max_target_classification>` (or `Unbounded` when empty) and a **Use policy** button (reads **Selected** for the policy currently chosen in the form). The selected card has a tinted background.
+   - What it asks for, if anything: `Approval to go lower`, `Approval to go higher`, `<n> approvers`, `Cleaned`, `No sensitive data`.
+   - `Highest destination: <max_target_classification>` (or `no limit`), a **Weak:** line for what the policy leaves out, and a **Use policy** button (reads **Selected** for the policy currently chosen in the form). The selected card has a tinted background.
 2. Two-column split:
    - Left (7/12): **Submit transfer** form, subtitle "Evaluates directional policy and Gatekeeper rules with optional idempotency key."
    - Right (5/12): **Transfer outcome** panel.
@@ -97,9 +97,9 @@ Administrators see **New policy** in the header, and **Edit** and **Reset** (bui
 
 | Part of the form | Settings (field of the API) |
 | :--- | :--- |
-| Name and description | Name (only when it is made; it starts as a copy of another policy), description, **From** and **To**, which the transfer form suggests |
+| Name and description | Name (only when it is made; it starts as a copy of another policy), description, **Source domain** and **Target domain**, which the transfer form suggests |
 | **Which way files may go** | Higher, lower, same classification (`allow_low_to_high`, `allow_high_to_low`, `allow_lateral`), and the highest classification of the destination (`max_target_classification`) |
-| **Approval** | Whether files that go down or up need approval, how many people have to approve (`required_approvals`, 1 to 10), and whether administrators may release files that failed a check (`allow_urgent_override`) |
+| **Approval** | Whether files that go down or up need approval, how many people have to approve (`required_approvals`, 1 to 10), and **Administrators may release files against this policy** (`allow_urgent_override`) |
 | **What has to be true of a file** | It was cleaned (`require_cdr_before_release`), has no sensitive data (`require_dlp_clean`), and is not marked too high (`enforce_content_marking_match`) |
 | **What holds a file for review** | Words and phrases (`dirty_words`), caveats (`blocked_caveats`), and files that Purview encrypted (`rms_encrypted_policy`) |
 | **Purview sensitivity labels** | Which marking a label stands for, by name or ID (`mip_label_map`) |

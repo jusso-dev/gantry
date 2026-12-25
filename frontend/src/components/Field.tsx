@@ -5,16 +5,19 @@ import type { ReactElement, ReactNode } from 'react';
 export function Field({
   label,
   hint,
+  error,
   compact = false,
   className,
   children,
 }: {
   label: ReactNode;
   hint?: ReactNode;
+  /** What is wrong with the value. */
+  error?: string;
   /** A smaller label, for forms with many fields. */
   compact?: boolean;
   className?: string;
-  children: ReactElement<{ id?: string; 'aria-describedby'?: string }>;
+  children: ReactElement<{ id?: string; 'aria-describedby'?: string; 'aria-invalid'?: boolean }>;
 }) {
   const id = useId();
   const hintId = `${id}-hint`;
@@ -26,8 +29,17 @@ export function Field({
       >
         {label}
       </label>
-      {cloneElement(children, { id, ...(hint ? { 'aria-describedby': hintId } : {}) })}
-      {hint && (
+      {cloneElement(children, {
+        id,
+        ...(hint || error ? { 'aria-describedby': hintId } : {}),
+        ...(error ? { 'aria-invalid': true } : {}),
+      })}
+      {error && (
+        <p id={hintId} role="alert" className="mt-1 text-[11px] text-[var(--verdict-critical)]">
+          {error}
+        </p>
+      )}
+      {hint && !error && (
         <p id={hintId} className="mt-1 text-[11px] text-[var(--color-muted)]">
           {hint}
         </p>
@@ -81,5 +93,31 @@ export function CheckField({
         )}
       </div>
     </div>
+  );
+}
+
+/** A part of a long form, below a line. */
+export function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <fieldset className="border-t border-[var(--color-rule)] pt-4">
+      <legend className="float-left w-full mb-3 text-xs font-semibold text-[var(--color-ink)]">
+        {title}
+      </legend>
+      <div className="clear-both space-y-3">{children}</div>
+    </fieldset>
+  );
+}
+
+/** Why a form was not saved, if that is about no single field. */
+export function FormError({ children }: { children: string | null }) {
+  if (!children) return null;
+  return (
+    <p
+      role="alert"
+      ref={(shown) => shown?.scrollIntoView({ block: 'nearest' })}
+      className="rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2 text-xs text-[var(--verdict-critical)]"
+    >
+      {children}
+    </p>
   );
 }

@@ -31,6 +31,8 @@ export function NumberInput({
         const number = Number(e.target.value);
         if (e.target.value !== '' && number >= min && number <= max) onChange(number);
       }}
+      // Else scrolling the page would change the number under the pointer.
+      onWheel={(e) => e.currentTarget.blur()}
       onBlur={(e) => {
         const number = Number(e.target.value);
         if (e.target.value !== '' && Number.isFinite(number)) {
