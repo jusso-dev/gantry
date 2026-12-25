@@ -3,7 +3,7 @@
 //! An assistant reads everything that a file holds, also what the file hides from people. So this puts
 //! the text together from what is shown, says what it left out, and says when it cannot be sure.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 use gantry_identify::{identify_bytes_with_name, open_zip_validated};
@@ -388,7 +388,9 @@ impl SafeText {
                 .unwrap_or_default();
             let mut styles = styles;
             styles.slide = size_of_slides(&show);
-            let mut behind: Vec<String> = Vec::new();
+            // The layouts and masters by name: how light they are, what is behind them, and their text.
+            let mut behind: BTreeMap<String, (Option<f32>, Option<String>, String)> =
+                BTreeMap::new();
             let mut number = 0;
             let mut unlisted = names(&zip, "ppt/slides/", ".xml");
             for id in slides_of(&show) {
@@ -396,15 +398,20 @@ impl SafeText {
                 let path = relations.get(&id).cloned();
                 unlisted.retain(|name| Some(name) != path.as_ref());
                 // What a slide has from its layout, and that from its master.
-                let layouts = self.behind(&mut zip, path.as_deref(), "slideLayouts/", &mut left);
-                let master = self.behind(&mut zip, layouts.as_deref(), "slideMasters/", &mut left);
+                let mut next = self.behind(&mut zip, path.as_deref(), "slideLayouts/", &mut left);
                 styles.ground = None;
-                for name in [&layouts, &master].into_iter().flatten() {
-                    let part = part_of(&mut zip, name, &mut left).unwrap_or_default();
-                    styles.ground = styles.ground.or_else(|| ground_of(&part));
-                    if !behind.contains(name) {
-                        behind.push(name.clone());
+                while let Some(name) = next {
+                    if !behind.contains_key(&name) {
+                        let part = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                        let master = self.behind(&mut zip, Some(&name), "slideMasters/", &mut left);
+                        // A master has layouts, and none behind it.
+                        let master = master.filter(|_| name.contains("slideLayouts/"));
+                        let text = without_placeholders(&part);
+                        behind.insert(name.clone(), (ground_of(&part), master, text));
                     }
+                    let (ground, master, _) = &behind[&name];
+                    styles.ground = styles.ground.or(*ground);
+                    next = master.clone();
                 }
                 let slide = path.and_then(|path| part_of(&mut zip, &path, &mut left));
                 let Some(slide) = slide else {
@@ -417,9 +424,8 @@ impl SafeText {
                     self.show(&format!("Slide {number}:"), &slide, &styles);
                 }
             }
-            for name in behind {
-                let part = part_of(&mut zip, &name, &mut left).unwrap_or_default();
-                self.show("On several slides:", &without_placeholders(&part), &styles);
+            for (_, _, text) in behind.into_values() {
+                self.show("On several slides:", &text, &styles);
             }
             for name in names(&zip, "ppt/diagrams/data", ".xml") {
                 let diagram = part_of(&mut zip, &name, &mut left).unwrap_or_default();

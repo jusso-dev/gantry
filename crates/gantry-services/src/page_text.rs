@@ -16,6 +16,9 @@ use crate::visible_text::{
 /// How far up a selector looks, and an end tag for its start.
 const FARTHEST: usize = 400;
 const MOST_RULES: usize = 20_000;
+const MOST_CLASSES: usize = 100;
+/// How often rules and elements are compared.
+const MOST_COMPARISONS: usize = 20_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fate {
@@ -326,10 +329,15 @@ impl Walk<'_> {
         self.end_before(&name);
         let value = |name: &str| decoded(attribute(tag, name).unwrap_or_default());
         let classes = value("class").to_ascii_lowercase();
+        let around = self.top();
         let mut frame = Frame {
             name: name.clone(),
             id: value("id").to_ascii_lowercase(),
-            classes: classes.split_whitespace().map(str::to_string).collect(),
+            classes: classes
+                .split_whitespace()
+                .take(MOST_CLASSES)
+                .map(str::to_string)
+                .collect(),
             attributes: match self.sheet.has_attributes {
                 true => tag
                     .attrs
@@ -341,8 +349,17 @@ impl Walk<'_> {
                     .collect(),
                 false => Vec::new(),
             },
-            ..self.top().clone()
+            is_gone: around.is_gone,
+            is_invisible: around.is_invisible,
+            opacity: around.opacity,
+            colour: around.colour,
+            colour_opacity: around.colour_opacity,
+            ground: around.ground,
+            size: around.size,
+            is_preformatted: around.is_preformatted,
+            is_closed: around.is_closed,
         };
+        self.out.is_unsure |= classes.split_whitespace().count() > MOST_CLASSES;
         // The summary is the part of a closed box that is shown.
         frame.is_closed &= name != "summary";
         frame.is_preformatted |= matches!(name.as_str(), "pre" | "textarea" | "listing");
@@ -393,7 +410,8 @@ impl Walk<'_> {
                 style.add(&format!("{name}:{setting}"));
             }
         }
-        style.add_all(&self.sheet.style_for(&frame, &self.frames));
+        let rules = self.sheet.style_for(&frame, &self.frames);
+        style.add_all(&rules);
         style.add(&value("style"));
         self.apply(&style, &mut frame);
 
@@ -732,6 +750,7 @@ struct StyleSheet {
     /// By the ID, a class, or the kind of the element that they are for.
     rules: HashMap<String, Vec<RuleOf>>,
     count: usize,
+    comparisons: usize,
     has_attributes: bool,
     is_unsure: bool,
     has_added_text: bool,
@@ -865,7 +884,7 @@ impl StyleSheet {
     }
 
     /// What the rules say about an element in `around`.
-    fn style_for(&self, frame: &Frame, around: &[Frame]) -> Style {
+    fn style_for(&mut self, frame: &Frame, around: &[Frame]) -> Style {
         let mut style = Style::default();
         if self.rules.is_empty() {
             return style;
@@ -879,9 +898,23 @@ impl StyleSheet {
             keys.push(format!("#{}", frame.id));
         }
         let rules = keys.iter().filter_map(|key| self.rules.get(key)).flatten();
-        let mut fitting: Vec<&RuleOf> = rules
-            .filter(|rule| is_fitting(&rule.selector, frame, around))
-            .collect();
+        let depth = around.len().min(FARTHEST);
+        let mut fitting: Vec<&RuleOf> = Vec::new();
+        for rule in rules {
+            self.comparisons += if rule.selector.len() > 1 {
+                1 + depth
+            } else {
+                1
+            };
+            if self.comparisons > MOST_COMPARISONS {
+                self.is_unsure = true;
+                break;
+            }
+            if is_fitting(&rule.selector, frame, around) {
+                self.comparisons += SETTINGS.len();
+                fitting.push(rule);
+            }
+        }
         fitting.sort_by_key(|rule| rule.weight);
         for rule in fitting {
             style.add_all(&rule.style);

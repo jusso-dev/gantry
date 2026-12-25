@@ -14,6 +14,8 @@ use crate::xml_text::decode_xml_part;
 
 /// Cells that are read at most, from all sheets.
 const MOST_CELLS: usize = 1_000_000;
+/// Columns that a sheet can have.
+const COLUMNS: usize = 16_384;
 
 #[derive(Debug, Default)]
 pub(crate) struct Workbook {
@@ -396,7 +398,7 @@ impl Reading<'_> {
         let is_flat = |e: &BytesStart, name| {
             value_of(e, name).is_some_and(|v| v.parse::<f32>().is_ok_and(|size| size < 0.5))
         };
-        let mut hidden_columns = Vec::new();
+        let mut hidden_columns = vec![false; COLUMNS];
         let mut is_row_hidden = false;
         let mut cell: Option<(Cell, String, Style)> = None;
         let mut value: Option<String> = None;
@@ -412,7 +414,8 @@ impl Reading<'_> {
                     if is_set(&e, "hidden") || is_flat(&e, "width") {
                         let number = |name| value_of(&e, name)?.parse::<usize>().ok();
                         let (min, max) = (number("min").unwrap_or(1), number("max").unwrap_or(1));
-                        hidden_columns.push(min.saturating_sub(1)..max);
+                        let from = min.saturating_sub(1).min(COLUMNS);
+                        hidden_columns[from..max.clamp(from, COLUMNS)].fill(true);
                     }
                 }
                 Ok(Event::Start(e)) => match e.local_name().as_ref() {
@@ -437,7 +440,8 @@ impl Reading<'_> {
                             .copied()
                             .unwrap_or_default();
                         let column = column.unwrap_or(next);
-                        let is_column_hidden = hidden_columns.iter().any(|c| c.contains(&column));
+                        let is_column_hidden =
+                            hidden_columns.get(column).is_some_and(|hidden| *hidden);
                         if sheet.is_hidden || is_row_hidden || is_column_hidden {
                             style.look = Look::hidden();
                         }
@@ -476,8 +480,7 @@ impl Reading<'_> {
                     }
                 }
                 Ok(Event::Eof) => {
-                    hide_merged(sheet, &numbers, &merged);
-                    return true;
+                    return hide_merged(sheet, &numbers, &merged);
                 }
                 Err(_) => return false,
                 Ok(event) => {
@@ -546,27 +549,33 @@ fn range_of(range: &str) -> Option<[usize; 4]> {
     Some([row(from)?, row(to)?, column_of(from)?, column_of(to)?])
 }
 
-/// Of cells that were merged, only the first one is shown.
-fn hide_merged(sheet: &mut Sheet, numbers: &[usize], merged: &[[usize; 4]]) {
-    if merged.is_empty() {
-        return;
-    }
-    for (row, number) in sheet.rows.iter_mut().zip(numbers) {
-        let here = merged
-            .iter()
-            .filter(|[top, bottom, ..]| (top..=bottom).contains(&number));
-        for [top, _, left, right] in here {
+/// Of cells that were merged, only the first one is shown. `false` if there are too many to look at.
+fn hide_merged(sheet: &mut Sheet, numbers: &[usize], merged: &[[usize; 4]]) -> bool {
+    const MOST_COMPARISONS: usize = 20_000_000;
+    let mut comparisons = 0;
+    for &[top, bottom, left, right] in merged {
+        // Rows come in their order.
+        let from = numbers.partition_point(|number| *number < top);
+        for (row, number) in sheet.rows.iter_mut().zip(numbers).skip(from) {
+            if *number > bottom {
+                break;
+            }
+            comparisons += 1 + row.len();
+            if comparisons > MOST_COMPARISONS {
+                return false;
+            }
             for cell in row
                 .iter_mut()
-                .filter(|cell| (left..=right).contains(&&cell.column))
+                .filter(|cell| (left..=right).contains(&cell.column))
             {
-                if (number, cell.column) != (top, *left) {
+                if (*number, cell.column) != (top, left) {
                     let shown = std::mem::take(&mut cell.shown);
                     cell.hidden.push_str(&shown);
                 }
             }
         }
     }
+    true
 }
 
 /// A number as Excel writes it, if that says more than the number does.

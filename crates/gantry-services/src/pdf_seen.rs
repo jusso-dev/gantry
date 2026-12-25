@@ -17,6 +17,12 @@ use crate::pdf_text::{page_box, plain_content, Reader};
 const DEEPEST: usize = 8;
 /// How often boxes and letters on a page are compared. Drawings can have very many boxes.
 const MOST_COMPARISONS: usize = 100_000_000;
+/// Areas in areas that are drawn on. Each is let go of within the one before it.
+const MOST_CLIPS: usize = 64;
+/// Instructions in the whole file. Pages can draw the same form again and again.
+const MOST_INSTRUCTIONS: usize = 5_000_000;
+/// To begin with a form takes as long as many instructions.
+const START_OF_A_FORM: usize = 250;
 /// Pieces of text on a page.
 const MOST_PIECES: usize = 200_000;
 
@@ -105,6 +111,10 @@ impl Shape {
         }
     }
 
+    fn is_same_box(&self, other: &Self) -> bool {
+        self.rule == Rule::Box && other.rule == Rule::Box && self.edges == other.edges
+    }
+
     fn corners(&self) -> usize {
         1 + self.outlines.iter().map(Vec::len).sum::<usize>()
     }
@@ -152,6 +162,13 @@ fn is_box(points: &[(f32, f32)], edges: Edges) -> bool {
 struct Clip {
     shape: Shape,
     outer: Option<Rc<Clip>>,
+    /// What it takes to look at all of them, and how many there are.
+    corners: usize,
+    depth: usize,
+}
+
+fn corners_of(clip: &Option<Rc<Clip>>) -> usize {
+    clip.as_ref().map_or(0, |clip| clip.corners)
 }
 
 fn is_drawn(clip: &Option<Rc<Clip>>, at: (f32, f32)) -> bool {
@@ -371,7 +388,39 @@ impl State<'_> {
     /// Draw only inside of `shape` from now on.
     fn cut(&mut self, shape: Shape) {
         let outer = self.clip.take();
-        self.clip = Some(Rc::new(Clip { shape, outer }));
+        // Most clips are the page, again and again.
+        if outer
+            .as_ref()
+            .is_some_and(|outer| outer.shape.is_same_box(&shape))
+        {
+            self.clip = outer;
+            return;
+        }
+        let depth = 1 + outer.as_ref().map_or(0, |outer| outer.depth);
+        if depth > MOST_CLIPS {
+            // One box in place of all of them, which is somewhat more than is drawn on.
+            let mut edges = shape.edges;
+            let mut next = outer.as_deref();
+            while let Some(clip) = next {
+                edges = common(edges, clip.shape.edges);
+                next = clip.outer.as_deref();
+            }
+            let shape = Shape::of_box(edges);
+            self.clip = Some(Rc::new(Clip {
+                corners: shape.corners(),
+                shape,
+                outer: None,
+                depth: 1,
+            }));
+            return;
+        }
+        let corners = shape.corners() + corners_of(&outer);
+        self.clip = Some(Rc::new(Clip {
+            shape,
+            outer,
+            corners,
+            depth,
+        }));
     }
 }
 
@@ -525,7 +574,11 @@ impl Page {
             if piece.fate != Fate::Seen || is_far[0] > is_far[2] || is_far[1] > is_far[3] {
                 continue;
             }
-            self.comparisons += shape.corners() * POINTS.len();
+            self.comparisons += (shape.corners() + corners_of(&state.clip)) * POINTS.len();
+            if self.comparisons > MOST_COMPARISONS {
+                self.is_cut = true;
+                return;
+            }
             for (number, point) in piece.points().into_iter().enumerate() {
                 if shape.has(point) && is_drawn(&state.clip, point) {
                     piece.covered |= 1 << number;
@@ -544,7 +597,7 @@ impl Page {
 
     /// Some text that starts at the origin of `matrix` and is `width` long.
     fn write(&mut self, text: String, matrix: Matrix, width: f32, place: Place, state: &State) {
-        self.comparisons += self.painted.len();
+        self.comparisons += self.painted.len() + corners_of(&state.clip) * POINTS.len();
         if self.pieces.len() >= MOST_PIECES || self.comparisons > MOST_COMPARISONS {
             self.is_cut = true;
             return;
@@ -576,11 +629,18 @@ impl Page {
         };
         let points = piece.points();
         let middle = points[7];
-        let behind = self.painted.iter().rev();
-        let mut behind = behind.filter(|p| p.shape.has(middle) && is_drawn(&p.clip, middle));
-        let ground = behind
-            .next()
-            .map_or(Some([1.0; 3]), |painted| painted.colour);
+        let mut ground = Some([1.0; 3]);
+        for behind in self.painted.iter().rev() {
+            self.comparisons += behind.shape.corners() + corners_of(&behind.clip);
+            if behind.shape.has(middle) && is_drawn(&behind.clip, middle) {
+                ground = behind.colour;
+                break;
+            }
+            if self.comparisons > MOST_COMPARISONS {
+                self.is_cut = true;
+                return;
+            }
+        }
         let is_filled = matches!(state.mode, 0 | 2 | 4 | 6);
         let is_outlined = matches!(state.mode, 1 | 2 | 5 | 6);
         let filled = contrast(state.fill, ground) * state.opacity * state.group_opacity;
@@ -732,6 +792,7 @@ struct Letter {
 /// What is the same for the whole file.
 struct Known {
     widths: HashMap<*const Dictionary, Widths>,
+    instructions: usize,
     hidden_layers: HashSet<ObjectId>,
 }
 
@@ -817,6 +878,7 @@ impl<'a> Reader<'a> {
         let mut has_other_text = false;
         let mut known = Known {
             widths: HashMap::new(),
+            instructions: 0,
             hidden_layers: self.hidden_layers(),
         };
         let mut drawn = Vec::new();
@@ -1146,7 +1208,8 @@ impl<'a> Reader<'a> {
             self.incomplete = true;
             return;
         };
-        if depth > DEEPEST || self.budget == 0 {
+        known.instructions += content.operations.len() + START_OF_A_FORM;
+        if depth > DEEPEST || self.budget == 0 || known.instructions > MOST_INSTRUCTIONS {
             page.is_cut = true;
             return;
         }
