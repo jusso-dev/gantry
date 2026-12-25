@@ -6,6 +6,7 @@ import type { AvEngineSummaryItem, AvHealthResponse, ServiceSpec, ServiceStage }
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/Modal';
+import { Field } from '../components/Field';
 
 const STAGE_ORDER: ServiceStage[] = ['FILTER', 'EXTRACT', 'CORE', 'SECONDARY', 'POST'];
 
@@ -513,10 +514,7 @@ export function ServicesPage() {
         }
       >
         <div className="space-y-3.5 text-xs">
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Timeout (seconds)
-            </label>
+          <Field label="Timeout (seconds)">
             <input
               type="number"
               min={5}
@@ -525,33 +523,24 @@ export function ServicesPage() {
               onChange={(e) => setTimeoutVal(Number(e.target.value) || 60)}
               className="g-input tabular-nums"
             />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Accepts Regex
-            </label>
+          </Field>
+          <Field label="Accepts Regex">
             <input
               type="text"
               value={acceptsVal}
               onChange={(e) => setAcceptsVal(e.target.value)}
               className="g-input font-mono"
             />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Rejects Regex
-            </label>
+          </Field>
+          <Field label="Rejects Regex">
             <input
               type="text"
               value={rejectsVal}
               onChange={(e) => setRejectsVal(e.target.value)}
               className="g-input font-mono"
             />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Service Config JSON
-            </label>
+          </Field>
+          <Field label="Service Config JSON">
             <textarea
               rows={8}
               value={configJson}
@@ -559,7 +548,7 @@ export function ServicesPage() {
               spellCheck={false}
               className="g-textarea font-mono text-[11px] leading-5"
             />
-          </div>
+          </Field>
         </div>
       </Modal>
     </div>

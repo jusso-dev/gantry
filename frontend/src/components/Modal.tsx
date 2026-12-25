@@ -8,17 +8,30 @@ function focusableIn(dialog: HTMLElement): HTMLElement[] {
   return [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.checkVisibility());
 }
 
+/** The dialogs that are open, the topmost last. Only that one listens to the keyboard. */
+const openDialogs: HTMLElement[] = [];
+
 /**
- * Keeps keyboard focus in an open dialog, and returns it to where it was afterwards. Put the ref on
- * the dialog. It starts at the element with `data-first-focus`, else at the first field, else at the
- * dialog itself, so that a screen reader reads its title.
+ * Closes a dialog with Escape, keeps the page behind it from scrolling, keeps keyboard focus in it,
+ * and returns the focus to where it was afterwards. Put the ref on the dialog.
+ *
+ * Focus starts at the element with `data-first-focus`, else at the first field, else at the dialog
+ * itself, so that a screen reader reads its title.
  */
-function useDialogFocus(open: boolean) {
+function useDialog(open: boolean, onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  useEffect(() => {
+    close.current = onClose;
+  });
+
   useEffect(() => {
     const dialog = ref.current;
     if (!open || !dialog) return;
     const before = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    openDialogs.push(dialog);
     const first =
       dialog.querySelector<HTMLElement>('[data-first-focus]') ??
       dialog.querySelector<HTMLElement>(
@@ -28,14 +41,22 @@ function useDialogFocus(open: boolean) {
     first.focus({ preventScroll: true });
 
     const onKey = (e: KeyboardEvent) => {
+      if (openDialogs[openDialogs.length - 1] !== dialog) return;
+      if (e.key === 'Escape') {
+        // Else the dialog below would be the topmost by the time it hears of the same key.
+        e.stopImmediatePropagation();
+        close.current();
+      }
       if (e.key !== 'Tab') return;
       const items = focusableIn(dialog);
-      const current = document.activeElement;
-      const [start, end] = [items[0], items[items.length - 1]];
-      const isOutside = !dialog.contains(current) || current === dialog;
       if (items.length === 0) {
         e.preventDefault();
-      } else if (e.shiftKey ? current === start || isOutside : current === end || !dialog.contains(current)) {
+        return;
+      }
+      const [start, end] = [items[0], items[items.length - 1]];
+      const current = document.activeElement;
+      const isLeaving = e.shiftKey ? current === start || current === dialog : current === end;
+      if (isLeaving || !dialog.contains(current)) {
         e.preventDefault();
         (e.shiftKey ? end : start).focus();
       }
@@ -43,26 +64,12 @@ function useDialogFocus(open: boolean) {
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
+      openDialogs.splice(openDialogs.indexOf(dialog), 1);
+      document.body.style.overflow = overflow;
       if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
     };
   }, [open]);
   return ref;
-}
-
-function useDialogEffects(open: boolean, onClose: () => void) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open, onClose]);
 }
 
 export function Modal({
@@ -83,8 +90,7 @@ export function Modal({
   footer?: React.ReactNode;
 }) {
   const titleId = useId();
-  useDialogEffects(open, onClose);
-  const dialogRef = useDialogFocus(open);
+  const dialogRef = useDialog(open, onClose);
 
   if (!open) return null;
 
@@ -216,8 +222,7 @@ export function SlideOver({
   children: React.ReactNode;
 }) {
   const titleId = useId();
-  useDialogEffects(open, onClose);
-  const dialogRef = useDialogFocus(open);
+  const dialogRef = useDialog(open, onClose);
 
   if (!open) return null;
 

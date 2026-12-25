@@ -653,7 +653,7 @@ export function DocsPage() {
                 <li key={s.id}>
                   <a
                     href={`#${s.id}`}
-                    className="block text-xs text-[var(--color-muted)] hover:text-[var(--color-ink)] transition-colors leading-snug"
+                    className="block text-xs text-[var(--color-muted)] py-1 hover:text-[var(--color-ink)] transition-colors leading-snug"
                   >
                     {s.heading}
                   </a>

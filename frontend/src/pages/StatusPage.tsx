@@ -29,6 +29,7 @@ import { useToast } from '../context/ToastContext';
 import { AuditLog } from '../components/AuditLog';
 import { CopyButton } from '../components/CopyButton';
 import { ConfirmModal, Modal } from '../components/Modal';
+import { Field } from '../components/Field';
 
 type SyslogProtocol = 'udp' | 'tcp' | 'tls';
 
@@ -1472,10 +1473,14 @@ export function StatusPage() {
         <form id="add-sink-form" onSubmit={(e) => void handleAddSink(e)} className="space-y-4">
           {/* Sink Type Grid */}
           <div>
-            <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
+            <div id="sink-type" className="text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
               Sink Type
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            </div>
+            <div
+              role="group"
+              aria-labelledby="sink-type"
+              className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+            >
               {SINK_TYPE_OPTIONS.map((opt) => {
                 const selected = sinkKind === opt.value;
                 return (
@@ -1504,10 +1509,7 @@ export function StatusPage() {
           </div>
 
           {/* Sink Name */}
-          <div>
-            <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-              Display Name
-            </label>
+          <Field label="Display Name">
             <input
               type="text"
               required
@@ -1528,15 +1530,12 @@ export function StatusPage() {
               }
               className="g-input"
             />
-          </div>
+          </Field>
 
           {/* Kind-Specific Target Fields */}
           {sinkKind === 'cef_syslog' ? (
             <div className="grid grid-cols-12 gap-2.5">
-              <div className="col-span-3">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                  Protocol
-                </label>
+              <Field label="Protocol" className="col-span-3">
                 <select
                   value={syslogProto}
                   onChange={(e) => {
@@ -1552,11 +1551,8 @@ export function StatusPage() {
                   <option value="tcp">TCP</option>
                   <option value="udp">UDP</option>
                 </select>
-              </div>
-              <div className="col-span-6">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                  Syslog Host / IP
-                </label>
+              </Field>
+              <Field label="Syslog Host / IP" className="col-span-6">
                 <input
                   type="text"
                   required
@@ -1565,11 +1561,8 @@ export function StatusPage() {
                   placeholder="10.0.10.25"
                   className="g-input font-mono"
                 />
-              </div>
-              <div className="col-span-3">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                  Port
-                </label>
+              </Field>
+              <Field label="Port" className="col-span-3">
                 <input
                   type="number"
                   min={1}
@@ -1579,13 +1572,14 @@ export function StatusPage() {
                   onChange={(e) => setSyslogPort(Number(e.target.value) || SYSLOG_PORTS[syslogProto])}
                   className="g-input tabular-nums"
                 />
-              </div>
+              </Field>
               {syslogProto === 'tls' ? (
                 <>
-                  <div className="col-span-12">
-                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                      CA Certificate (PEM)
-                    </label>
+                  <Field
+                    label="CA Certificate (PEM)"
+                    className="col-span-12"
+                    hint="The authority that issued the certificate of your syslog server. Gantry sends nothing to a server that it cannot verify with it."
+                  >
                     <textarea
                       required
                       rows={4}
@@ -1593,18 +1587,10 @@ export function StatusPage() {
                       onChange={(e) => setSyslogCa(e.target.value)}
                       placeholder="-----BEGIN CERTIFICATE-----"
                       spellCheck={false}
-                      aria-describedby="sink-ca-help"
                       className="g-input h-auto! py-2! font-mono text-[11px]"
                     />
-                    <p id="sink-ca-help" className="mt-0.5 text-[11px] text-[var(--color-muted)]">
-                      The authority that issued the certificate of your syslog server. Gantry sends
-                      nothing to a server that it cannot verify with it.
-                    </p>
-                  </div>
-                  <div className="col-span-12">
-                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                      Name in the Certificate (optional)
-                    </label>
+                  </Field>
+                  <Field label="Name in the Certificate (optional)" className="col-span-12">
                     <input
                       type="text"
                       value={syslogServerName}
@@ -1612,7 +1598,7 @@ export function StatusPage() {
                       placeholder="Only if it differs from the host above"
                       className="g-input font-mono"
                     />
-                  </div>
+                  </Field>
                 </>
               ) : (
                 <p className="col-span-12 text-[11px] text-[var(--verdict-suspicious)]">
@@ -1623,10 +1609,7 @@ export function StatusPage() {
             </div>
           ) : sinkKind === 'mde_indicators' ? (
             <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                  MDE Geo Endpoint
-                </label>
+              <Field label="MDE Geo Endpoint">
                 <select
                   value={mdeApiUrl}
                   onChange={(e) => setMdeApiUrl(e.target.value)}
@@ -1638,12 +1621,9 @@ export function StatusPage() {
                     </option>
                   ))}
                 </select>
-              </div>
+              </Field>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    Entra ID Tenant ID
-                  </label>
+                <Field label="Entra ID Tenant ID">
                   <input
                     type="text"
                     required
@@ -1652,11 +1632,8 @@ export function StatusPage() {
                     placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
                     className="g-input font-mono text-xs"
                   />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    App Registration Client ID
-                  </label>
+                </Field>
+                <Field label="App Registration Client ID">
                   <input
                     type="text"
                     required
@@ -1665,13 +1642,10 @@ export function StatusPage() {
                     placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
                     className="g-input font-mono text-xs"
                   />
-                </div>
+                </Field>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    Client Secret Env Var (recommended)
-                  </label>
+                <Field label="Client Secret Env Var (recommended)">
                   <input
                     type="text"
                     value={mdeSecretEnv}
@@ -1679,11 +1653,8 @@ export function StatusPage() {
                     placeholder="GANTRY_MDE_CLIENT_SECRET"
                     className="g-input font-mono text-xs"
                   />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    Inline Client Secret (optional)
-                  </label>
+                </Field>
+                <Field label="Inline Client Secret (optional)">
                   <input
                     type="password"
                     value={sinkSecret}
@@ -1691,13 +1662,10 @@ export function StatusPage() {
                     placeholder="Leave blank to read from env var"
                     className="g-input text-xs"
                   />
-                </div>
+                </Field>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    Indicator Action
-                  </label>
+                <Field label="Indicator Action">
                   <select
                     value={mdeAction}
                     onChange={(e) =>
@@ -1712,11 +1680,8 @@ export function StatusPage() {
                     <option value="Warn">Warn (user bypass allowed)</option>
                     <option value="Audit">Audit (log alert only)</option>
                   </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    Expiration (days)
-                  </label>
+                </Field>
+                <Field label="Expiration (days)">
                   <input
                     type="number"
                     min={1}
@@ -1725,19 +1690,14 @@ export function StatusPage() {
                     onChange={(e) => setMdeExpirationDays(Number(e.target.value) || 90)}
                     className="g-input tabular-nums text-xs"
                   />
-                </div>
+                </Field>
               </div>
             </div>
           ) : (
             <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                  {sinkKind === 'elastic_ecs'
-                    ? 'Elasticsearch URL or Local NDJSON Path'
-                    : sinkKind === 'splunk_hec'
-                    ? 'Splunk URL'
-                    : 'Target Webhook URL'}
-                </label>
+              <Field
+                label={sinkKind === 'elastic_ecs' ? 'Elasticsearch URL or Local NDJSON Path' : sinkKind === 'splunk_hec' ? 'Splunk URL' : 'Target Webhook URL'}
+              >
                 <input
                   type="text"
                   required
@@ -1754,13 +1714,10 @@ export function StatusPage() {
                   }
                   className="g-input font-mono"
                 />
-              </div>
+              </Field>
 
               {(sinkKind === 'elastic_ecs' || sinkKind === 'splunk_hec') && (
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    {sinkKind === 'splunk_hec' ? 'Index (optional)' : 'Index / Data Stream Name'}
-                  </label>
+                <Field label={sinkKind === 'splunk_hec' ? 'Index (optional)' : 'Index / Data Stream Name'}>
                   <input
                     type="text"
                     value={sinkIndex}
@@ -1770,19 +1727,12 @@ export function StatusPage() {
                     }
                     className="g-input"
                   />
-                </div>
+                </Field>
               )}
 
-              <div>
-                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                  {sinkKind === 'sentinel_webhook'
-                    ? 'Bearer Token (optional)'
-                    : sinkKind === 'splunk_hec'
-                    ? 'HEC Token'
-                    : sinkKind === 'elastic_ecs'
-                    ? 'Elastic API Key (optional)'
-                    : 'Secret Header Value (optional)'}
-                </label>
+              <Field
+                label={sinkKind === 'sentinel_webhook' ? 'Bearer Token (optional)' : sinkKind === 'splunk_hec' ? 'HEC Token' : sinkKind === 'elastic_ecs' ? 'Elastic API Key (optional)' : 'Secret Header Value (optional)'}
+              >
                 <input
                   type="password"
                   required={sinkKind === 'splunk_hec'}
@@ -1791,29 +1741,24 @@ export function StatusPage() {
                   placeholder="Stored server-side and redacted in API responses"
                   className="g-input"
                 />
-              </div>
+              </Field>
             </div>
           )}
 
           {/* Minimum Score */}
-          <div>
-            <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-              Minimum Score Threshold
-            </label>
-            <div className="flex flex-wrap items-center gap-3">
-              <input
-                type="number"
-                min={0}
-                max={10000}
-                value={sinkMinScore}
-                onChange={(e) => setSinkMinScore(Math.max(0, Number(e.target.value) || 0))}
-                className="g-input w-28! tabular-nums"
-              />
-              <span className="text-[11px] text-[var(--color-muted)]">
-                0 = all scans · 100 = suspicious and above · 500 = malicious and above
-              </span>
-            </div>
-          </div>
+          <Field
+            label="Minimum Score Threshold"
+            hint="0 = all scans · 100 = suspicious and above · 500 = malicious and above"
+          >
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              value={sinkMinScore}
+              onChange={(e) => setSinkMinScore(Math.max(0, Number(e.target.value) || 0))}
+              className="g-input w-28! tabular-nums"
+            />
+          </Field>
 
           {sinkKind !== 'mde_indicators' && (
             <div className="space-y-0.5">

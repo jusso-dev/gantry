@@ -159,6 +159,7 @@ export function SearchPage() {
               type="text"
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
+              aria-label="Query"
               placeholder='Lucene query e.g. score:>=500 AND type:executable/*'
               className="g-input pl-9! pr-9! font-mono text-xs"
             />

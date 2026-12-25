@@ -84,13 +84,13 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Delete a custom profile',
-            body: 'Click the trash icon on a custom profile. It is deleted immediately with no confirmation. Built-in profiles and `default` have no trash icon.',
+            body: 'Click the trash icon on a custom profile, then Delete profile. Built-in profiles and `default` have no trash icon.',
           },
         ],
         callout: {
           tone: 'warn',
           title: 'Things to watch',
-          body: 'Saving a new profile with an existing name overwrites it without warning. Deleting has no confirmation step. Clearing `Channel`, `DLP policy name` or `CDR policy name` keeps the previous stored value rather than clearing it.',
+          body: 'Clearing `Channel`, `DLP policy name` or `CDR policy name` keeps the previous stored value rather than clearing it.',
         },
       },
       {
@@ -248,7 +248,7 @@ export const PAGES: DocPage[] = [
             { cells: ['`Refresh`', 'Spins while loading', 'Reloads `GET /api/v4/gatekeeper/profile`. Errors are ignored and the existing list stays.'] },
             { cells: ['`New profile` (admin)', '—', 'Opens the inline editor with an empty draft.'] },
             { cells: ['Edit (pencil, admin)', 'On every card', 'Opens the editor pre-filled; name locked.'] },
-            { cells: ['Delete (trash, admin)', 'Hidden for built-ins and `default`', 'Deletes immediately (no confirmation). Toast `Deleted Gatekeeper profile "{name}"`, or the server message.'] },
+            { cells: ['Delete (trash, admin)', 'Hidden for built-ins and `default`', 'Asks first. Toast `Deleted Gatekeeper profile "{name}"`, or the server message.'] },
             { cells: ['`Use in test bench`', 'Reads `Selected in test bench` when selected', 'Sets the test bench `Profile` select. No API call.'] },
           ],
         },
@@ -462,7 +462,6 @@ export const PAGES: DocPage[] = [
         id: 'issues',
         heading: 'Known issues',
         bullets: [
-          'Profile delete has no confirmation; saving a new profile over an existing name overwrites it silently.',
           'Files over 10 MiB cannot be evaluated from the test bench because the console cannot send `run_scan=true`.',
           'The DLP tab has no controls to create or edit DLP policies.',
           'Non-admins may see MetaDefender as `Unreachable · Tier: unknown` when no cached admin probe exists.',

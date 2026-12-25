@@ -5,11 +5,14 @@ import type { ReactElement, ReactNode } from 'react';
 export function Field({
   label,
   hint,
+  compact = false,
   className,
   children,
 }: {
   label: ReactNode;
   hint?: ReactNode;
+  /** A smaller label, for forms with many fields. */
+  compact?: boolean;
   className?: string;
   children: ReactElement<{ id?: string; 'aria-describedby'?: string }>;
 }) {
@@ -17,7 +20,10 @@ export function Field({
   const hintId = `${id}-hint`;
   return (
     <div className={className}>
-      <label htmlFor={id} className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+      <label
+        htmlFor={id}
+        className={`block mb-1 font-medium text-[var(--color-ink-2)] ${compact ? 'text-[11px]' : 'text-xs'}`}
+      >
         {label}
       </label>
       {cloneElement(children, { id, ...(hint ? { 'aria-describedby': hintId } : {}) })}

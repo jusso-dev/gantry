@@ -306,9 +306,13 @@ export function DashboardPage() {
                         <VerdictBadge score={sub.max_score} compact />
                       </td>
                       <td className="px-4 py-2.5 max-w-[260px]">
-                        <div className="font-medium text-[var(--color-ink)] truncate">
+                        <Link
+                          to={`/submission/${sub.sid}`}
+                          onClick={(e) => e.stopPropagation()}
+                          className="block font-medium text-[var(--color-ink)] truncate hover:underline"
+                        >
                           {sub.params?.description || sub.files?.[0]?.name || sub.sid}
-                        </div>
+                        </Link>
                         <div className="font-mono text-[10px] text-[var(--color-muted)] truncate">
                           {sub.sid}
                         </div>

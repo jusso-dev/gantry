@@ -6,6 +6,7 @@ import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
+import { Field } from '../components/Field';
 
 export function WorkflowsPage() {
   const toast = useToast();
@@ -314,10 +315,7 @@ export function WorkflowsPage() {
         }
       >
         <div className="space-y-3.5 text-xs">
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Workflow Name
-            </label>
+          <Field label="Workflow Name">
             <input
               type="text"
               value={name}
@@ -325,11 +323,8 @@ export function WorkflowsPage() {
               placeholder="Auto-escalate Ransomware"
               className="g-input"
             />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Match Query (Lucene)
-            </label>
+          </Field>
+          <Field label="Match Query (Lucene)">
             <input
               type="text"
               value={query}
@@ -337,11 +332,8 @@ export function WorkflowsPage() {
               placeholder="score:>=800 AND yara:ransom*"
               className="g-input font-mono"
             />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Labels to Apply (comma-separated)
-            </label>
+          </Field>
+          <Field label="Labels to Apply (comma-separated)">
             <input
               type="text"
               value={labelsInput}
@@ -349,12 +341,9 @@ export function WorkflowsPage() {
               placeholder="RANSOMWARE, ESCALATED"
               className="g-input"
             />
-          </div>
+          </Field>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                Set Priority
-              </label>
+            <Field label="Set Priority">
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as AlertPriority | '')}
@@ -366,11 +355,8 @@ export function WorkflowsPage() {
                 <option value="HIGH">HIGH</option>
                 <option value="CRITICAL">CRITICAL</option>
               </select>
-            </div>
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                Set Status
-              </label>
+            </Field>
+            <Field label="Set Status">
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as AlertStatus | '')}
@@ -382,7 +368,7 @@ export function WorkflowsPage() {
                 <option value="MALICIOUS">MALICIOUS</option>
                 <option value="NON-MALICIOUS">NON-MALICIOUS</option>
               </select>
-            </div>
+            </Field>
           </div>
           <label className="inline-flex items-center gap-2 cursor-pointer pt-1 text-[var(--color-ink-2)]">
             <input

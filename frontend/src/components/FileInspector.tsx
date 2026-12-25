@@ -35,6 +35,7 @@ import { EntropyBar } from './Charts';
 import { Modal } from './Modal';
 import { ResultSectionRenderer } from './ResultSectionRenderer';
 import { VerdictBadge } from './VerdictBadge';
+import { Field } from './Field';
 
 type InspectorTab = 'results' | 'hex' | 'strings' | 'errors';
 
@@ -785,10 +786,7 @@ export function FileInspector({
               ? 'Files matching this hash will be flagged immediately by the SafelistBadlist service with a malicious score.'
               : 'Files matching this hash will be marked safe and short-circuited during future scans.'}
           </p>
-          <div>
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
-              Analyst Reason
-            </label>
+          <Field label="Analyst Reason" compact>
             <input
               type="text"
               value={listReason}
@@ -796,7 +794,7 @@ export function FileInspector({
               placeholder="e.g. Confirmed Emotet loader / Verified signed vendor binary"
               className="g-input"
             />
-          </div>
+          </Field>
         </div>
       </Modal>
 

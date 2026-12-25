@@ -274,7 +274,7 @@ Open **Sanitize & transfer → Policies** (`/manage/policies`) to manage Content
 
 ### 1. Choosing or Creating a Policy
 
-Gantry ships with three built-in policies (cannot be deleted, can be tuned and reset to defaults via **Reset to Defaults** / `POST /api/v4/cdr/policy/{name}/reset`; there is no confirmation prompt):
+Gantry ships with three built-in policies (cannot be deleted, can be tuned and reset to defaults via **Reset to Defaults** / `POST /api/v4/cdr/policy/{name}/reset`):
 - **`default`**: Balanced sanitization — strips active content (macros, JS, links, metadata) and rebuilds clean output while preserving normal document usability.
 - **`strict`**: Zero-trust high-assurance — sets active threats (PDF `javascript`, `actions`, `embedded_files`, `value_outside_reasonable_limits`; OOXML `macros`, `activex`, `embedded_files`, `dde`; HTML/SVG `scripts`, `embedded_objects`, `xml_entities`; image `trailing_data`; archive `executables` and `unsafe_entry_paths`) to **Disallow** (fail-closed rejection), and disallows the entire archive when a member violates policy. `field_codes` stays **Sanitise**. System limits are the same as the other presets (`100 MiB` max input, archive depth `3`, `max_files` `64`).
 - **`permissive`**: Light sanitization for trusted internal flows where macros or external links may be permitted.

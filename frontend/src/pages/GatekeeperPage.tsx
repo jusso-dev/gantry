@@ -23,6 +23,8 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices, getTlpStyle } from '../lib/classification';
 import { bytesToSize, downloadJsonFile, formatRelativeTime } from '../lib/format';
+import { Field } from '../components/Field';
+import { useConfirm } from '../hooks/useConfirm';
 
 // ============================================================================
 // Local Types (100% aligned with gantry-models & gantry-services contracts)
@@ -607,6 +609,7 @@ function GatekeeperProfilesTab({
   onRefreshProfiles: () => Promise<void>;
 }) {
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
   const evalFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingProfile, setEditingProfile] = useState<GatekeeperProfile | null>(null);
@@ -649,6 +652,10 @@ function GatekeeperProfilesTab({
       toast.error('Profile name must use lowercase letters, digits, hyphens, or underscores.');
       return;
     }
+    if (isCreatingNew && profiles.some((p) => p.name === cleanName)) {
+      toast.error(`There is already a profile called "${cleanName}". Choose another name, or edit that one.`);
+      return;
+    }
 
     setSavingProfile(true);
     try {
@@ -677,6 +684,17 @@ function GatekeeperProfilesTab({
 
   const handleDeleteProfile = async (profile: GatekeeperProfile) => {
     if (profile.is_builtin || profile.name === 'default') return;
+    const isSure = await confirm({
+      title: 'Delete this profile?',
+      confirmLabel: 'Delete profile',
+      message: (
+        <>
+          The settings of <strong>{profile.name}</strong> are deleted. Requests that name it are refused
+          from then on.
+        </>
+      ),
+    });
+    if (!isSure) return;
     setDeletingName(profile.name);
     try {
       await apiRequest<{ success?: boolean }>(
@@ -768,6 +786,7 @@ function GatekeeperProfilesTab({
 
   return (
     <div className="space-y-5">
+      {confirmDialog}
       {/* Profiles Section */}
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header flex-wrap">
@@ -973,10 +992,7 @@ function GatekeeperProfilesTab({
             </div>
 
             <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  Profile name
-                </label>
+              <Field label="Profile name" compact>
                 <input
                   type="text"
                   value={editingProfile.name}
@@ -988,12 +1004,9 @@ function GatekeeperProfilesTab({
                   className="g-input font-mono"
                   required
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  Channel
-                </label>
+              <Field label="Channel" compact>
                 <input
                   type="text"
                   value={editingProfile.channel}
@@ -1003,12 +1016,9 @@ function GatekeeperProfilesTab({
                   placeholder="general, web_upload, email, kiosk"
                   className="g-input"
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  Max threat score
-                </label>
+              <Field label="Max threat score" compact>
                 <input
                   type="number"
                   min={0}
@@ -1023,12 +1033,9 @@ function GatekeeperProfilesTab({
                   }
                   className="g-input tabular-nums"
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  On threat action
-                </label>
+              <Field label="On threat action" compact>
                 <select
                   value={editingProfile.on_threat_action}
                   onChange={(e) =>
@@ -1044,12 +1051,9 @@ function GatekeeperProfilesTab({
                   <option value="sanitize">Sanitize</option>
                   <option value="allow">Allow</option>
                 </select>
-              </div>
+              </Field>
 
-              <div className="md:col-span-2 lg:col-span-4">
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  Description
-                </label>
+              <Field label="Description" compact className="md:col-span-2 lg:col-span-4">
                 <input
                   type="text"
                   value={editingProfile.description}
@@ -1059,12 +1063,9 @@ function GatekeeperProfilesTab({
                   placeholder="Describe the channel risk posture and controls"
                   className="g-input"
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  DLP mode
-                </label>
+              <Field label="DLP mode" compact>
                 <select
                   value={editingProfile.dlp_mode}
                   onChange={(e) =>
@@ -1080,12 +1081,9 @@ function GatekeeperProfilesTab({
                   <option value="redact">Redact inline</option>
                   <option value="block">Block</option>
                 </select>
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  DLP policy name
-                </label>
+              <Field label="DLP policy name" compact>
                 <input
                   type="text"
                   value={editingProfile.dlp_policy_name}
@@ -1094,12 +1092,9 @@ function GatekeeperProfilesTab({
                   }
                   className="g-input font-mono"
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  CDR policy name
-                </label>
+              <Field label="CDR policy name" compact>
                 <input
                   type="text"
                   value={editingProfile.cdr_policy_name}
@@ -1108,12 +1103,9 @@ function GatekeeperProfilesTab({
                   }
                   className="g-input font-mono"
                 />
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  CVE severity gate
-                </label>
+              <Field label="CVE severity gate" compact>
                 <select
                   value={editingProfile.cve_gate}
                   onChange={(e) =>
@@ -1130,12 +1122,9 @@ function GatekeeperProfilesTab({
                   <option value="medium">Block medium+</option>
                   <option value="low">Block low+</option>
                 </select>
-              </div>
+              </Field>
 
-              <div>
-                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                  Encrypted archives
-                </label>
+              <Field label="Encrypted archives" compact>
                 <select
                   value={editingProfile.encrypted_archive_action}
                   onChange={(e) =>
@@ -1150,7 +1139,7 @@ function GatekeeperProfilesTab({
                   <option value="block">Block</option>
                   <option value="allow">Allow</option>
                 </select>
-              </div>
+              </Field>
 
               <div className="md:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-4 pt-2">
                 <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
@@ -1343,6 +1332,7 @@ function GatekeeperProfilesTab({
                 rows={4}
                 value={evalText}
                 onChange={(e) => setEvalText(e.target.value)}
+                aria-label="Sample text"
                 placeholder="Paste sample text, CSV, HTML, email headers, or lockfile manifest..."
                 className="g-textarea font-mono text-xs"
               />
@@ -1881,6 +1871,7 @@ function ProactiveDlpTab({
                 rows={5}
                 value={sampleText}
                 onChange={(e) => setSampleText(e.target.value)}
+                aria-label="Text to scan"
                 placeholder="Paste text, CSV, HTML, or logs to scan for secrets, PANs, Gov IDs, and PII..."
                 className="g-textarea font-mono text-xs"
               />
@@ -3068,14 +3059,19 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
             <form onSubmit={(e) => void handleCheckIoc(e)} className="space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  <div id="ioc-type" className="text-[11px] font-medium text-[var(--color-ink-2)] mb-1">
                     Indicator type
-                  </label>
-                  <div className="grid grid-cols-4 gap-0.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5">
+                  </div>
+                  <div
+                    role="group"
+                    aria-labelledby="ioc-type"
+                    className="grid grid-cols-4 gap-0.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5"
+                  >
                     {(['ip', 'domain', 'url', 'hash'] as IocType[]).map((t) => (
                       <button
                         key={t}
                         type="button"
+                        aria-pressed={iocType === t}
                         onClick={() => setIocType(t)}
                         className={`py-1.5 rounded-[var(--radius-xs)] text-[11px] font-medium uppercase transition-colors cursor-pointer ${
                           iocType === t

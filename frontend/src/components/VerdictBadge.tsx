@@ -25,7 +25,7 @@ export function VerdictBadge({
       <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${meta.gutterClass}`} />
       <span>{compact ? meta.shortLabel : meta.label}</span>
       {showScore && typeof score === 'number' && (
-        <span className="opacity-75 font-mono text-[11px]">{score}</span>
+        <span className="font-normal font-mono text-[11px]">{score}</span>
       )}
     </span>
   );

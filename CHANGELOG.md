@@ -89,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The console can be used without a mouse and with a screen reader.** Submissions and alerts could only be opened with a mouse, and about 110 fields had no name that a screen reader could read out. All pages now pass the automatic checks for WCAG 2.2 AA in light and dark mode, and a browser test keeps it that way.
+- **Deleting, revoking, and resetting ask first.** That is so for shares, connectors, sign-in providers, Gatekeeper profiles, and CDR policies. Approving a transfer asks too, and says which file goes where. So do leaving a policy with unsaved changes, and taking over an alert that somebody else is working on. A new Gatekeeper profile no longer replaces one of the same name.
+- **`npm run typecheck` checked nothing,** and neither did the step in CI.
 - Dialogs keep the keyboard inside while they are open and return it to where it was, and screen readers say what they are about.
 - The Users page shows "Never" for somebody who has never signed in, instead of when the account was made.
 - Approvers and auditors can see the status and the signed receipt of transfers that others submitted.

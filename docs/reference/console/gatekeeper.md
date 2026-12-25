@@ -199,7 +199,7 @@ From top to bottom:
 | `Refresh` | Button | Disabled and spinning while profiles load | None | `GET /api/v4/gatekeeper/profile` (`AuthUser`). The backend returns `{ items, total }`, ordered built-ins first, then by name. Errors are swallowed and the existing list is kept. |
 | `New profile` | Button (admin only) | — | None | Opens the inline editor with an empty draft (defaults below). |
 | Edit (pencil, `aria-label="Edit {name}"`) | Icon button (admin only) | Shown on every card, built-ins included | None | Opens the inline editor pre-filled with that profile. The name field is locked. |
-| Delete (trash, `aria-label="Delete {name}"`) | Icon button (admin only) | Hidden when `is_builtin` is true or the name is `default` | No confirmation dialog: one click deletes | `DELETE /api/v4/gatekeeper/profile/{name}` (`AdminUser`). Success toast: `Deleted Gatekeeper profile "{name}"`. Failure toast: the server message, or `Failed to delete Gatekeeper profile`. If the deleted profile was open in the editor, the editor closes. The list then refreshes. |
+| Delete (trash, `aria-label="Delete {name}"`) | Icon button (admin only) | Hidden when `is_builtin` is true or the name is `default` | Asks first (**Delete this profile?**) | `DELETE /api/v4/gatekeeper/profile/{name}` (`AdminUser`). Success toast: `Deleted Gatekeeper profile "{name}"`. Failure toast: the server message, or `Failed to delete Gatekeeper profile`. If the deleted profile was open in the editor, the editor closes. The list then refreshes. |
 | `Use in test bench` / `Selected in test bench` | Button | — | None | Sets the test bench `Profile` select to this profile. No API call. |
 
 ### Profiles tab: Inline profile editor (admin only)
@@ -361,7 +361,7 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 ### Flow: delete a Gatekeeper profile (admin)
 
 1. Click the trash icon on a custom profile card. The icon is not shown for built-ins or `default`.
-2. The profile is deleted immediately. **There is no confirmation step.**
+2. Select **Delete profile** to confirm.
 3. **On success:** toast `Deleted Gatekeeper profile "{name}"`. The grid refreshes. If the test bench had this profile selected, it switches to the first remaining profile.
 4. **Failure paths:**
    - Not an admin: `Administrator privileges required`.

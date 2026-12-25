@@ -6,6 +6,7 @@ import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
+import { Field } from '../components/Field';
 
 export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
   const toast = useToast();
@@ -177,6 +178,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
+            aria-label="Filter"
             placeholder="Filter by hash, tag type, or value…"
             className="g-input pl-9!"
           />
@@ -332,10 +334,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
           </div>
 
           {entryType === 'file' ? (
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                File Hash (SHA256 / SHA1 / MD5)
-              </label>
+            <Field label="File Hash (SHA256 / SHA1 / MD5)">
               <input
                 type="text"
                 value={hashValue}
@@ -343,13 +342,10 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                 placeholder="64-character SHA256 hex digest"
                 className="g-input font-mono"
               />
-            </div>
+            </Field>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                  Tag Type
-                </label>
+              <Field label="Tag Type">
                 <input
                   type="text"
                   value={tagType}
@@ -357,11 +353,8 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   placeholder="network.static.domain"
                   className="g-input"
                 />
-              </div>
-              <div>
-                <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                  Tag Value
-                </label>
+              </Field>
+              <Field label="Tag Value">
                 <input
                   type="text"
                   value={tagValue}
@@ -369,14 +362,11 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   placeholder="evil.example.com"
                   className="g-input"
                 />
-              </div>
+              </Field>
             </div>
           )}
 
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Reason
-            </label>
+          <Field label="Reason">
             <input
               type="text"
               value={reason}
@@ -384,7 +374,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
               placeholder="Analyst justification"
               className="g-input"
             />
-          </div>
+          </Field>
         </div>
       </Modal>
 

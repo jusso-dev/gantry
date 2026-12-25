@@ -95,14 +95,14 @@ export const PAGES: DocPage[] = [
               cells: [
                 '`Reset to Defaults`',
                 'Administrators, built-in policies only',
-                '`POST /api/v4/cdr/policy/{name}/reset/`. Overwrites the stored policy with the shipped preset. No confirmation. Shows a spinner while running.',
+                '`POST /api/v4/cdr/policy/{name}/reset/`. Asks first, then overwrites the stored policy with the shipped preset. Shows a spinner while running.',
               ],
             },
             {
               cells: [
                 '`Delete`',
                 'Administrators, custom policies only',
-                '`DELETE /api/v4/cdr/policy/{name}/`. No confirmation. Rejected for built-ins (400) and for policies used by a Gatekeeper profile (409).',
+                '`DELETE /api/v4/cdr/policy/{name}/`. Asks first. Rejected for built-ins (400) and for policies used by a Gatekeeper profile (409).',
               ],
             },
             {
@@ -362,7 +362,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Pick a policy in the rail',
-            body: 'The workspace loads it and the URL becomes `?policy=<name>`. Unsaved edits to the previous policy are discarded without warning.',
+            body: 'The workspace loads it and the URL becomes `?policy=<name>`. If you have unsaved edits, it asks before it discards them.',
           },
           {
             title: 'Read the rules',
@@ -399,7 +399,7 @@ export const PAGES: DocPage[] = [
           { title: 'Select default, strict or permissive', body: 'Only built-in policies show `Reset to Defaults`.' },
           {
             title: 'Click Reset to Defaults',
-            body: 'There is no confirmation. Success: toast `Reset "<name>" policy to built-in defaults` and the draft is replaced with the server preset, discarding both unsaved edits and stored changes. Failure: toast with the server message or `Failed to reset policy "<name>"`.',
+            body: 'Click `Reset policy` to confirm. Success: toast `Reset "<name>" policy to built-in defaults` and the draft is replaced with the server preset, discarding both unsaved edits and stored changes. Failure: toast with the server message or `Failed to reset policy "<name>"`.',
           },
         ],
       },
@@ -427,7 +427,7 @@ export const PAGES: DocPage[] = [
           { title: 'Select a Custom policy', body: 'Built-ins have no `Delete` button.' },
           {
             title: 'Click Delete',
-            body: 'There is no confirmation. Success: toast `Deleted custom policy "<name>"`; the first remaining policy is selected.',
+            body: 'Click `Delete policy` to confirm. Success: toast `Deleted custom policy "<name>"`; the first remaining policy is selected.',
           },
           {
             title: 'If the delete fails',
@@ -473,7 +473,6 @@ export const PAGES: DocPage[] = [
         bullets: [
           'The client-side fallback presets differ from the server presets. For example the fallback `strict` uses 25 MiB input, `max_files` 100 and `Field Codes` Disallow, where the server uses 100 MiB, 64 and Sanitise; the fallback `default` uses `max_files` 256 and 64 MiB streams, where the server uses 64 and 50 MiB. Fields missing from a server response are also filled from these fallbacks.',
           'UI number ranges are narrower than the backend: `Max Nested Archives` UI max 256 (backend 1000), `Max Objects` UI 100–2,000,000 (backend 10–5,000,000), `Max Expansion Ratio` UI min 2 (backend 1). Values stored outside the UI range through the API are clamped once someone edits them.',
-          '`Delete` and `Reset to Defaults` act immediately with no confirmation, and switching policy discards unsaved edits silently.',
         ],
         callout: {
           tone: 'warn',

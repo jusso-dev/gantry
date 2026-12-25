@@ -70,6 +70,7 @@ export function HeuristicsPage() {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Filter heuristics"
             placeholder="Filter by heuristic ID, service, ATT&CK ID, or description…"
             className="g-input pl-9!"
           />

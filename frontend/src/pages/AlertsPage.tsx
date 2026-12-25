@@ -18,6 +18,9 @@ import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { SlideOver } from '../components/Modal';
 import { VerdictBadge } from '../components/VerdictBadge';
+import { Field } from '../components/Field';
+import { useAuth } from '../context/AuthContext';
+import { useConfirm } from '../hooks/useConfirm';
 
 const STATUSES: AlertStatus[] = ['ASSESS', 'TRIAGED', 'MALICIOUS', 'NON-MALICIOUS'];
 const PRIORITIES: AlertPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
@@ -67,7 +70,9 @@ function getNonMaliciousVotes(a: Alert): string[] {
 }
 
 export function AlertsPage() {
+  const { user } = useAuth();
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [alerts, setAlerts] = useState<Alert[]>([]);
@@ -207,7 +212,24 @@ export function AlertsPage() {
     }
   };
 
-  const handleClaim = async (alertId: string) => {
+  const handleClaim = async (alert: Alert) => {
+    const alertId = alert.alert_id;
+    if (
+      alert.owner &&
+      alert.owner !== user?.username &&
+      !(await confirm({
+        title: 'Take over this alert?',
+        confirmLabel: 'Take over',
+        variant: 'primary',
+        message: (
+          <>
+            <strong>{alert.owner}</strong> is working on it. You become its owner instead.
+          </>
+        ),
+      }))
+    ) {
+      return;
+    }
     try {
       const res = await alertApi.claimOwnership(alertId);
       toast.success(`Ownership claimed by ${res.owner}`);
@@ -360,12 +382,14 @@ export function AlertsPage() {
             type="text"
             value={queryInput}
             onChange={(e) => setQueryInput(e.target.value)}
+            aria-label="Filter alerts"
             placeholder="Filter alerts (filename, hash, IOC, label)…"
             className="g-input pl-9!"
           />
         </form>
 
         <select
+          aria-label="Status"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
           className="g-input w-auto! min-w-[136px] text-xs"
@@ -379,6 +403,7 @@ export function AlertsPage() {
         </select>
 
         <select
+          aria-label="Priority"
           value={priorityFilter}
           onChange={(e) => setPriorityFilter(e.target.value)}
           className="g-input w-auto! min-w-[136px] text-xs"
@@ -392,6 +417,7 @@ export function AlertsPage() {
         </select>
 
         <select
+          aria-label="Verdict"
           value={verdictFilter}
           onChange={(e) => setVerdictFilter(e.target.value)}
           className="g-input w-auto! min-w-[130px] text-xs"
@@ -533,9 +559,16 @@ export function AlertsPage() {
                       <VerdictBadge score={score} compact />
                     </td>
                     <td className="px-3 py-2.5 align-middle max-w-md">
-                      <div className="font-semibold text-[var(--color-ink)] truncate">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActiveAlert(al);
+                        }}
+                        className="block max-w-full font-semibold text-left text-[var(--color-ink)] truncate cursor-pointer hover:underline"
+                      >
                         {al.file?.name || al.alert_id}
-                      </div>
+                      </button>
                       <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                         <span className="font-mono text-[10px] text-[var(--color-muted)]">
                           {al.file?.sha256?.slice(0, 14)}
@@ -613,7 +646,7 @@ export function AlertsPage() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void handleClaim(activeAlert.alert_id)}
+                  onClick={() => void handleClaim(activeAlert)}
                   className="g-btn-secondary h-7! px-2.5! text-xs!"
                 >
                   <UserCheck className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
@@ -622,10 +655,7 @@ export function AlertsPage() {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                    Status
-                  </label>
+                <Field label="Status" compact>
                   <select
                     value={activeAlert.status || 'ASSESS'}
                     onChange={(e) =>
@@ -639,11 +669,8 @@ export function AlertsPage() {
                       </option>
                     ))}
                   </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                    Priority
-                  </label>
+                </Field>
+                <Field label="Priority" compact>
                   <select
                     value={activeAlert.priority || 'MEDIUM'}
                     onChange={(e) =>
@@ -657,7 +684,7 @@ export function AlertsPage() {
                       </option>
                     ))}
                   </select>
-                </div>
+                </Field>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -895,6 +922,7 @@ export function AlertsPage() {
           </div>
         )}
       </SlideOver>
+      {confirmDialog}
     </div>
   );
 }

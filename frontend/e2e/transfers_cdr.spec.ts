@@ -234,6 +234,9 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
       .locator('#quarantine-justification')
       .fill('Independent high-assurance H2L browser review completed');
     await page.getByRole('button', { name: /Approve & release/i }).click();
+    const question = page.getByRole('dialog', { name: 'Approve this transfer?' });
+    await expect(question).toContainText('cannot be called back');
+    await question.getByRole('button', { name: 'Approve' }).click();
 
     await expect(page.getByRole('button', { name: /Download released file/i })).toBeVisible({
       timeout: 15_000,

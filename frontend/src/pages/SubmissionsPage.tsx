@@ -158,6 +158,7 @@ export function SubmissionsPage() {
               type="text"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
+              aria-label="Filter submissions"
               placeholder="Filter by filename, SID, hash, submitter…"
               className="g-input h-8 pl-8 text-xs"
             />
@@ -216,9 +217,13 @@ export function SubmissionsPage() {
                     <ScorePill score={sub.max_score} />
                   </td>
                   <td className="px-4 py-2.5 max-w-md">
-                    <div className="font-medium text-[var(--color-ink)] truncate">
+                    <Link
+                      to={`/submission/${sub.sid}`}
+                      onClick={(e) => e.stopPropagation()}
+                      className="block font-medium text-[var(--color-ink)] truncate hover:underline"
+                    >
                       {sub.params?.description || sub.files?.[0]?.name || sub.sid}
-                    </div>
+                    </Link>
                     <div className="text-[10px] text-[var(--color-muted)] flex items-center gap-2 truncate">
                       <span className="font-mono">{sub.sid}</span>
                       {sub.params?.submitter && <span>· {sub.params.submitter}</span>}

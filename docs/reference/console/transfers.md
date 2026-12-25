@@ -147,7 +147,7 @@ All API calls go through `apiRequest` (same-origin cookies, `X-XSRF-TOKEN` heade
 | **Reject** | Danger button | — | Same as above | Same endpoint, `"action":"reject"` → status `rejected` |
 | **Download released file** | Primary button | Only for `approved_released` items | — | `GET /api/v4/transfer/quarantine/{id}/download` |
 
-There is no confirmation dialog for any review decision.
+**Approve & release** asks first (**Approve this transfer?**) and says which file goes where. The other decisions do not.
 
 ### Policies & submit tab
 
@@ -238,7 +238,7 @@ If the clipboard write fails: "Clipboard write blocked by browser permissions."
 | --- | --- | --- | --- |
 | Filter | Buttons | `All` (default), `Active` (not revoked and not expired; exhausted shares are included), `Revoked` (revoked or expired) | Client-side |
 | Refresh | Icon button | — | `GET /api/v4/shares` (backend default `limit` 100, maximum 500; the page sends no paging parameters) |
-| **Revoke** | Danger button per share | No confirmation | `DELETE /api/v4/shares/{id}` |
+| **Revoke** | Danger button per share | Asks first | `DELETE /api/v4/shares/{id}` |
 
 ### Folders & identity tab
 
@@ -273,7 +273,7 @@ After a page reload, a pending (unverified) enrolment shows "Verification pendin
 | Last sweep block + dismiss (×, "Dismiss sweep result") | Display | `Last sweep (<id>): processed=… · released=… · quarantined=…`, then `<filename>: <status> (<reason>)` per file. Statuses: `released`, `quarantined`, `skipped`, `error`. | — | Hides the block |
 | **Sweep now** | Button per connector | — | Backend: `404` unknown connector; `409 "Transfer connector '<id>' is currently disabled"` for paused connectors (the button is still shown); `409 "Transfer connector '<id>' sweep is already in progress"` | `POST /api/v4/transfer/connectors/{id}/run` body `{}`. Processes up to 32 files. |
 | Edit (pencil, label "Edit `<id>`") | Icon button | — | — | Loads the connector into the form |
-| Delete (bin, label "Delete `<id>`") | Icon button, no confirmation | — | — | `DELETE /api/v4/transfer/connectors/{id}` |
+| Delete (bin, label "Delete `<id>`") | Icon button, asks first | — | — | `DELETE /api/v4/transfer/connectors/{id}` |
 | **Reset** | Button | — | — | Clears the form to defaults |
 | **Connector ID \*** | Text, placeholder "diode-inbox-01", `required` | Empty | Lower-cased by the UI, then must match `^[a-z0-9][a-z0-9_-]{0,63}$`: "Connector ID must use lowercase letters, digits, hyphens, or underscores." Backend: 1–64 ASCII alphanumerics, `-`, `_`. | Path parameter and `id` |
 | **Display name** | Text, placeholder "Low-to-High Dropzone" | Empty | Blank → the ID | `name` |
@@ -297,7 +297,7 @@ The form always sends `kind: "watched_folder"` for new connectors. There is no k
 | --- | --- | --- | --- | --- |
 | **Refresh** | Button | — | — | `GET /api/v4/auth/sso/providers` |
 | Provider row | Display | Name, ID, `Enabled`/`Disabled`, issuer URL, client ID, group claim, and whether new people get an account | — | A SAML provider saved by an earlier version shows `SAML is not available` |
-| Edit (pencil) / Delete (bin) | Icon buttons, delete has no confirmation | — | — | Edit loads the provider into the form; delete calls `DELETE /api/v4/auth/sso/providers/{id}` |
+| Edit (pencil) / Delete (bin) | Icon buttons, delete asks first | — | — | Edit loads the provider into the form; delete calls `DELETE /api/v4/auth/sso/providers/{id}` |
 | **Reset** | Button | — | — | Clears the form |
 | **Provider ID \*** | Text, `required` | Empty | Lower-cased, then `^[a-z0-9][a-z0-9_-]{0,63}$` | Path parameter and `id` |
 | **Display name** | Text | Empty | Blank → ID | `name`, shown on the sign-in button |
@@ -441,7 +441,7 @@ Uploads through the public page are evaluated under the `external-exchange` poli
 
 ### 13. Revoke a share
 
-1. In the **External shares** list, click **Revoke** on the share. There is no confirmation.
+1. In the **External shares** list, click **Revoke** on the share, then **Revoke share**.
 2. Success: toast `Revoked external share for "<entity>".` and the share shows `Revoked`.
 3. Failure: `403 "Only the share creator or an administrator may revoke this share"`, or `404 "External share '<id>' not found"`.
 
@@ -480,7 +480,7 @@ For a pending (unverified) enrolment, **Confirm disable** cancels it without a c
 ### 18. Edit or delete a watched folder
 
 1. Click the pencil to load a connector; the heading changes to `Edit connector: <id>`. Change fields and click **Save connector**.
-2. Click the bin to delete. Toast `Deleted watched folder connector "<id>".` There is no confirmation.
+2. Click the bin, then **Delete connector**. Toast `Deleted watched folder connector "<id>".`
 
 Editing through this form can drop fields the form does not show; see known issues.
 

@@ -5,8 +5,6 @@ import {
   CheckCircle2,
   Code2,
   Download,
-  Eye,
-  EyeOff,
   FileCode,
   KeyRound,
   Loader2,
@@ -28,6 +26,7 @@ import type {
 import { bytesToSize, downloadJsonFile, truncateHash } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import { CopyButton } from '../components/CopyButton';
+import { SecretInput } from '../components/SecretInput';
 
 type ReportTab = 'summary' | 'xml' | 'json';
 
@@ -453,7 +452,6 @@ export function CleanFilePage() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [filePassword, setFilePassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
 
   const [processing, setProcessing] = useState(false);
   const [activeStage, setActiveStage] = useState<number>(-1);
@@ -756,24 +754,15 @@ export function CleanFilePage() {
                         : 'Used only in memory to unlock password-protected PDF, ZIP, or 7z files; never stored.'}
                     </span>
                   </div>
-                  <div className="relative flex items-center sm:w-64 shrink-0">
-                    <input
+                  <div className="sm:w-64 shrink-0">
+                    <SecretInput
                       id="cdr-file-password"
-                      type={showPassword ? 'text' : 'password'}
+                      name="file password"
                       value={filePassword}
                       onChange={(e) => setFilePassword(e.target.value)}
-                      autoComplete="off"
                       placeholder="Enter document or archive password"
-                      className="g-input h-8 pr-8 text-xs w-full"
+                      className="h-8 text-xs w-full"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      className="absolute right-2 text-[var(--color-muted)] hover:text-[var(--color-ink)]"
-                      aria-label={showPassword ? 'Hide file password' : 'Show file password'}
-                    >
-                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
                   </div>
                 </div>
               </div>

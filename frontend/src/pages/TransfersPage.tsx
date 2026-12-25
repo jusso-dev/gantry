@@ -8,8 +8,6 @@ import {
   Copy,
   Download,
   Edit3,
-  Eye,
-  EyeOff,
   KeyRound,
   Link2,
   Loader2,
@@ -30,6 +28,9 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
+import { Field } from '../components/Field';
+import { SecretInput } from '../components/SecretInput';
+import { useConfirm } from '../hooks/useConfirm';
 
 // ============================================================================
 // Local Types (Self-contained, strict TypeScript, zero `any`)
@@ -992,6 +993,7 @@ function QuarantineQueueTab({
 }) {
   const { user } = useAuth();
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
 
   const [statusFilter, setStatusFilter] = useState<QuarantineFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -1086,7 +1088,9 @@ function QuarantineQueueTab({
   );
 
   const handleReviewAction = async (action: QuarantineReviewAction) => {
-    if (!selectedItem) return;
+    // The list may be refreshed, and the selection change, while the question is open.
+    const item = selectedItem;
+    if (!item) return;
     if (action === 'approve' && isSelfSubmitter) {
       toast.error('Separation of Duties: Submitter cannot self-approve.');
       return;
@@ -1100,10 +1104,28 @@ function QuarantineQueueTab({
       return;
     }
 
+    if (
+      action === 'approve' &&
+      !(await confirm({
+        title: 'Approve this transfer?',
+        confirmLabel: 'Approve',
+        variant: 'primary',
+        message: (
+          <>
+            <strong className="break-all">{item.filename}</strong> goes from {item.source_domain} (
+            {item.classification}) to {item.target_domain} ({item.target_classification}). Once it is
+            released, it cannot be called back.
+          </>
+        ),
+      }))
+    ) {
+      return;
+    }
+
     setSubmittingAction(action);
     try {
       const reviewed = await apiRequest<unknown>(
-        `/api/v4/transfer/quarantine/${encodeURIComponent(selectedItem.id)}/review`,
+        `/api/v4/transfer/quarantine/${encodeURIComponent(item.id)}/review`,
         {
           method: 'POST',
           body: {
@@ -1120,7 +1142,7 @@ function QuarantineQueueTab({
           : action === 'remediate'
             ? 'marked remediated'
             : 'rejected';
-      toast.success(`Transfer "${selectedItem.filename}" ${actionLabel}.`);
+      toast.success(`Transfer "${item.filename}" ${actionLabel}.`);
       setJustification('');
       setUrgentOverride(false);
       await onRefresh(reviewed);
@@ -1179,6 +1201,7 @@ function QuarantineQueueTab({
 
   return (
     <div className="space-y-4">
+      {confirmDialog}
       {/* Filter & Search Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1">
@@ -1209,6 +1232,7 @@ function QuarantineQueueTab({
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
+            aria-label="Filter transfers"
             placeholder="Filter filename, submitter, domain, reason…"
             className="g-input h-8 text-xs"
           />
@@ -1270,14 +1294,6 @@ function QuarantineQueueTab({
                   <div
                     key={item.id}
                     onClick={() => onSelectId(item.id)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectId(item.id);
-                      }
-                    }}
                     className={`px-4 py-3 transition-colors cursor-pointer ${
                       isSelected
                         ? 'bg-[var(--color-accent-soft)] border-l-2 border-l-[var(--color-accent)]'
@@ -1287,9 +1303,17 @@ function QuarantineQueueTab({
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                          <span className="text-xs font-semibold text-[var(--color-ink)] break-all">
+                          <button
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectId(item.id);
+                            }}
+                            className="text-xs font-semibold text-left text-[var(--color-ink)] break-all cursor-pointer hover:underline"
+                          >
                             {item.filename}
-                          </span>
+                          </button>
                           <StatusDot {...statusMeta} />
                           {item.urgent && (
                             <span className="text-[11px] font-medium text-[var(--verdict-critical)]">
@@ -2064,10 +2088,7 @@ function DirectionalTransferTab({
 
             {/* Policy & Profile */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Directional policy
-                </label>
+              <Field label="Directional policy">
                 <select
                   value={policyName}
                   onChange={(e) => setPolicyName(e.target.value)}
@@ -2087,12 +2108,9 @@ function DirectionalTransferTab({
                     </>
                   )}
                 </select>
-              </div>
+              </Field>
 
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Gatekeeper profile
-                </label>
+              <Field label="Gatekeeper profile">
                 <select
                   value={gatekeeperProfile}
                   onChange={(e) => setGatekeeperProfile(e.target.value)}
@@ -2104,15 +2122,12 @@ function DirectionalTransferTab({
                     </option>
                   ))}
                 </select>
-              </div>
+              </Field>
             </div>
 
             {/* Source & Target Domains */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Source domain
-                </label>
+              <Field label="Source domain">
                 <input
                   type="text"
                   value={sourceDomain}
@@ -2120,11 +2135,8 @@ function DirectionalTransferTab({
                   placeholder="e.g. corporate-net"
                   className="g-input font-mono text-xs"
                 />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Target domain
-                </label>
+              </Field>
+              <Field label="Target domain">
                 <input
                   type="text"
                   value={targetDomain}
@@ -2132,7 +2144,7 @@ function DirectionalTransferTab({
                   placeholder="e.g. secret-enclave"
                   className="g-input font-mono text-xs"
                 />
-              </div>
+              </Field>
             </div>
 
             {/* Optional File Decryption Password */}
@@ -2165,10 +2177,7 @@ function DirectionalTransferTab({
 
             {/* Source & Target Classification */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Source classification
-                </label>
+              <Field label="Source classification">
                 <select
                   value={classification}
                   onChange={(e) => setClassification(e.target.value)}
@@ -2180,11 +2189,8 @@ function DirectionalTransferTab({
                     </option>
                   ))}
                 </select>
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Target classification
-                </label>
+              </Field>
+              <Field label="Target classification">
                 <select
                   value={targetClassification}
                   onChange={(e) => setTargetClassification(e.target.value)}
@@ -2196,17 +2202,21 @@ function DirectionalTransferTab({
                     </option>
                   ))}
                 </select>
-              </div>
+              </Field>
             </div>
 
             {/* Idempotency-Key & Callback URL */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
+                <label
+                  htmlFor="transfer-idempotency-key"
+                  className="block text-xs font-medium text-[var(--color-ink-2)]"
+                >
                   Idempotency-Key header (optional)
                 </label>
                 <div className="flex items-center gap-1.5">
                   <input
+                    id="transfer-idempotency-key"
                     type="text"
                     value={idempotencyKey}
                     onChange={(e) => setIdempotencyKey(e.target.value)}
@@ -2224,10 +2234,7 @@ function DirectionalTransferTab({
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Callback URL (optional)
-                </label>
+              <Field label="Callback URL (optional)">
                 <input
                   type="text"
                   value={callbackUrl}
@@ -2235,15 +2242,12 @@ function DirectionalTransferTab({
                   placeholder="https://workflow.agency.internal/hooks/transfer"
                   className="g-input font-mono text-xs"
                 />
-              </div>
+              </Field>
             </div>
 
             {/* Retention Purpose & Urgent Flag */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-              <div className="sm:col-span-8 space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Retention purpose
-                </label>
+              <Field label="Retention purpose" className="sm:col-span-8">
                 <input
                   type="text"
                   value={retentionPurpose}
@@ -2251,7 +2255,7 @@ function DirectionalTransferTab({
                   placeholder="Statutory or mission retention justification"
                   className="g-input text-xs"
                 />
-              </div>
+              </Field>
               <div className="sm:col-span-4 pb-1">
                 <label className="flex items-center gap-2 text-xs text-[var(--color-ink)] cursor-pointer select-none">
                   <input
@@ -2450,6 +2454,7 @@ function ExternalSharesTab({
   onLoadMoreShares?: () => Promise<void>;
 }) {
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
 
   const [entityName, setEntityName] = useState('');
   const [folderLabel, setFolderLabel] = useState('');
@@ -2459,7 +2464,6 @@ function ExternalSharesTab({
   const [expiresInHours, setExpiresInHours] = useState('24');
   const [maxUses, setMaxUses] = useState('1');
   const [passphrase, setPassphrase] = useState('');
-  const [showPassphrase, setShowPassphrase] = useState(false);
   const [retentionDays, setRetentionDays] = useState('30');
   const [retentionPurpose, setRetentionPurpose] = useState('Regulated entity intake');
 
@@ -2555,6 +2559,17 @@ function ExternalSharesTab({
   };
 
   const handleRevokeShare = async (share: ExternalShare) => {
+    const isSure = await confirm({
+      title: 'Revoke this share?',
+      confirmLabel: 'Revoke share',
+      message: (
+        <>
+          The link for <strong>{share.entity_name}</strong> stops working at once. It cannot be turned on
+          again; they would need a new one.
+        </>
+      ),
+    });
+    if (!isSure) return;
     setRevokingId(share.id);
     try {
       await apiRequest<unknown>(`/api/v4/shares/${encodeURIComponent(share.id)}`, {
@@ -2590,6 +2605,7 @@ function ExternalSharesTab({
 
   return (
     <div className="space-y-5">
+      {confirmDialog}
       {/* One-Time Share Token Callout Banner */}
       {createdBanner && (
         <div
@@ -2680,10 +2696,7 @@ function ExternalSharesTab({
           </div>
 
           <div className="p-4 space-y-3">
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                Entity name <span className="text-[var(--verdict-critical)]">*</span>
-              </label>
+            <Field label={<>Entity name <span className="text-[var(--verdict-critical)]">*</span></>}>
               <input
                 type="text"
                 value={entityName}
@@ -2692,12 +2705,9 @@ function ExternalSharesTab({
                 className="g-input text-xs"
                 required
               />
-            </div>
+            </Field>
 
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                Folder label
-              </label>
+            <Field label="Folder label">
               <input
                 type="text"
                 value={folderLabel}
@@ -2705,13 +2715,10 @@ function ExternalSharesTab({
                 placeholder="Q4 Compliance Submissions"
                 className="g-input text-xs"
               />
-            </div>
+            </Field>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Access mode
-                </label>
+              <Field label="Access mode">
                 <select
                   value={mode}
                   onChange={(e) => setMode(e.target.value as ShareMode)}
@@ -2721,12 +2728,9 @@ function ExternalSharesTab({
                   <option value="read_only">Download share (read_only)</option>
                   <option value="read_write">Read / write (read_write)</option>
                 </select>
-              </div>
+              </Field>
 
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Gatekeeper profile
-                </label>
+              <Field label="Gatekeeper profile">
                 <select
                   value={gatekeeperProfile}
                   onChange={(e) => setGatekeeperProfile(e.target.value)}
@@ -2738,14 +2742,13 @@ function ExternalSharesTab({
                     </option>
                   ))}
                 </select>
-              </div>
+              </Field>
             </div>
 
             {(mode === 'read_only' || mode === 'read_write') && (
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  File SHA-256 {mode === 'read_only' && <span className="text-[var(--verdict-critical)]">*</span>}
-                </label>
+              <Field
+                label={<>File SHA-256 {mode === 'read_only' && <span className="text-[var(--verdict-critical)]">*</span>}</>}
+              >
                 <input
                   type="text"
                   value={fileSha256}
@@ -2753,14 +2756,11 @@ function ExternalSharesTab({
                   placeholder="64-character hex digest of file to share"
                   className="g-input font-mono text-xs"
                 />
-              </div>
+              </Field>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Expires in (hours)
-                </label>
+              <Field label="Expires in (hours)">
                 <input
                   type="number"
                   min={1}
@@ -2769,12 +2769,9 @@ function ExternalSharesTab({
                   onChange={(e) => setExpiresInHours(e.target.value)}
                   className="g-input font-mono text-xs tabular-nums"
                 />
-              </div>
+              </Field>
 
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Max uses (1 = one-time)
-                </label>
+              <Field label="Max uses (1 = one-time)">
                 <input
                   type="number"
                   min={1}
@@ -2783,41 +2780,21 @@ function ExternalSharesTab({
                   onChange={(e) => setMaxUses(e.target.value)}
                   className="g-input font-mono text-xs tabular-nums"
                 />
-              </div>
+              </Field>
             </div>
 
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                Passphrase (optional)
-              </label>
-              <div className="relative">
-                <input
-                  type={showPassphrase ? 'text' : 'password'}
-                  value={passphrase}
-                  onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="Leave blank for token-only access"
-                  className="g-input pr-9 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassphrase((v) => !v)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
-                  aria-label={showPassphrase ? 'Hide passphrase' : 'Show passphrase'}
-                >
-                  {showPassphrase ? (
-                    <EyeOff className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                </button>
-              </div>
-            </div>
+            <Field label="Passphrase (optional)">
+              <SecretInput
+                name="passphrase"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder="Leave blank for token-only access"
+                className="text-xs"
+              />
+            </Field>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Retention (days)
-                </label>
+              <Field label="Retention (days)">
                 <input
                   type="number"
                   min={1}
@@ -2826,11 +2803,8 @@ function ExternalSharesTab({
                   onChange={(e) => setRetentionDays(e.target.value)}
                   className="g-input font-mono text-xs tabular-nums"
                 />
-              </div>
-              <div className="sm:col-span-2 space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Retention purpose
-                </label>
+              </Field>
+              <Field label="Retention purpose" className="sm:col-span-2">
                 <input
                   type="text"
                   value={retentionPurpose}
@@ -2838,7 +2812,7 @@ function ExternalSharesTab({
                   placeholder="Audit / regulatory basis"
                   className="g-input text-xs"
                 />
-              </div>
+              </Field>
             </div>
 
             <button type="submit" disabled={creating} className="g-btn-primary w-full mt-1">
@@ -3089,6 +3063,7 @@ function IdentityAndConnectorsTab({
   defaultClassification: string;
 }) {
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
   const { user } = useAuth();
   // With authentication on, the server requires the account password to enrol or disable MFA.
   const passwordRequired = !user?.no_auth;
@@ -3364,6 +3339,17 @@ function IdentityAndConnectorsTab({
   };
 
   const handleDeleteConnector = async (connector: WatchedFolderConnector) => {
+    const isSure = await confirm({
+      title: 'Delete this connector?',
+      confirmLabel: 'Delete connector',
+      message: (
+        <>
+          Gantry stops picking up files through <strong>{connector.name || connector.id}</strong>, and its
+          settings are deleted. Files that are already in Gantry stay.
+        </>
+      ),
+    });
+    if (!isSure) return;
     setDeletingConnectorId(connector.id);
     try {
       await apiRequest<unknown>(`/api/v4/transfer/connectors/${encodeURIComponent(connector.id)}`, {
@@ -3444,6 +3430,17 @@ function IdentityAndConnectorsTab({
   };
 
   const handleDeleteSsoProvider = async (provider: OidcProviderConfig) => {
+    const isSure = await confirm({
+      title: 'Delete this provider?',
+      confirmLabel: 'Delete provider',
+      message: (
+        <>
+          Nobody can sign in through <strong>{provider.name || provider.id}</strong> any more. Make sure
+          that an administrator can sign in with a password.
+        </>
+      ),
+    });
+    if (!isSure) return;
     setDeletingSsoId(provider.id);
     try {
       await apiRequest<unknown>(`/api/v4/auth/sso/providers/${encodeURIComponent(provider.id)}`, {
@@ -3461,6 +3458,7 @@ function IdentityAndConnectorsTab({
 
   return (
     <div className="space-y-6">
+      {confirmDialog}
       {sectionError && (
         <div className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3.5 py-2.5 text-xs text-[var(--verdict-critical)]">
           <div className="flex items-center gap-2">
@@ -3636,10 +3634,7 @@ function IdentityAndConnectorsTab({
               onSubmit={(e) => void handleEnrollMfa(e)}
               className="pt-4 border-t border-[var(--color-rule)] flex flex-wrap items-end gap-3"
             >
-              <div className="flex-1 min-w-[220px] space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Confirm your current password
-                </label>
+              <Field label="Confirm your current password" className="flex-1 min-w-[220px]">
                 <input
                   type="password"
                   autoComplete="current-password"
@@ -3647,7 +3642,7 @@ function IdentityAndConnectorsTab({
                   onChange={(e) => setEnrollPassword(e.target.value)}
                   className="g-input text-xs max-w-[260px]"
                 />
-              </div>
+              </Field>
               <div className="flex items-center gap-2">
                 <button type="submit" disabled={enrollingMfa} className="g-btn-primary h-9">
                   {enrollingMfa ? (
@@ -3766,10 +3761,7 @@ function IdentityAndConnectorsTab({
               onSubmit={(e) => void handleVerifyMfa(e)}
               className="pt-4 border-t border-[var(--color-rule)] flex flex-wrap items-end gap-3"
             >
-              <div className="flex-1 min-w-[200px] space-y-1">
-                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  2. Verify 6-digit authenticator code
-                </label>
+              <Field label="2. Verify 6-digit authenticator code" className="flex-1 min-w-[200px]">
                 <input
                   type="text"
                   inputMode="numeric"
@@ -3779,7 +3771,7 @@ function IdentityAndConnectorsTab({
                   placeholder="000000"
                   className="g-input font-mono text-sm tracking-[0.2em] max-w-[180px]"
                 />
-              </div>
+              </Field>
               <button type="submit" disabled={verifyingMfa} className="g-btn-primary h-9">
                 {verifyingMfa ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
@@ -3797,12 +3789,14 @@ function IdentityAndConnectorsTab({
               onSubmit={(e) => void handleDisableMfa(e)}
               className="p-3.5 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] flex flex-wrap items-end gap-3"
             >
-              <div className="flex-1 min-w-[220px] space-y-1">
-                <label className="block text-xs font-semibold text-[var(--verdict-critical)]">
-                  {mfaStatus?.enabled
+              <Field
+                label={
+                  mfaStatus?.enabled
                     ? 'Confirm disable MFA (enter current 6-digit code or recovery code)'
-                    : 'Cancel pending enrollment (no code required)'}
-                </label>
+                    : 'Cancel pending enrollment (no code required)'
+                }
+                className="flex-1 min-w-[220px]"
+              >
                 <input
                   type="text"
                   value={disableCode}
@@ -3810,12 +3804,9 @@ function IdentityAndConnectorsTab({
                   placeholder="6-digit TOTP or recovery code"
                   className="g-input font-mono text-xs max-w-[260px]"
                 />
-              </div>
+              </Field>
               {passwordRequired && mfaStatus?.enabled && (
-                <div className="min-w-[200px] space-y-1">
-                  <label className="block text-xs font-semibold text-[var(--verdict-critical)]">
-                    Current password
-                  </label>
+                <Field label="Current password" className="min-w-[200px]">
                   <input
                     type="password"
                     autoComplete="current-password"
@@ -3823,7 +3814,7 @@ function IdentityAndConnectorsTab({
                     onChange={(e) => setDisablePassword(e.target.value)}
                     className="g-input text-xs max-w-[220px]"
                   />
-                </div>
+                </Field>
               )}
               <div className="flex items-center gap-2">
                 <button type="submit" disabled={disablingMfa} className="g-btn-danger h-9">
@@ -4054,10 +4045,7 @@ function IdentityAndConnectorsTab({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Connector ID *
-                  </label>
+                <Field label="Connector ID *" compact>
                   <input
                     type="text"
                     value={connectorDraft.id}
@@ -4066,11 +4054,8 @@ function IdentityAndConnectorsTab({
                     className="g-input h-8 font-mono text-xs"
                     required
                   />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Display name
-                  </label>
+                </Field>
+                <Field label="Display name" compact>
                   <input
                     type="text"
                     value={connectorDraft.name}
@@ -4078,14 +4063,11 @@ function IdentityAndConnectorsTab({
                     placeholder="Low-to-High Dropzone"
                     className="g-input h-8 text-xs"
                   />
-                </div>
+                </Field>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    watch_subdir
-                  </label>
+                <Field label="watch_subdir" compact>
                   <input
                     type="text"
                     value={connectorDraft.watch_subdir}
@@ -4094,11 +4076,8 @@ function IdentityAndConnectorsTab({
                     }
                     className="g-input h-8 font-mono text-xs"
                   />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    output_subdir
-                  </label>
+                </Field>
+                <Field label="output_subdir" compact>
                   <input
                     type="text"
                     value={connectorDraft.output_subdir}
@@ -4107,11 +4086,8 @@ function IdentityAndConnectorsTab({
                     }
                     className="g-input h-8 font-mono text-xs"
                   />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    quarantine_subdir
-                  </label>
+                </Field>
+                <Field label="quarantine_subdir" compact>
                   <input
                     type="text"
                     value={connectorDraft.quarantine_subdir}
@@ -4120,14 +4096,11 @@ function IdentityAndConnectorsTab({
                     }
                     className="g-input h-8 font-mono text-xs"
                   />
-                </div>
+                </Field>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Directional policy
-                  </label>
+                <Field label="Directional policy" compact>
                   <select
                     value={connectorDraft.directional_policy_name}
                     onChange={(e) =>
@@ -4152,12 +4125,9 @@ function IdentityAndConnectorsTab({
                       </>
                     )}
                   </select>
-                </div>
+                </Field>
 
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Gatekeeper profile
-                  </label>
+                <Field label="Gatekeeper profile" compact>
                   <select
                     value={connectorDraft.profile_name}
                     onChange={(e) =>
@@ -4171,14 +4141,11 @@ function IdentityAndConnectorsTab({
                       </option>
                     ))}
                   </select>
-                </div>
+                </Field>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Poll interval (s)
-                  </label>
+                <Field label="Poll interval (s)" compact>
                   <input
                     type="number"
                     min={5}
@@ -4192,11 +4159,8 @@ function IdentityAndConnectorsTab({
                     }
                     className="g-input h-8 font-mono text-xs tabular-nums"
                   />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Source classification
-                  </label>
+                </Field>
+                <Field label="Source classification" compact>
                   <select
                     value={connectorDraft.classification}
                     onChange={(e) =>
@@ -4210,11 +4174,8 @@ function IdentityAndConnectorsTab({
                       </option>
                     ))}
                   </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Target classification
-                  </label>
+                </Field>
+                <Field label="Target classification" compact>
                   <select
                     value={connectorDraft.target_classification}
                     onChange={(e) =>
@@ -4231,7 +4192,7 @@ function IdentityAndConnectorsTab({
                       </option>
                     ))}
                   </select>
-                </div>
+                </Field>
               </div>
 
               <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--color-ink-2)]">
@@ -4419,10 +4380,7 @@ function IdentityAndConnectorsTab({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Provider ID *
-                    </label>
+                  <Field label="Provider ID *" compact>
                     <input
                       type="text"
                       value={ssoDraft.id}
@@ -4431,11 +4389,8 @@ function IdentityAndConnectorsTab({
                       className="g-input h-8 font-mono text-xs"
                       required
                     />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Display name
-                    </label>
+                  </Field>
+                  <Field label="Display name" compact>
                     <input
                       type="text"
                       value={ssoDraft.name}
@@ -4443,13 +4398,10 @@ function IdentityAndConnectorsTab({
                       placeholder="Agency OIDC"
                       className="g-input h-8 text-xs"
                     />
-                  </div>
+                  </Field>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Issuer URL *
-                  </label>
+                <Field label="Issuer URL *" compact>
                   <input
                     type="text"
                     value={ssoDraft.issuer_url}
@@ -4458,7 +4410,7 @@ function IdentityAndConnectorsTab({
                     className="g-input h-8 font-mono text-xs"
                     required
                   />
-                </div>
+                </Field>
 
                 <div className="space-y-1">
                   <label
@@ -4482,10 +4434,7 @@ function IdentityAndConnectorsTab({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Client ID *
-                    </label>
+                  <Field label="Client ID *" compact>
                     <input
                       type="text"
                       value={ssoDraft.client_id}
@@ -4494,11 +4443,8 @@ function IdentityAndConnectorsTab({
                       className="g-input h-8 font-mono text-xs"
                       required
                     />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Client secret variable (blank keeps the saved one)
-                    </label>
+                  </Field>
+                  <Field label="Client secret variable (blank keeps the saved one)" compact>
                     <input
                       type="text"
                       value={ssoDraft.client_secret_env}
@@ -4508,14 +4454,11 @@ function IdentityAndConnectorsTab({
                       placeholder="GANTRY_OIDC_CLIENT_SECRET"
                       className="g-input h-8 font-mono text-xs"
                     />
-                  </div>
+                  </Field>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Group claim
-                    </label>
+                  <Field label="Group claim" compact>
                     <input
                       type="text"
                       value={ssoDraft.group_claim}
@@ -4523,11 +4466,8 @@ function IdentityAndConnectorsTab({
                       placeholder="groups"
                       className="g-input h-8 font-mono text-xs"
                     />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Scopes
-                    </label>
+                  </Field>
+                  <Field label="Scopes" compact>
                     <input
                       type="text"
                       value={ssoScopesText}
@@ -4535,14 +4475,11 @@ function IdentityAndConnectorsTab({
                       placeholder="openid, profile, email"
                       className="g-input h-8 font-mono text-xs"
                     />
-                  </div>
+                  </Field>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Provider protocol
-                    </label>
+                  <Field label="Provider protocol" compact>
                     <select
                       aria-label="Provider protocol"
                       value={ssoDraft.kind}
@@ -4557,11 +4494,8 @@ function IdentityAndConnectorsTab({
                       <option value="oidc">OIDC (PKCE S256)</option>
                       <option value="oauth2">OAuth 2.0</option>
                     </select>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Redirect URI (absolute)
-                    </label>
+                  </Field>
+                  <Field label="Redirect URI (absolute)" compact>
                     <input
                       type="text"
                       value={ssoDraft.redirect_uri}
@@ -4569,7 +4503,7 @@ function IdentityAndConnectorsTab({
                       placeholder="https://gantry.agency.gov.au/api/v4/auth/oidc/callback"
                       className="g-input h-8 font-mono text-xs"
                     />
-                  </div>
+                  </Field>
                 </div>
 
                 <MappingRowsEditor

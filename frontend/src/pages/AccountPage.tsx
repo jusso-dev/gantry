@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { useCallback, useEffect, useState } from 'react';
 import { Lock, Moon, Plus, Sun, Trash2 } from 'lucide-react';
 import { authApi, userApi } from '../api/client';
@@ -8,6 +9,7 @@ import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { ConfirmModal, Modal } from '../components/Modal';
+import { Field } from '../components/Field';
 
 export function AccountPage() {
   const { user } = useAuth();
@@ -169,6 +171,17 @@ export function AccountPage() {
                 {(user?.roles ?? ['user']).join(', ')}
               </dd>
             </div>
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-[var(--color-muted)]">Two-factor authentication</dt>
+              <dd>
+                <Link
+                  to="/transfers?tab=identity"
+                  className="font-medium text-[var(--color-ink)] underline underline-offset-2"
+                >
+                  Set up or change
+                </Link>
+              </dd>
+            </div>
           </dl>
         </section>
 
@@ -327,10 +340,7 @@ export function AccountPage() {
           </p>
 
           <form onSubmit={handleCreateKey} className="flex flex-wrap items-end gap-3">
-            <div className="flex-1 min-w-[200px]">
-              <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                Key Name
-              </label>
+            <Field label="Key Name" className="flex-1 min-w-[200px]">
               <input
                 type="text"
                 value={keyName}
@@ -338,7 +348,7 @@ export function AccountPage() {
                 placeholder="e.g. mcp_agent_key"
                 className="g-input text-xs"
               />
-            </div>
+            </Field>
             <div>
               <div className="text-xs font-medium text-[var(--color-ink-2)] mb-1">
                 ACL Permissions

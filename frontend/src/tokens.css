@@ -106,7 +106,7 @@
 
   --color-ink: oklch(94.5% 0.004 80);
   --color-ink-2: oklch(75.5% 0.006 80);
-  --color-muted: oklch(60.5% 0.006 80);
+  --color-muted: oklch(65% 0.006 80);
 
   /* Crisp light-ink primary CTA on matte graphite */
   --color-accent: oklch(93.5% 0.004 80);
@@ -144,8 +144,8 @@
   --verdict-malicious-bg: oklch(69.0% 0.165 28 / 0.13);
   --verdict-malicious-rule: oklch(69.0% 0.165 28 / 0.30);
 
-  --verdict-critical: oklch(66.0% 0.185 22);
-  --verdict-critical-bg: oklch(66.0% 0.185 22 / 0.14);
+  --verdict-critical: oklch(69.0% 0.185 22);
+  --verdict-critical-bg: oklch(69.0% 0.185 22 / 0.14);
   --verdict-critical-rule: oklch(66.0% 0.185 22 / 0.34);
 
   --tlp-clear: oklch(70.0% 0.006 80);

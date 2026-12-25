@@ -26,6 +26,7 @@ import type {
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/Modal';
+import { useConfirm } from '../hooks/useConfirm';
 
 type RiskLevel = 'High' | 'Medium' | 'Low';
 
@@ -728,6 +729,7 @@ export function PoliciesPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [policies, setPolicies] = useState<CdrPolicy[]>([]);
@@ -842,7 +844,21 @@ export function PoliciesPage() {
     });
   }, [catalogueEntries, catalogueSearch, catalogueCategory]);
 
-  const handleSelectPolicy = (policy: CdrPolicy) => {
+  const handleSelectPolicy = async (policy: CdrPolicy) => {
+    if (
+      dirty &&
+      !(await confirm({
+        title: 'Discard your changes?',
+        confirmLabel: 'Discard changes',
+        message: (
+          <>
+            You changed <strong>{draft?.name}</strong> and did not save it.
+          </>
+        ),
+      }))
+    ) {
+      return;
+    }
     setSelectedName(policy.name);
     setDraft(structuredClone(policy));
     setDirty(false);
@@ -890,6 +906,17 @@ export function PoliciesPage() {
 
   const handleReset = async () => {
     if (!draft) return;
+    const isSure = await confirm({
+      title: 'Reset this policy?',
+      confirmLabel: 'Reset policy',
+      message: (
+        <>
+          All changes that were made to <strong>{draft.name}</strong> are lost, and the settings that came
+          with Gantry apply again.
+        </>
+      ),
+    });
+    if (!isSure) return;
     setResetting(true);
     try {
       const reset = await cdrApi.resetPolicy(draft.name);
@@ -907,6 +934,17 @@ export function PoliciesPage() {
 
   const handleDelete = async () => {
     if (!draft || isBuiltin) return;
+    const isSure = await confirm({
+      title: 'Delete this policy?',
+      confirmLabel: 'Delete policy',
+      message: (
+        <>
+          The settings of <strong>{draft.name}</strong> are deleted. Requests that name it are refused from
+          then on.
+        </>
+      ),
+    });
+    if (!isSure) return;
     setDeleting(true);
     const nameToDelete = draft.name;
     try {
@@ -1001,6 +1039,7 @@ export function PoliciesPage() {
 
   return (
     <div className="space-y-5">
+      {confirmDialog}
       {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -1078,7 +1117,7 @@ export function PoliciesPage() {
                   <button
                     key={pol.name}
                     type="button"
-                    onClick={() => handleSelectPolicy(pol)}
+                    onClick={() => void handleSelectPolicy(pol)}
                     className={`w-full text-left px-3.5 py-3 transition-colors duration-[var(--dur-short)] cursor-pointer relative ${
                       active
                         ? "bg-[var(--color-accent-soft)] before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-[3px] before:bg-[var(--color-accent)]"
@@ -1142,6 +1181,7 @@ export function PoliciesPage() {
                     onChange={(e) =>
                       updateDraft((p) => ({ ...p, description: e.target.value }))
                     }
+                    aria-label="Policy description"
                     placeholder="Policy description…"
                     className="g-input h-8 text-xs max-w-2xl"
                   />

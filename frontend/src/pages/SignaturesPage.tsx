@@ -6,6 +6,7 @@ import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
+import { Field } from '../components/Field';
 
 const STATUS_CYCLE: Record<SignatureStatus, SignatureStatus> = {
   DEPLOYED: 'NOISY',
@@ -192,6 +193,7 @@ export function SignaturesPage() {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Filter signatures"
             placeholder="Filter signatures by name, source, status…"
             className="g-input pl-9!"
           />
@@ -326,10 +328,7 @@ export function SignaturesPage() {
       >
         <div className="space-y-3.5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                Rule Name
-              </label>
+            <Field label="Rule Name">
               <input
                 type="text"
                 value={name}
@@ -337,22 +336,16 @@ export function SignaturesPage() {
                 placeholder="Custom_Suspicious_Rule"
                 className="g-input"
               />
-            </div>
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                Source
-              </label>
+            </Field>
+            <Field label="Source">
               <input
                 type="text"
                 value={source}
                 onChange={(e) => setSource(e.target.value)}
                 className="g-input"
               />
-            </div>
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-                Status
-              </label>
+            </Field>
+            <Field label="Status">
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as SignatureStatus)}
@@ -362,13 +355,10 @@ export function SignaturesPage() {
                 <option value="NOISY">NOISY</option>
                 <option value="DISABLED">DISABLED</option>
               </select>
-            </div>
+            </Field>
           </div>
 
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Description
-            </label>
+          <Field label="Description">
             <input
               type="text"
               value={description}
@@ -376,12 +366,9 @@ export function SignaturesPage() {
               placeholder="Short explanation of what this rule detects"
               className="g-input"
             />
-          </div>
+          </Field>
 
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              YARA Rule Definition
-            </label>
+          <Field label="YARA Rule Definition">
             <textarea
               rows={12}
               value={data}
@@ -389,7 +376,7 @@ export function SignaturesPage() {
               spellCheck={false}
               className="g-textarea font-mono text-xs leading-5 text-[var(--color-ink)]"
             />
-          </div>
+          </Field>
         </div>
       </Modal>
 

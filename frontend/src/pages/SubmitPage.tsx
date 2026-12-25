@@ -15,6 +15,7 @@ import { useAuth } from '../context/AuthContext';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize } from '../lib/format';
 import { useToast } from '../context/ToastContext';
+import { Field } from '../components/Field';
 
 type IntakeMode = 'file' | 'payload';
 
@@ -314,10 +315,7 @@ export function SubmitPage() {
                 </div>
               ) : (
                 <div className="space-y-3.5">
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                      URL, SHA-256 hash, or raw snippet
-                    </label>
+                  <Field label="URL, SHA-256 hash, or raw snippet">
                     <textarea
                       rows={5}
                       value={payloadText}
@@ -325,11 +323,8 @@ export function SubmitPage() {
                       placeholder="Paste https://example.invalid/payload, a 64-char SHA256 hash, or a suspicious PowerShell / JS / YARA snippet…"
                       className="g-textarea font-mono"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                      Artifact filename (optional)
-                    </label>
+                  </Field>
+                  <Field label="Artifact filename (optional)">
                     <input
                       type="text"
                       value={payloadName}
@@ -337,7 +332,7 @@ export function SubmitPage() {
                       placeholder="e.g. stage1.ps1 or invoice.url"
                       className="g-input"
                     />
-                  </div>
+                  </Field>
                 </div>
               )}
             </div>
@@ -353,10 +348,7 @@ export function SubmitPage() {
 
             <div className="p-4 space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                    Description
-                  </label>
+                <Field label="Description" className="md:col-span-2">
                   <input
                     type="text"
                     value={description}
@@ -364,7 +356,7 @@ export function SubmitPage() {
                     placeholder="Optional case number, ticket ID, or triage context"
                     className="g-input"
                   />
-                </div>
+                </Field>
 
                 {mode === 'file' && (
                   <div className="md:col-span-2">
@@ -395,10 +387,7 @@ export function SubmitPage() {
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                    Classification
-                  </label>
+                <Field label="Classification">
                   <select
                     value={classification}
                     onChange={(e) => setClassification(e.target.value)}
@@ -410,12 +399,9 @@ export function SubmitPage() {
                       </option>
                     ))}
                   </select>
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                    Priority
-                  </label>
+                <Field label="Priority">
                   <select
                     value={priority}
                     onChange={(e) => setPriority(Number(e.target.value))}
@@ -427,12 +413,9 @@ export function SubmitPage() {
                       </option>
                     ))}
                   </select>
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                    TTL (days)
-                  </label>
+                <Field label="TTL (days)">
                   <input
                     type="number"
                     min={1}
@@ -441,12 +424,9 @@ export function SubmitPage() {
                     onChange={(e) => setTtl(Number(e.target.value) || 30)}
                     className="g-input tabular-nums"
                   />
-                </div>
+                </Field>
 
-                <div>
-                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                    Max extraction depth
-                  </label>
+                <Field label="Max extraction depth">
                   <input
                     type="number"
                     min={0}
@@ -455,7 +435,7 @@ export function SubmitPage() {
                     onChange={(e) => setMaxDepth(Math.max(0, Number(e.target.value) || 0))}
                     className="g-input tabular-nums"
                   />
-                </div>
+                </Field>
               </div>
 
               <div className="flex flex-wrap gap-5 pt-3 border-t border-[var(--color-rule)]">

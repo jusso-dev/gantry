@@ -309,6 +309,7 @@ export function Layout() {
                   type="text"
                   value={quickQuery}
                   onChange={(e) => setQuickQuery(e.target.value)}
+                  aria-label="Search"
                   placeholder="Search hashes, submissions, alerts, YARA…"
                   className="g-input h-8 pl-8 pr-3 sm:pr-8 text-xs bg-[var(--color-paper-2)]"
                 />

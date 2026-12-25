@@ -97,8 +97,8 @@ That is 33 controls. `On Disallowed Member` and the toggles are not counted. The
 | Control | Type | Default | Validation | Action / API |
 | --- | --- | --- | --- | --- |
 | Description | Text input, placeholder `Policy description…` | The policy's stored description | None in the UI; the backend stores any string | Edits the draft and sets `Unsaved Changes`. Disabled for non-administrators. |
-| `Reset to Defaults` | Button, built-in policies only, administrators only | — | Backend accepts only `default`, `strict`, `permissive` | `POST /api/v4/cdr/policy/{name}/reset/`. Overwrites the stored policy with the server's shipped preset. **No confirmation prompt.** Disabled while saving or resetting; shows a spinner while running. |
-| `Delete` | Danger button, custom policies only, administrators only | — | Backend rejects built-in names (400) and policies still used by a Gatekeeper profile (409) | `DELETE /api/v4/cdr/policy/{name}/`. **No confirmation prompt.** Disabled while saving or deleting. |
+| `Reset to Defaults` | Button, built-in policies only, administrators only | — | Backend accepts only `default`, `strict`, `permissive` | `POST /api/v4/cdr/policy/{name}/reset/`. Overwrites the stored policy with the server's shipped preset. Asks first (**Reset this policy?**). Disabled while saving or resetting; shows a spinner while running. |
+| `Delete` | Danger button, custom policies only, administrators only | — | Backend rejects built-in names (400) and policies still used by a Gatekeeper profile (409) | `DELETE /api/v4/cdr/policy/{name}/`. Asks first (**Delete this policy?**). Disabled while saving or deleting. |
 | `Save Policy` / `Saving…` | Primary button, administrators only | — | See [Backend validation and clamping](#backend-validation-and-clamping) | `PUT /api/v4/cdr/policy/{name}/` with the full draft. Enabled even when nothing has changed. Disabled only while a save is running. |
 
 ### Rule matrices (PDF, OOXML, HTML & SVG, Images)
@@ -287,7 +287,7 @@ The server catalogue holds 64 entries (`crates/gantry-models/src/cdr.rs`):
    1. the `?policy=` query parameter;
    2. otherwise `default`;
    3. if that name is not in the list, the first policy.
-3. Click a policy in the rail. The workspace loads that policy and any unsaved edits to the previous one are **discarded without warning**. The URL changes to `?policy=<name>`.
+3. Click a policy in the rail. The workspace loads that policy. If you have unsaved edits, it asks before it discards them. The URL changes to `?policy=<name>`.
 4. Read the distribution strip and each section. Non-administrators see all controls disabled.
 
 ### 2. Tune a built-in policy (administrator)
@@ -308,7 +308,7 @@ The change applies to subsequent CDR runs, ICAP requests and Gatekeeper evaluati
 ### 3. Reset a built-in policy to shipped defaults (administrator)
 
 1. Select a built-in policy.
-2. Click `Reset to Defaults`. There is no confirmation.
+2. Click `Reset to Defaults`, then `Reset policy`.
 3. **Success:** toast `Reset "<name>" policy to built-in defaults`. The draft is replaced with the server preset.
 4. **Failure:** toast with the server message, or `Failed to reset policy "<name>"`.
 
@@ -337,7 +337,7 @@ This is the same as flow 2, except the header shows `Custom Policy` and the seco
 ### 6. Delete a custom policy (administrator)
 
 1. Select a policy with a `Custom` badge.
-2. Click `Delete`. There is no confirmation.
+2. Click `Delete`, then `Delete policy`.
 3. **Success:** toast `Deleted custom policy "<name>"`. The policy leaves the rail and the first remaining policy is selected.
 4. **Failure:**
    - 409 `Cannot delete CDR policy '<name>': still referenced by Gatekeeper profile(s): <list>`. Change those profiles' CDR policy on the Gatekeeper page first.
@@ -393,8 +393,6 @@ This is the same as flow 2, except the header shows `Custom Policy` and the seco
    - `Max Expansion Ratio`: UI minimum 2, backend 1.
 
    A policy stored outside the UI range through the API is shown clamped once someone edits it (`PoliciesPage.tsx:1430, 1655-1656, 1678`).
-4. `Delete` and `Reset to Defaults` act immediately, with no confirmation (`PoliciesPage.tsx:1151, 1165`).
-5. Switching policy discards unsaved edits silently (`PoliciesPage.tsx:840-845`).
 6. The keystroke clamping on number fields makes some values hard to type (`PoliciesPage.tsx:1340, 1372, 1400, 1437, 1615, 1637, 1660, 1683, 1706`).
 
 ## Related API endpoints

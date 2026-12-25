@@ -156,7 +156,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Record the decision',
-            body: 'Approve & release, Mark remediated or Reject. There is no confirmation dialog. Approve shows `Transfer "<file>" approved and released.`; Reject sets `Rejected`; Mark remediated sets `Remediated` without releasing the payload. Reject and remediate also revoke any external shares bound to that transfer. Every decision is written to the audit log.',
+            body: 'Approve & release, Mark remediated or Reject. Approve asks first and says which file goes where; then it shows `Transfer "<file>" approved and released.`; Reject sets `Rejected`; Mark remediated sets `Remediated` without releasing the payload. Reject and remediate also revoke any external shares bound to that transfer. Every decision is written to the audit log.',
           },
           {
             title: 'If approval is refused',
@@ -273,7 +273,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Click Revoke on the share',
-            body: 'There is no confirmation. Success shows `Revoked external share for "<entity>".` and the status becomes `Revoked`. Only the creator or an admin can revoke; others get `403 "Only the share creator or an administrator may revoke this share"`.',
+            body: 'Click Revoke share to confirm. Success shows `Revoked external share for "<entity>".` and the status becomes `Revoked`. Only the creator or an admin can revoke; others get `403 "Only the share creator or an administrator may revoke this share"`.',
           },
         ],
         paragraphs: ['Gantry also revokes a share automatically after 10 wrong passphrase attempts.'],
@@ -538,8 +538,8 @@ export const PAGES: DocPage[] = [
         ],
         callout: {
           tone: 'info',
-          title: 'No confirmation dialog',
-          body: 'Approve & release, Mark remediated and Reject act immediately.',
+          title: 'Only approving asks first',
+          body: 'Approve & release asks first, because a released file cannot be called back. Mark remediated and Reject act at once.',
         },
       },
       {
@@ -833,7 +833,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Revoke',
-                'On every share not already revoked; no confirmation',
+                'On every share not already revoked; asks first',
                 '`DELETE /api/v4/shares/{id}`.',
               ],
             },
@@ -1119,7 +1119,7 @@ export const PAGES: DocPage[] = [
               ],
             },
             { cells: ['Edit (pencil)', '—', 'Loads the connector into the form.'] },
-            { cells: ['Delete (bin)', 'No confirmation', '`DELETE /api/v4/transfer/connectors/{id}`.'] },
+            { cells: ['Delete (bin)', 'Asks first', '`DELETE /api/v4/transfer/connectors/{id}`.'] },
             { cells: ['Reset', '—', 'Clears the form to defaults.'] },
             {
               cells: [
@@ -1176,7 +1176,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Provider row',
                 '—',
-                'Name, ID, `Enabled`/`Disabled`, issuer, `Client: <id>`, `Claim: <claim>`, and whether new people get an account; pencil to edit, bin to delete (no confirmation).',
+                'Name, ID, `Enabled`/`Disabled`, issuer, `Client: <id>`, `Claim: <claim>`, and whether new people get an account; pencil to edit, bin to delete (asks first).',
               ],
             },
             { cells: ['Reset', '—', 'Clears the form.'] },
