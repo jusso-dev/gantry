@@ -1074,7 +1074,7 @@ export const PAGES: DocPage[] = [
           'The header shows a static `TLP:RED Outbound Guard Active` badge; it is always shown and is not driven by configuration.',
           'Synchronous scan ingress: a Copy URL button and `POST {origin}/api/v4/ingest/`. The description mentions `persist=malicious|always|never`; the server accepts `malicious_only` (alias `malicious`), `always` and `never`.',
           'Model Context Protocol (MCP): a Copy URL button and `POST {origin}/api/v4/mcp`, with the JSON-RPC 2.0 methods `initialize`, `tools/list` and `tools/call`.',
-          'Four text-only reference cards describe external engines: ClamAV (`clamd` INSTREAM, `GANTRY_CLAMD_ADDR`), OPSWAT MetaDefender Cloud v4 (`GANTRY_METADEFENDER_API_KEY`), VirusTotal v3 (`GANTRY_VT_API_KEY`) and CAPEv2 Sandbox & CDR Hook (`GANTRY_CAPE_URL` / `GANTRY_CAPE_TOKEN`, optional `GANTRY_DANGERZONE_CMD`). Configure these on Services or with environment variables.',
+          'Four text-only reference cards describe external engines: ClamAV (`clamd` INSTREAM, `GANTRY_CLAMD_ADDR`), OPSWAT MetaDefender Cloud v4 (`GANTRY_METADEFENDER_API_KEY`), VirusTotal v3 (`GANTRY_VT_API_KEY`) and CAPEv2 Sandbox (`GANTRY_CAPE_URL` / `GANTRY_CAPE_TOKEN`). Configure these on Services or with environment variables.',
           'Copy buttons show a tick and Copied for 1.6 seconds; clipboard failures are ignored.',
         ],
       },

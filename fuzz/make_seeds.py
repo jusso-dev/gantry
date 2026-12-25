@@ -47,6 +47,32 @@ def png():
             + chunk(b"tEXt", b"Comment\0PROTECTED") + chunk(b"IDAT", zlib.compress(b"\0" + b"\x7f" * 6 + b"\0" + b"\x10" * 6)) + chunk(b"IEND", b""))
 
 
+def lnk():
+    """A shortcut to `cmd /c echo hi` with every part that has a length in front of it."""
+    text = lambda t: struct.pack("<H", len(t)) + t.encode("utf-16-le")
+    path = b"C:\\Windows\\cmd.exe\0"
+    info = struct.pack("<7I", 28 + len(path) + 1, 28, 1, 0, 28, 0, 28 + len(path)) + path + b"\0"
+    items = struct.pack("<H", 5) + b"\x2fC\0" + b"\0\0"
+    blocks = struct.pack("<4I", 0x60, 0xA0000003, 0x58, 0) + b"pc".ljust(80, b"\0") + b"\0" * 4
+    head = struct.pack("<I", 76) + bytes.fromhex("0114020000000000c000000000000046") + struct.pack("<I", 0x80 | 0x7F)
+    return (head.ljust(76, b"\0") + struct.pack("<H", len(items)) + items + info
+            + text("a") + text(".\\cmd.exe") + text("C:\\") + text("/c echo hi") + text("a.ico") + blocks)
+
+
+def iso():
+    """A disk image with one file, which a Joliet list names too."""
+    def entry(sector, size, flags, name):
+        body = struct.pack("<BI", 0, sector) + struct.pack(">I", sector) + struct.pack("<I", size) + struct.pack(">I", size)
+        body += bytes(7) + bytes([flags, 0, 0, 1, 0, 0, 1, len(name)]) + name + b"\0" * (1 - len(name) % 2)
+        return bytes([len(body) + 1]) + body
+    def volume(kind, escape, root):
+        return (bytes([kind]) + b"CD001\1").ljust(88, b"\0") + escape.ljust(68, b"\0") + entry(root, 2048, 2, b"\0")
+    sectors = {16: volume(1, b"", 20), 17: volume(2, b"%/E", 21), 18: b"\xffCD001\1", 22: b"MZ hi",
+               20: entry(20, 2048, 2, b"\0") + entry(20, 2048, 2, b"\1") + entry(22, 5, 0, b"A.EXE;1"),
+               21: entry(21, 2048, 2, b"\0") + entry(21, 2048, 2, b"\1") + entry(22, 5, 0, "a b.exe".encode("utf-16-be"))}
+    return b"".join(sectors.get(n, b"").ljust(2048, b"\0") for n in range(23))
+
+
 CARD = "Card 4111 1111 1111 1111"
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
@@ -78,6 +104,11 @@ FILES = {
     "png": png(),
     "gif": b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xfe\x03abc\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;",
     "bmp": b"BM" + struct.pack("<IHHIIiiHHIIiiII", 58, 0, 0, 54, 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0) + b"\x10\x20\x30\x00",
+    "lnk": lnk(),
+    "url": b"[InternetShortcut]\r\nURL=file://a.example/b\r\nIconFile=\\\\b.example\\c.ico\r\n",
+    "iso": iso(),
+    "one": bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3") + bytes(64) + bytes.fromhex("e716e3bd65261145a4c48d4d0b7a9eac")
+    + struct.pack("<Q", 5) + bytes(12) + b"MZ hi",
     "bin": b"MZ" + b"\0" * 58 + struct.pack("<I", 64) + b"PE\0\0" + b"\0" * 100,
 }
 icap = (b"REQMOD icap://x/check?policy=default&outbound=true ICAP/1.0\r\nHost: x\r\nAllow: 204\r\nPreview: 0\r\nEncapsulated: req-hdr=0, req-body=%d\r\n\r\n")

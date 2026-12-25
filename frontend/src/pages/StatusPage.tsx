@@ -1240,7 +1240,7 @@ export function StatusPage() {
               <p className="text-[11px] text-[var(--color-muted)]">
                 Pure-Rust TCP <code className="font-mono text-[var(--color-ink-2)]">zINSTREAM</code> scanner (zero C deps). Configure via{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CLAMD_ADDR</code> or{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">ClamAvService</code> config{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">ClamAV</code> service config{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">addr</code>.
               </p>
             </div>
@@ -1252,7 +1252,7 @@ export function StatusPage() {
               <p className="text-[11px] text-[var(--color-muted)]">
                 Multi-engine AV hash lookup (<code className="font-mono text-[var(--color-ink-2)]">/v4/hash/&#123;sha256&#125;</code>). Set{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">GANTRY_METADEFENDER_API_KEY</code> or{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">MetaDefenderService</code>{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">MetaDefender</code> service{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">api_key</code>.
               </p>
             </div>
@@ -1264,20 +1264,19 @@ export function StatusPage() {
               <p className="text-[11px] text-[var(--color-muted)]">
                 Hash reputation & engine breakdown (<code className="font-mono text-[var(--color-ink-2)]">/api/v3/files/&#123;sha256&#125;</code>). Set{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">GANTRY_VT_API_KEY</code> or{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">VirusTotalService</code>{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">VirusTotal</code> service{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">api_key</code>.
               </p>
             </div>
 
             <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
               <div className="text-xs font-semibold text-[var(--color-ink)]">
-                CAPEv2 Sandbox & CDR Hook
+                CAPEv2 Sandbox
               </div>
               <p className="text-[11px] text-[var(--color-muted)]">
                 Dynamic detonation & process trees via{' '}
                 <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_URL</code> /{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_TOKEN</code>; optional pixel CDR via{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_DANGERZONE_CMD</code>.
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_TOKEN</code>.
               </p>
             </div>
           </div>

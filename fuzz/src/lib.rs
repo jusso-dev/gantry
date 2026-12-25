@@ -6,10 +6,10 @@ use mail_parser::{MessageParser, PartKind};
 use scraper::Html;
 
 /// File names the first input byte chooses between. `make_seeds.py` uses the same order.
-pub const NAMES: [&str; 23] = [
+pub const NAMES: [&str; 27] = [
     "a.docx", "a.docm", "a.xlsx", "a.pptx", "a.odt", "a.pdf", "a.rtf", "a.eml", "a.csv", "a.html",
     "a.svg", "a.zip", "a.jpg", "a.png", "a.gif", "a.bmp", "a.webp", "a.bin", "a.xhtml", "a.xml",
-    "a.bat", "a.txt", "a.json",
+    "a.bat", "a.txt", "a.json", "a.lnk", "a.url", "a.iso", "a.one",
 ];
 
 /// Split fuzzer input into a file name and the file's content.

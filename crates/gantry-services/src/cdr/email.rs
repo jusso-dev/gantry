@@ -1725,6 +1725,15 @@ fn process_mime_entity(
         }
         kept_headers.push(hdr.clone());
     }
+    // Some mail programs pass over blank lines at the start of a message. Without any header, they
+    // would take the first lines of the text for headers, which was checked as text.
+    if is_top_level && kept_headers.is_empty() {
+        entity_modified = true;
+        kept_headers.push(ParsedHeader {
+            name: "MIME-Version".to_string(),
+            value: "1.0".to_string(),
+        });
+    }
 
     let ct_raw = find_header(&kept_headers, "content-type").unwrap_or("text/plain");
     let (content_type, ct_params) = match parse_mime_header_params_strict(ct_raw, true) {
@@ -2847,6 +2856,28 @@ mod tests {
         assert!(rep2.sanitisation_items.is_empty());
         assert!(rep2.issue_items.is_empty());
         assert_eq!(out2.as_deref(), Some(clean.as_slice()));
+    }
+
+    #[test]
+    fn a_message_never_starts_with_its_text() {
+        let eml = b"Received: from a by b\r\nX-Mailer: c\r\n\r\n\
+                    Content-Type: text/html\r\n\r\n<script>a()</script>\r\n";
+        let (sha, mut nested) = (sha256_hex(eml), 0);
+        let policy = CdrPolicy::preset_default();
+        let now = Instant::now();
+        let (_, clean) = protect_eml(
+            eml,
+            "document/email",
+            "a.eml",
+            "a.eml",
+            &sha,
+            &policy,
+            0,
+            &mut nested,
+            now,
+        );
+        let clean = String::from_utf8(clean.unwrap()).unwrap();
+        assert!(clean.starts_with("MIME-Version: 1.0\r\n\r\n"), "{clean}");
     }
 
     #[test]

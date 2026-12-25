@@ -1531,7 +1531,7 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         }
     } else if ftype == "archive/iso" {
         extract_iso(data, params, &mut state, &mut out);
-    } else if ftype == "document/office/onenote" {
+    } else if ftype == "document/onenote" {
         state.container_format = "ONENOTE".to_string();
         for (n, file) in onenote_files(data).into_iter().enumerate() {
             if state.limit_reached(params.max_extracted) {

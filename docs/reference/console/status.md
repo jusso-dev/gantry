@@ -106,7 +106,7 @@ Header **Fast-path ingress & MCP endpoints** with a static badge `TLP:RED Outbou
 | **Synchronous scan ingress** | **Copy URL** button, `POST {origin}/api/v4/ingest/`, and the description `Strelka-inspired synchronous endpoint … (persist=malicious|always|never).` The server's accepted values are `malicious_only` (alias `malicious`), `always`, `never` (`crates/gantry-server/src/routes/ingest.rs:232-240`). |
 | **Model Context Protocol (MCP)** | **Copy URL** button, `POST {origin}/api/v4/mcp`, and a description of the JSON-RPC 2.0 methods `initialize`, `tools/list`, `tools/call`. |
 
-Below, four static reference cards for external engines: **ClamAV (`clamd` INSTREAM)** (`GANTRY_CLAMD_ADDR` or `ClamAvService` config `addr`), **OPSWAT MetaDefender Cloud v4** (`GANTRY_METADEFENDER_API_KEY` or `MetaDefenderService` `api_key`), **VirusTotal v3** (`GANTRY_VT_API_KEY` or `VirusTotalService` `api_key`), **CAPEv2 Sandbox & CDR Hook** (`GANTRY_CAPE_URL` / `GANTRY_CAPE_TOKEN`, optional `GANTRY_DANGERZONE_CMD`). These are text only; configure the services on the [Services](services.md) page or with environment variables.
+Below, four static reference cards for external engines: **ClamAV (`clamd` INSTREAM)** (`GANTRY_CLAMD_ADDR` or `ClamAV` service config `addr`), **OPSWAT MetaDefender Cloud v4** (`GANTRY_METADEFENDER_API_KEY` or `MetaDefender` service `api_key`), **VirusTotal v3** (`GANTRY_VT_API_KEY` or `VirusTotal` service `api_key`), **CAPEv2 Sandbox** (`GANTRY_CAPE_URL` / `GANTRY_CAPE_TOKEN`). These are text only; configure the services on the [Services](services.md) page or with environment variables.
 
 Copy buttons show a tick and `Copied` for 1.6 seconds; clipboard failures are silently ignored.
 

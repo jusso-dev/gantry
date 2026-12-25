@@ -290,13 +290,10 @@ mod tests {
             (at(0, b"!<arch>\ndebian-binary   "), "archive/ar"),
             (
                 at(0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D"),
-                "document/office/onenote",
+                "document/onenote",
             ),
-            (at(4, b"Standard Jet DB"), "document/office/access"),
-            (
-                at(0, b"\0\x01\0\0Standard ACE DB"),
-                "document/office/access",
-            ),
+            (at(4, b"Standard Jet DB"), "document/access"),
+            (at(0, b"\0\x01\0\0Standard ACE DB"), "document/access"),
             (disk, "archive/dmg"),
         ] {
             assert_eq!(identify_bytes(&data).file_type, expected);

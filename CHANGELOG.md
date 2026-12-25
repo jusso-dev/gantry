@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **A cleaned email could start with its text instead of its headers**, if all of its headers were ones that are removed. Some mail programs then read the first lines of the text as headers, which could turn text that was checked as such into a web page with scripts.
 - **The names of people who changed a table, a section, or the end of a paragraph stayed in Word files** that went through the rebuild with "accept tracked changes". These records are now removed too.
 - **Disk images and other containers that Gantry cannot open counted as fully scanned.** ISO, VHD, WIM, RPM, OneNote, Outlook data files, and about 30 more are now recognised, and a scan of one is incomplete. The same goes for a TAR archive that is damaged halfway.
 - **Files attached to a PDF and its scripts were not analysed.** A PDF with a program or a macro document attached to it got a complete scan without anybody looking at the attachment. Both are now unpacked and analysed as files of their own, also when they are in compressed parts of the PDF.

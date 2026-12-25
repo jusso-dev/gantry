@@ -1769,7 +1769,16 @@ fn protect_pdf_lopdf(
     doc.renumber_objects();
 
     let mut out_cursor = Cursor::new(Vec::new());
-    if let Err(err) = doc.save_to(&mut out_cursor) {
+    let has_root = matches!(
+        doc.trailer.get(b"Root").and_then(Object::as_reference),
+        Ok(root) if matches!(doc.objects.get(&root), Some(Object::Dictionary(_)))
+    );
+    let saved = if has_root {
+        doc.save_to(&mut out_cursor).map_err(|err| err.to_string())
+    } else {
+        Err("nothing is left of the document".to_string())
+    };
+    if let Err(err) = saved {
         collector.record_issue(
             1012,
             "PDF-MALFORMED",
