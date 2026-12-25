@@ -8,6 +8,7 @@ pub mod events;
 pub mod filestore;
 pub mod query;
 mod query_dates;
+mod rekey;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +17,8 @@ use chrono::{DateTime, Utc};
 use gantry_markings::ClassificationEngine;
 
 pub use crypto::{
-    is_encrypted_blob, is_encrypted_string, is_fips_mode, master_key_custody_source, AtRestCipher,
+    blob_key_id, is_encrypted_blob, is_encrypted_string, is_fips_mode, master_key_custody_source,
+    AtRestCipher,
 };
 pub use datastore::{
     all_schemas, compute_audit_entry_hash, hash_api_key, hash_password, redact_analysis_result,
@@ -36,6 +38,8 @@ pub use query::{
     compile_ast, compile_query, compile_sort, parse_query, CompareOp, CompiledQuery, FieldDef,
     FieldType, QueryAst, SqlValue, TableSchema,
 };
+
+pub use rekey::{change_master_key, sync_directory, write_private, DataDirLock, Rekeyed};
 
 /// Unified storage facade bundling the SQLite datastore, content-addressed filestore,
 /// real-time event hub, and classification engine.

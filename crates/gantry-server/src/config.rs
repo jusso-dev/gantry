@@ -239,6 +239,11 @@ pub struct ServerConfig {
     #[arg(long, value_name = "BACKUP")]
     pub restore: Option<PathBuf>,
 
+    /// Encrypt everything in `--data-dir` with the master key in this file, and exit. If there is no
+    /// such file, a new key is made. Gantry must be stopped.
+    #[arg(long, value_name = "FILE")]
+    pub change_master_key: Option<PathBuf>,
+
     /// Verify the SHA-256 tamper-evident hash chain over `audit_log` in `--data-dir` and exit
     /// (`0` if valid, `1` if tampered).
     #[arg(long, default_value_t = false)]

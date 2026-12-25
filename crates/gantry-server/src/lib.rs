@@ -14,6 +14,7 @@ pub mod health;
 pub mod icap;
 mod icap_names;
 mod icap_text;
+pub mod master_key;
 mod policies;
 pub mod response;
 pub mod routes;

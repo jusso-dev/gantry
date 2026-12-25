@@ -383,8 +383,26 @@ When a key is active, new writes of these values are encrypted:
 | Threat intelligence platform connectors | `tip_connectors` table |
 | File content | `filestore/` blobs (`GNTE1` envelope bound to the file's SHA-256) |
 
-- Existing plaintext values and blobs are still readable after encryption is enabled. They are not re-encrypted; only new writes are.
-- No key rotation or re-encryption command exists in the code.
+- What was stored before encryption was turned on stays readable and is not encrypted by itself. `--change-master-key` encrypts it.
+
+### Changing the master key
+
+```bash
+systemctl stop gantry
+sudo -u gantry gantry --data-dir /var/lib/gantry --change-master-key /secure/new-master.key
+systemctl start gantry
+```
+
+- **The file has the new key** (64 hexadecimal characters, or Base64 of 32 bytes; mode `0600`). If there is no such file, Gantry makes a new key and writes it there.
+- **Everything is encrypted again:** stored files, second factors, and the settings of SIEM sinks, single sign-on, and threat intelligence connectors. What was not encrypted before is encrypted as well. To encrypt older data with the key that you have, name that key: `--change-master-key /var/lib/gantry/gantry.master.key`.
+- **Gantry has to be stopped,** and the command checks that. Every stored file is read and written once, so the time depends on the disk.
+- **An interruption does no harm.** Run the same command again, and it goes on where it stopped. Until it has finished, Gantry does not start.
+- If the key is in the data directory, Gantry uses the new one from then on. The previous one is kept next to it as `gantry.master.key.<id>`. If you give the key with `GANTRY_MASTER_KEY` or `GANTRY_MASTER_KEY_FILE`, change that before you start Gantry.
+- **Keep the previous key as long as you keep backups from its time,** but not on this machine.
+- Files that cannot be read with the previous key either are listed and left as they are.
+- The audit log records the change (`storage.master_key.change`).
+
+This protects what is stored from now on. Somebody who already has a copy of the old data and the old key can still read that copy.
 
 ### Losing or changing the master key
 
@@ -451,7 +469,7 @@ Example: `GANTRY_CDR_SANDBOX=false` (development only)
 
 ## 8. One-shot command-line modes
 
-These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--backup`, `--verify-backup`, `--restore`, `--healthcheck`.
+These flags run a task and exit instead of starting the server. They have no environment variables. Gantry checks them in this order: `--cdr-worker`, `--parser-worker`, `--sandbox-selftest`, `--verify-audit-log`, `--backup`, `--verify-backup`, `--restore`, `--change-master-key`, `--healthcheck`.
 
 | Flag | Value | Exit codes | Description |
 | :--- | :--- | :--- | :--- |
@@ -460,6 +478,7 @@ These flags run a task and exit instead of starting the server. They have no env
 | `--backup <DIRECTORY>` | Directory for backups | `0` complete; `1` failed | Backs up `--data-dir` into a new directory under this one while Gantry runs, and prints what is in it as JSON. The keys are not included. See `docs/BACKUP_AND_DR.md`. |
 | `--verify-backup <BACKUP>` | One backup | `0` can be restored; `1` cannot | Compares every file of the backup with its digest, and checks its database and audit log. Changes nothing. |
 | `--restore <BACKUP>` | One backup | `0` restored; `1` failed | Checks the backup and restores it into `--data-dir`, which must be empty except for the two key files. |
+| `--change-master-key <FILE>` | File with the new key | `0` done; `1` failed | Encrypts everything in `--data-dir` with another master key. Gantry must be stopped. See [Changing the master key](#changing-the-master-key). |
 | `--sandbox-selftest` | (none) | `0` on success; non-zero on failure | Applies the worker sandbox and runs a small CDR job. With `--sandbox-selftest-probe=<open|socket|exec>`, then attempts that forbidden action; on Linux with seccomp the process is expected to be killed. Fails with an error if the probe was not killed. |
 | `--help`, `-h` | (none) | `0` | Built-in clap help. Hidden flags are not listed. |
 | `--version`, `-V` | (none) | `0` | Built-in clap version. |
@@ -900,6 +919,7 @@ Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): callback delivery, SI
 | `transfers/` | Admin, when creating watched folder connectors | Connector watch, output and quarantine subfolders. All connector paths are confined under this folder. | Inherits | Pending files in those folders are lost. |
 | `sinks/` | API, when an NDJSON sink is given a bare file name | Elastic NDJSON output | Inherits | Log output only. |
 | `health.sock` | Server start | Socket for `gantry --healthcheck` | `0600` | Made again at the next start. |
+| `gantry.lock` | Server start | Shows that a Gantry is running, so that the master key is not changed at the same time | `0600` | Made again at the next start. |
 | `gantry.master.key` | Server, with `--encrypt-at-rest` and no other key source | AES-256-GCM master key (hex) | `0600` | **Not recoverable.** Encrypted secrets and blobs are unreadable (see §6). |
 | `.gantry.master.key.<uuid>.tmp` | Server, transient | Atomic key creation | `0600` | Safe to delete when the server is stopped. |
 | `agency_signing_key.pem` | Server, if no other signing key source | Ed25519 signing key (PKCS#8 PEM) | `0600` (enforced on load) | A new key is generated on next start; distribute the new public key (see §6). |
@@ -1166,6 +1186,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `--bind` / `GANTRY_BIND` | 2 |
 | `--callback-secret` / `GANTRY_CALLBACK_SECRET` | 11 |
 | `--cdr-sandbox` / `GANTRY_CDR_SANDBOX` | 7 |
+| `--change-master-key` | 6, 8 |
 | `--cdr-worker` | 7 |
 | `--classification-preset` / `GANTRY_CLASSIFICATION_PRESET` | 2 |
 | `--cookie-secure` / `GANTRY_COOKIE_SECURE` | 5 |

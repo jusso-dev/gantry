@@ -194,5 +194,6 @@ Then put the keys into the new volume, use it for `/data` in `docker-compose.yml
 - **Copying the files before the database:** the backup can lack files that the database names. Use `--backup`, or copy the database first.
 - **Mixing an old database with a leftover `gantry.db-wal`:** restore into an empty directory. `--restore` insists on it.
 - **Forgetting `gantry.master.key`:** with `GANTRY_ENCRYPT_AT_REST=true`, stored files and secrets (`user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`) cannot be read without the exact original key. Gantry refuses to start in that case and names the key it needs, rather than making a new one.
+- **Changing the master key and forgetting the old one:** a backup needs the key of its time. `backup.json` names it. See [Changing the master key](reference/CONFIGURATION.md#changing-the-master-key).
 - **Keys and data in one place:** keep `gantry.master.key` and `agency_signing_key.pem` away from the backups.
 - **Restoring deleted files:** a backup still has what was deleted after it was made. After a restore, delete it again.

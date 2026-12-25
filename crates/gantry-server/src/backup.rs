@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use gantry_store::Datastore;
+use gantry_store::{sync_directory, write_private, Datastore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -79,7 +79,7 @@ pub fn create(data_dir: &Path, root: &Path) -> Result<(PathBuf, BackupManifest)>
         }
     };
     fs::rename(&partial, &finished)?;
-    sync_dir(&root)?;
+    sync_directory(&root)?;
     Ok((finished, manifest))
 }
 
@@ -95,9 +95,14 @@ fn fill(
     let mut sums = BTreeMap::from([(DATABASE.to_string(), digest(&database)?)]);
     let mut bytes = fs::metadata(&database)?.len();
 
+    let copied = Datastore::open_read_only(&database)?;
+    let master_key_id = copied.master_key_id()?;
     let before = match previous {
-        Some(previous) => read_sums(previous)?,
-        None => BTreeMap::new(),
+        // With another key, the same files are encrypted differently.
+        Some(previous) if read_manifest(previous)?.master_key_id == master_key_id => {
+            read_sums(previous)?
+        }
+        _ => BTreeMap::new(),
     };
     let mut unchanged_files = 0;
     for directory in DIRECTORIES {
@@ -108,10 +113,13 @@ fn fill(
             }
             let (from, to) = (data_dir.join(&file), target.join(&file));
             make_private_dir(to.parent().unwrap_or(target))?;
-            // Stored files are named after their content, so they never change.
+            // Stored files are named after their content, so they never change. But they get longer
+            // when encryption is turned on.
             let known = before.get(&file).filter(|_| directory == "filestore");
             if let (Some(sum), Some(previous)) = (known, previous) {
-                if fs::hard_link(previous.join(&file), &to).is_ok() {
+                let old = previous.join(&file);
+                let is_same = matches!((size(&old), size(&from)), (Ok(a), Ok(b)) if a == b);
+                if is_same && fs::hard_link(&old, &to).is_ok() {
                     bytes += fs::metadata(&to)?.len();
                     unchanged_files += 1;
                     sums.insert(file, sum.clone());
@@ -132,13 +140,12 @@ fn fill(
         }
     }
 
-    let copied = Datastore::open_read_only(&database)?;
     let audit = copied.verify_audit_chain()?;
     let text: String = sums
         .iter()
         .map(|(file, sum)| format!("{sum}  {file}\n"))
         .collect();
-    write_new(&target.join(SUMS), text.as_bytes())?;
+    write_private(&target.join(SUMS), text.as_bytes())?;
     let manifest = BackupManifest {
         format: 1,
         created_at,
@@ -149,19 +156,18 @@ fn fill(
         missing_files: missing_files(&copied, &sums)?,
         audit_entries: audit.total_entries,
         audit_head: audit.head_hash,
-        master_key_id: copied.master_key_id()?,
+        master_key_id,
         sums_sha256: hex::encode(Sha256::digest(text)),
     };
-    write_new(
+    write_private(
         &target.join(MANIFEST),
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
-    sync_dir(target)?;
+    sync_directory(target)?;
     Ok(manifest)
 }
 
-/// Check a backup, and return what is wrong with it.
-pub fn verify(backup: &Path) -> Result<(BackupManifest, Vec<String>)> {
+fn read_manifest(backup: &Path) -> Result<BackupManifest> {
     let manifest: BackupManifest = serde_json::from_slice(
         &fs::read(backup.join(MANIFEST))
             .with_context(|| format!("{} is not a complete backup", backup.display()))?,
@@ -172,6 +178,12 @@ pub fn verify(backup: &Path) -> Result<(BackupManifest, Vec<String>)> {
         "this backup was made by a newer version of Gantry ({})",
         manifest.gantry_version
     );
+    Ok(manifest)
+}
+
+/// Check a backup, and return what is wrong with it.
+pub fn verify(backup: &Path) -> Result<(BackupManifest, Vec<String>)> {
+    let manifest = read_manifest(backup)?;
     let mut problems = Vec::new();
     if digest(&backup.join(SUMS))? != manifest.sums_sha256 {
         problems.push(format!("{SUMS} has been changed"));
@@ -234,7 +246,7 @@ pub fn restore(backup: &Path, data_dir: &Path) -> Result<BackupManifest> {
             copy(&backup.join(&file), &to).with_context(|| format!("could not restore {file}"))?;
         ensure!(sum == expected, "{file} changed while it was restored");
     }
-    sync_dir(data_dir)?;
+    sync_directory(data_dir)?;
     Ok(manifest)
 }
 
@@ -310,6 +322,10 @@ fn files_in(root: &Path, directory: &str) -> Result<BTreeSet<String>> {
     Ok(found)
 }
 
+fn size(path: &Path) -> std::io::Result<u64> {
+    Ok(fs::metadata(path)?.len())
+}
+
 fn is_digest(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -368,12 +384,6 @@ fn read_through(
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = new_private_file(path)?;
-    file.write_all(bytes)?;
-    Ok(file.sync_all()?)
-}
-
 fn new_private_file(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -390,15 +400,6 @@ fn make_private_dir(path: &Path) -> Result<()> {
     builder
         .create(path)
         .with_context(|| format!("could not create {}", path.display()))
-}
-
-/// Make sure that new names in a directory survive a power cut.
-fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 fn is_not_found(err: &anyhow::Error) -> bool {

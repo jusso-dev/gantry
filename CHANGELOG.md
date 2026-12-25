@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The master key can be changed.** `gantry --change-master-key <FILE>` encrypts all stored files and secrets again with another key, also those from before encryption was turned on. It can be interrupted and goes on where it stopped. Gantry has to be stopped for it, and a running one is noticed.
 - **The MCP server keeps to the current protocol** (2025-06-18, and 2024-11-05 for older clients). It agrees on a version with the client, does not answer notifications, and says which tools change something. Agents are offered only the tools that their key allows, and are told to treat text from files as data.
 - **The mail gateway can encrypt.** Senders can use STARTTLS when it has a certificate, or have to with `GANTRY_SMTP_REQUIRE_TLS`. With `GANTRY_SMTP_UPSTREAM_TLS`, mail is passed on only encrypted and only to a server with a trusted certificate. Notification emails have the same setting (`GANTRY_NOTIFY_SMTP_TLS`). The status page shows what is on.
 - **`GANTRY_SMTP_CLASSIFICATION`: which mail the mail system behind the gateway may get.** Before, everything marked higher than the lowest level was held, so no agency could receive mail marked OFFICIAL: Sensitive through Gantry.

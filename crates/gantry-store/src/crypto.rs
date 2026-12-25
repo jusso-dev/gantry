@@ -367,6 +367,13 @@ pub(crate) fn encrypted_string_key_id(stored: &str) -> Option<&str> {
     Some(key_id)
 }
 
+/// The fingerprint of the master key that a `GNTE1` envelope was made with. The start of it is
+/// enough.
+pub fn blob_key_id(stored: &[u8]) -> Option<String> {
+    let id = stored.strip_prefix(BLOB_MAGIC)?.get(..BLOB_KEY_ID_LEN)?;
+    Some(hex::encode(id))
+}
+
 /// Returns `true` if `stored` begins with the `GNTE1` encrypted blob magic.
 pub fn is_encrypted_blob(stored: &[u8]) -> bool {
     stored.starts_with(BLOB_MAGIC)

@@ -8,7 +8,7 @@ use base64::Engine as _;
 use gantry_core::{EngineConfig, GantryEngine, MailServer};
 use gantry_markings::Preset;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
-use gantry_server::{backup, health, BOOTSTRAP_PASSWORD_FILE};
+use gantry_server::{backup, health, master_key, BOOTSTRAP_PASSWORD_FILE};
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
     load_smtp_tls_acceptor, run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
@@ -21,7 +21,7 @@ use gantry_services::{
     BinaryInspectorService, ExtractService, ProactiveDlpService, ScriptDocAnalyzerService,
     VulnSbomService,
 };
-use gantry_store::Storage;
+use gantry_store::{DataDirLock, Storage};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::Rng;
@@ -194,6 +194,19 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(file) = &cfg.change_master_key {
+        let (done, next) = master_key::change(&cfg.data_dir, file)?;
+        for problem in &done.unreadable {
+            eprintln!("Left as it is, because it cannot be read: {problem}");
+        }
+        println!(
+            "Encrypted {} files and {} secrets with the new master key.",
+            done.files, done.secrets
+        );
+        println!("{next}");
+        return Ok(());
+    }
+
     if let Some(ref url) = cfg.healthcheck {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -237,6 +250,19 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .init();
     }
 
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("could not create {}", cfg.data_dir.display()))?;
+    let _in_use = match DataDirLock::shared(&cfg.data_dir) {
+        Ok(lock) => Some(lock),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => anyhow::bail!(
+            "the master key of {} is being changed. Start Gantry when that is finished",
+            cfg.data_dir.display()
+        ),
+        Err(err) => {
+            warn!("could not mark the data directory as being in use: {err}");
+            None
+        }
+    };
     let preset = Preset::from_name(&cfg.classification_preset).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown GANTRY_CLASSIFICATION_PRESET '{}'; expected one of: tlp, au_pspf_ism",

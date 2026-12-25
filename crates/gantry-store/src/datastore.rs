@@ -1266,6 +1266,45 @@ impl Datastore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// A setting that the store keeps about itself.
+    pub(crate) fn meta(&self, key: &str) -> StoreResult<Option<String>> {
+        let query = "SELECT value FROM system_meta WHERE key = ?1";
+        let conn = self.conn()?;
+        Ok(conn.query_row(query, [key], |r| r.get(0)).optional()?)
+    }
+
+    pub(crate) fn set_meta(&self, key: &str, value: Option<&str>) -> StoreResult<()> {
+        Self::write_meta(&*self.conn()?, key, value)
+    }
+
+    pub(crate) fn write_meta(
+        conn: &rusqlite::Connection,
+        key: &str,
+        value: Option<&str>,
+    ) -> StoreResult<()> {
+        match value {
+            Some(value) => conn.execute(
+                "INSERT INTO system_meta (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, fmt_dt(Utc::now())],
+            )?,
+            None => conn.execute("DELETE FROM system_meta WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
+    /// Make all changes of `work`, or none.
+    pub(crate) fn in_transaction<T>(
+        &self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = work(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// The master key that encrypts the secrets and files, if they are encrypted.
     pub fn master_key_id(&self) -> StoreResult<Option<String>> {
         master_key_used(&*self.conn()?)
@@ -1352,6 +1391,12 @@ impl Datastore {
     ///
     /// `accept_new_key` is for when the old key is lost for good.
     pub fn verify_or_store_master_key(&self, accept_new_key: bool) -> StoreResult<()> {
+        if let Some(new) = self.meta(crate::rekey::UNFINISHED)? {
+            return Err(StoreError::Crypto(format!(
+                "the change to master key '{new}' was interrupted. Run `gantry --change-master-key` \
+                 again, with the file that has the new key"
+            )));
+        }
         let conn = self.conn()?;
         let used = master_key_used(&conn)?;
         let active = self.encryption_key_id();
@@ -1369,11 +1414,7 @@ impl Datastore {
             _ => {}
         }
         if used.as_deref() != active {
-            conn.execute(
-                "INSERT INTO system_meta (key, value, updated_at) VALUES ('master_key_id', ?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                params![active.unwrap_or(""), fmt_dt(Utc::now())],
-            )?;
+            Self::write_meta(&conn, "master_key_id", Some(active.unwrap_or("")))?;
         }
         Ok(())
     }
@@ -8101,6 +8142,42 @@ impl Datastore {
 // Internal Helpers
 // ============================================================================
 
+/// A column that is encrypted at rest. `context` and the key of the row are part of what is
+/// authenticated, so that a value cannot be moved to another row.
+pub(crate) struct SecretColumn {
+    pub table: &'static str,
+    pub key: &'static str,
+    pub value: &'static str,
+    pub context: &'static str,
+}
+
+pub(crate) const SECRET_COLUMNS: [SecretColumn; 4] = [
+    SecretColumn {
+        table: "user_mfa",
+        key: "username",
+        value: "secret_b32",
+        context: "user_mfa",
+    },
+    SecretColumn {
+        table: "sso_providers",
+        key: "id",
+        value: "data",
+        context: "sso_provider",
+    },
+    SecretColumn {
+        table: "siem_sinks",
+        key: "id",
+        value: "config_json",
+        context: "siem_sink",
+    },
+    SecretColumn {
+        table: "tip_connectors",
+        key: "id",
+        value: "config_json",
+        context: "tip_connector",
+    },
+];
+
 pub(crate) const RESTORE_MASTER_KEY: &str = "Restore that key. If it is lost for good, start once \
     with --accept-new-master-key; what was encrypted with it then stays unreadable";
 
@@ -8127,28 +8204,12 @@ fn master_key_used(conn: &rusqlite::Connection) -> StoreResult<Option<String>> {
         }
     }
     // Versions before 0.1.0 did not record the key, but each encrypted value names it.
-    for (table, query) in [
-        (
-            "user_mfa",
-            "SELECT secret_b32 FROM user_mfa WHERE secret_b32 LIKE 'enc:v1:%' LIMIT 1",
-        ),
-        (
-            "sso_providers",
-            "SELECT data FROM sso_providers WHERE data LIKE 'enc:v1:%' LIMIT 1",
-        ),
-        (
-            "siem_sinks",
-            "SELECT config_json FROM siem_sinks WHERE config_json LIKE 'enc:v1:%' LIMIT 1",
-        ),
-        (
-            "tip_connectors",
-            "SELECT config_json FROM tip_connectors WHERE config_json LIKE 'enc:v1:%' LIMIT 1",
-        ),
-    ] {
+    for SecretColumn { table, value, .. } in SECRET_COLUMNS {
         if !conn.table_exists(None, table)? {
             continue;
         }
-        let value: Option<String> = conn.query_row(query, [], |r| r.get(0)).optional()?;
+        let query = format!("SELECT {value} FROM {table} WHERE {value} LIKE 'enc:v1:%' LIMIT 1");
+        let value: Option<String> = conn.query_row(&query, [], |r| r.get(0)).optional()?;
         if let Some(id) = value.as_deref().and_then(encrypted_string_key_id) {
             return Ok(Some(id.to_string()));
         }

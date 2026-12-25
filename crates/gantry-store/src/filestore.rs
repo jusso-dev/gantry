@@ -500,7 +500,7 @@ impl LocalFileStore {
     }
 }
 
-fn content_matches_key(key: &str, bytes: &[u8]) -> bool {
+pub(crate) fn content_matches_key(key: &str, bytes: &[u8]) -> bool {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(key.trim())
 }
