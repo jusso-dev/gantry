@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use gantry_markings::ClassificationEngine;
+use gantry_markings::{ClassificationEngine, Preset};
 use gantry_models::{
     Alert, AlertPriority, AlertStatus, AnalysisError, AnalysisResult, ApiKeyRecord, BadlistEntry,
     CdrPolicy, DirectionalPolicy, DirectoryConfig, ErrorType, ExternalShare, FileInfo,
@@ -1381,7 +1381,12 @@ impl Datastore {
     /// Persist the active classification preset in `system_meta` on first initialization and
     /// refuse opening an existing datastore under a mismatched preset when classified rows exist.
     pub fn verify_or_store_classification_preset(&self, preset: &str) -> StoreResult<()> {
-        let normalized = preset.trim().to_ascii_lowercase();
+        // The same scheme can be written in several ways.
+        let canonical = |name: &str| match Preset::from_name(name) {
+            Some(preset) => preset.name().to_string(),
+            None => name.trim().to_ascii_lowercase(),
+        };
+        let normalized = canonical(preset);
         if normalized.is_empty() {
             return Err(StoreError::InvalidKey(
                 "classification preset name must not be empty".to_string(),
@@ -1398,7 +1403,7 @@ impl Datastore {
             .optional()?;
 
         if let Some(stored) = existing {
-            if stored.eq_ignore_ascii_case(&normalized) {
+            if canonical(&stored) == normalized {
                 tx.commit()?;
                 return Ok(());
             }
@@ -1419,9 +1424,9 @@ impl Datastore {
         // under a built-in preset, verify existing markings are valid under the requested preset.
         if matches!(normalized.as_str(), "tlp" | "au_pspf_ism") && has_any_classified_rows(&tx)? {
             let validator: &ClassificationEngine = if normalized == "au_pspf_ism" {
-                default_pspf_engine()
+                Preset::AuPspfIsm.engine()
             } else {
-                default_tlp_engine()
+                Preset::Tlp.engine()
             };
             for &table in CLASSIFIED_TABLES {
                 let mut stmt =
@@ -8198,19 +8203,6 @@ fn overlay_api_key_last_used(conn: &rusqlite::Connection, user: &mut User) -> St
     Ok(())
 }
 
-fn default_tlp_engine() -> &'static ClassificationEngine {
-    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    ENGINE.get_or_init(ClassificationEngine::default)
-}
-
-fn default_pspf_engine() -> &'static ClassificationEngine {
-    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
-            .expect("built-in AU PSPF/ISM config must be valid")
-    })
-}
-
 /// Take out the parts of a stored document that this person may not see. Says whether there were any.
 fn redact_document(
     schema: &TableSchema,
@@ -8470,7 +8462,8 @@ fn has_any_classified_rows(conn: &rusqlite::Connection) -> StoreResult<bool> {
 }
 
 fn default_access_lvl(c12n: &str) -> i64 {
-    default_tlp_engine()
+    Preset::Tlp
+        .engine()
         .parts(c12n)
         .ok()
         .filter(|p| p.required.is_empty() && p.groups.is_empty() && p.subgroups.is_empty())

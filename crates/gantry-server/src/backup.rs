@@ -218,9 +218,11 @@ pub fn restore(backup: &Path, data_dir: &Path) -> Result<BackupManifest> {
     }
     make_private_dir(data_dir)?;
     for entry in fs::read_dir(data_dir)? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
+        // A new volume of the container has empty directories in it.
         ensure!(
-            KEYS.iter().any(|key| name == *key),
+            KEYS.iter().any(|key| name == *key) || has_no_files(&entry.path())?,
             "{} is not empty. Stop Gantry and move it out of the way first: nothing in it is overwritten",
             data_dir.display()
         );
@@ -234,6 +236,19 @@ pub fn restore(backup: &Path, data_dir: &Path) -> Result<BackupManifest> {
     }
     sync_dir(data_dir)?;
     Ok(manifest)
+}
+
+/// Whether `path` is a directory with nothing but such directories in it.
+fn has_no_files(path: &Path) -> Result<bool> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(path)? {
+        if !has_no_files(&entry?.path())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The newest complete backup under `root`.

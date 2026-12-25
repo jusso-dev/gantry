@@ -137,7 +137,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Sign in',
-            body: 'Enter the username and password. If two-factor authentication (TOTP) is enabled on the account, you are then asked for a 6-digit authenticator code or a single-use recovery code. After signing in, change the bootstrap password on Account and delete `bootstrap-admin-password.txt`.',
+            body: 'Enter the username and password. If two-factor authentication (TOTP) is enabled on the account, you are then asked for a 6-digit authenticator code or a single-use recovery code. A password that Gantry generated has to be replaced at once; its file `bootstrap-admin-password.txt` is then deleted.',
             actionLabel: 'Sign-in reference',
             actionTo: '/docs/console-sign-in',
           },

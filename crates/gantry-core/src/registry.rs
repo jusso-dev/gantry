@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use gantry_markings::ClassificationEngine;
+use gantry_markings::{ClassificationEngine, Preset};
 use gantry_models::{ErrorType, ExtractedFile, ResultSection, ServiceSpec};
 use gantry_services::{
     builtin_services, default_signatures, superseded_builtin_signature_bodies, GantryService,
@@ -24,20 +24,6 @@ const MAX_EXTERNAL_SECTIONS: usize = 256;
 const MAX_EXTERNAL_SECTION_DEPTH: usize = 16;
 const MAX_EXTERNAL_FILES: usize = 256;
 const REDACTED_CONFIG_VALUE: &str = "[REDACTED]";
-
-fn active_classification_engine() -> ClassificationEngine {
-    if let Ok(preset) = std::env::var("GANTRY_CLASSIFICATION_PRESET") {
-        let trimmed = preset.trim();
-        if !trimmed.is_empty() {
-            if let Some(cfg) = gantry_markings::config_from_preset(trimmed) {
-                if let Ok(engine) = ClassificationEngine::new(cfg) {
-                    return engine;
-                }
-            }
-        }
-    }
-    ClassificationEngine::default()
-}
 
 fn validate_and_normalize_sections(
     sections: &mut [ResultSection],
@@ -323,7 +309,7 @@ impl ExternalTaskQueue {
             )));
         }
 
-        let engine = active_classification_engine();
+        let engine = Preset::active().engine();
         if let Some(ref cls) = result.classification {
             let trimmed = cls.trim();
             if !trimmed.is_empty() {
@@ -341,7 +327,7 @@ impl ExternalTaskQueue {
         }
 
         let mut total_sections = 0usize;
-        validate_and_normalize_sections(&mut result.sections, 0, &mut total_sections, &engine)?;
+        validate_and_normalize_sections(&mut result.sections, 0, &mut total_sections, engine)?;
         result.service_name = expected_service;
 
         if let Some((_, inflight)) = self.in_flight.remove(&result.task_id) {
@@ -611,7 +597,7 @@ impl ServiceRegistry {
             }
         }
 
-        let engine = active_classification_engine();
+        let engine = Preset::active().engine();
         spec.timeout = spec
             .timeout
             .clamp(MIN_EXTERNAL_TIMEOUT_SECS, MAX_EXTERNAL_TIMEOUT_SECS);

@@ -68,6 +68,6 @@ VOLUME ["/data"]
 EXPOSE 8080 1344 2525
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]
+    CMD ["/usr/local/bin/gantry", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/gantry"]

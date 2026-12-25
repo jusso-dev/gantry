@@ -172,6 +172,13 @@ async fn damage_is_found_and_never_restored() {
     let target = backups.path().join("restored");
     fs::create_dir(&target).unwrap();
     fs::write(target.join("gantry.master.key"), "key").unwrap();
+    let connectors = target.join("connectors");
+    fs::create_dir(&connectors).unwrap();
+    fs::write(connectors.join("waiting.pdf"), "x").unwrap();
+    assert!(backup::restore(&directory, &target).is_err());
+    fs::remove_file(connectors.join("waiting.pdf")).unwrap();
+    fs::create_dir(target.join("filestore")).unwrap();
+    // So may the empty directories of a new volume.
     backup::restore(&directory, &target).unwrap();
     let err = backup::restore(&directory, &target).unwrap_err();
     assert!(err.to_string().contains("is not empty"), "{err:#}");

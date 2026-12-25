@@ -1,5 +1,5 @@
-//! TLS for everything that Gantry listens on, the HTTPS listener for Axum (`ISM-1139` /
-//! `ISM-1446`), and the built-in health check (`gantry --healthcheck`).
+//! TLS for everything that Gantry listens on, and the HTTPS listener for Axum (`ISM-1139` /
+//! `ISM-1446`).
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -187,25 +187,6 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Rust
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, RustlsTcpListener>) -> Self {
         Self(*stream.remote_addr())
-    }
-}
-
-/// Built-in container readiness probe (`gantry --healthcheck [URL]`) eliminating the need for
-/// `curl` or a shell in minimal hardened runtime containers.
-pub async fn run_healthcheck(target_url: &str) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let resp = client.get(target_url).send().await?;
-    if resp.status().is_success() {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "healthcheck probe {} returned HTTP {}",
-            target_url,
-            resp.status().as_u16()
-        )
     }
 }
 

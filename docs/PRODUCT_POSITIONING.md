@@ -115,7 +115,7 @@ When a buyer asks *"If we feed hostile nation-state or ransomware files into Gan
    - Malware exports are neutered with ZipCrypto (`infected`) or CSE CaRT v1 framing so analysts cannot accidentally detonate a sample locally.
 6. **Zero-Leakage Classification & Air-Gap Enforcement:**
    - `TLP:RED` / `PROTECTED+` samples are strictly blocked from all outbound cloud reputation/OSV/SIEM-payload exfiltration.
-   - Zero external CDN/font dependencies; container runs non-root (`uid 10001`).
+   - Zero external CDN/font dependencies; container runs non-root (`uid 65532`).
 7. **Deep Audit, Automated Tests & Independent Real-World Verification Gauntlet:**
    - Audited using the full 10-step Cloudflare security audit methodology (358 findings & primitives remediated), backed by a living [THREAT_MODEL.md](../THREAT_MODEL.md) and **222+ automated unit, security hardening, idempotency, and end-to-end API tests**.
    - Includes a live 29-case verification harness ([scripts/cdr-gauntlet.py](../scripts/cdr-gauntlet.py)) that tests real LibreOffice/openpyxl/Pillow documents, weaponized canaries, fail-closed polyglots, RFC 3507 ICAP, and the full 16-service `seccomp-bpf` triage pipeline — verifying every rebuilt file with **independent third-party tools** (`soffice`, `pdfinfo`, `pdftoppm` visual similarity, `openpyxl`, `Pillow`, `unzip`) plus Pass-2 strict idempotency (`--corpus-dir` supported for customer file corpora).

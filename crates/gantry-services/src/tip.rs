@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use gantry_markings::Preset;
 use gantry_models::{
     list_entry_id, Alert, AnalysisResult, BadlistEntry, IocReputationResult, ListEntryType,
     ListFileInfo, ListHashes, ListSource, Submission, TagEntry, DEFAULT_CLASSIFICATION,
@@ -343,7 +344,7 @@ fn stix_tlp_marking_for_classification(classification: &str) -> (&'static str, &
     if trimmed.is_empty() {
         return RED;
     }
-    let (tlp, pspf) = crate::external_intel::builtin_marking_engines();
+    let (tlp, pspf) = (Preset::Tlp.engine(), Preset::AuPspfIsm.engine());
     // PSPF lists TLP names as aliases of its own levels, so TLP markings go to the TLP engine first.
     let is_tlp = trimmed
         .get(..4)
@@ -400,7 +401,7 @@ fn is_unclassified_marking(definition_type: &str, label: &str) -> bool {
 
 /// Whether `label` is a TLP or PSPF classification.
 fn is_known_classification(label: &str) -> bool {
-    let (tlp, pspf) = crate::external_intel::builtin_marking_engines();
+    let (tlp, pspf) = (Preset::Tlp.engine(), Preset::AuPspfIsm.engine());
     !label.trim().is_empty() && (tlp.parts(label).is_ok() || pspf.parts(label).is_ok())
 }
 

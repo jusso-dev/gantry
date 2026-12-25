@@ -64,7 +64,7 @@ SFTP Server Landing Directory  (/data/transfers/sftp-in)
 ```
 
 ### Working Connector Configuration (`PUT /api/v4/transfer/connectors/sftp-intake`)
-Mount your SFTP server's chroot intake directory to `/data/transfers/sftp-in` (keeping `/data` private to Gantry uid `10001`), then register the connector:
+Mount your SFTP server's chroot intake directory to `/data/transfers/sftp-in` (keeping `/data` private to Gantry uid `65532`), then register the connector:
 
 ```json
 {

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The MCP server keeps to the current protocol** (2025-06-18, and 2024-11-05 for older clients). It agrees on a version with the client, does not answer notifications, and says which tools change something. Agents are offered only the tools that their key allows, and are told to treat text from files as data.
 - **The mail gateway can encrypt.** Senders can use STARTTLS when it has a certificate, or have to with `GANTRY_SMTP_REQUIRE_TLS`. With `GANTRY_SMTP_UPSTREAM_TLS`, mail is passed on only encrypted and only to a server with a trusted certificate. Notification emails have the same setting (`GANTRY_NOTIFY_SMTP_TLS`). The status page shows what is on.
 - **`GANTRY_SMTP_CLASSIFICATION`: which mail the mail system behind the gateway may get.** Before, everything marked higher than the lowest level was held, so no agency could receive mail marked OFFICIAL: Sensitive through Gantry.
 - **Back up, check, and restore with one command each:** `gantry --backup`, `--verify-backup`, and `--restore`. Gantry can keep running during a backup. Stored files that are already in the last backup are not copied again, so an hourly backup is cheap. A backup says which master key it needs, and never contains one.
@@ -99,6 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The health check of the container failed when Gantry used its own TLS certificate,** so an orchestrator would restart it again and again. `gantry --healthcheck` now asks through a socket in the data directory. That works with any address, certificate, or client certificates.
+- `--classification-preset` on the command line now applies everywhere. Results from external workers were checked against the TLP scheme unless the environment variable was set as well. All spellings of a scheme (`au`, `au_pspf_ism`) count as the same.
+- Switches take `1`, `yes`, and `on` as well as `true`, and can be turned off on the command line (`--cdr-sandbox=false`). An empty `GANTRY_*` variable counts as not set. A mistyped log format or log level stops Gantry instead of being ignored.
+- The file with the generated administrator password is deleted when the password is changed.
+- The configuration reference described settings that no longer worked that way, and lacked `--icap-upload-policy`. A test now compares it with the program.
 - The mail gateway adds a `Received` header, as mail servers must, and refuses messages that go in circles between it and the mail server. They would have gone around for ever.
 - A mail server that insists on encryption no longer makes the gateway refuse mail for good. The sender keeps the message and tries again.
 - A held email is recorded with its own marking. It was recorded with the lowest one, next to the marking that was found.

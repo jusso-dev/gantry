@@ -4,6 +4,7 @@
 use crate::config::{
     ClassificationDefinition, Color, CssStyle, DynamicGroupType, GroupDef, LevelDef, RequiredDef,
 };
+use crate::preset::Preset;
 
 /// Build the Australian Government PSPF / ASD ISM classification definition.
 ///
@@ -178,17 +179,9 @@ pub fn au_pspf_ism_config() -> ClassificationDefinition {
     }
 }
 
-/// Resolve a named built-in classification preset to its `ClassificationDefinition`.
-///
-/// Supported presets (case-insensitive):
-/// - `"tlp"`, `"tlp2"`, `"default"` -> FIRST TLP 2.0
-/// - `"au_pspf_ism"`, `"pspf"`, `"ism"`, `"au"` -> Australian Government PSPF / ISM
+/// The definition of the built-in marking scheme called `preset`, in any of its spellings.
 pub fn config_from_preset(preset: &str) -> Option<ClassificationDefinition> {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "tlp" | "tlp2" | "default" => Some(ClassificationDefinition::default_tlp()),
-        "au_pspf_ism" | "au-pspf-ism" | "pspf" | "ism" | "au" => Some(au_pspf_ism_config()),
-        _ => None,
-    }
+    Preset::from_name(preset).map(Preset::definition)
 }
 
 #[cfg(test)]

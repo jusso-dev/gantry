@@ -99,5 +99,5 @@ The following are considered deployment misconfigurations rather than vulnerabil
 
 - [**Living Threat Model**](THREAT_MODEL.md) — Assets, actors, trust boundaries, top 10 abuse cases, and STRIDE posture.
 - [**Full STRIDE Audit & Remediation Ledger**](docs/THREAT_MODEL.md) — Detailed threat register and historical security remediations.
-- [**Hardened Container Deployment**](docker-compose.yml) — Non-root user (`uid 10001`), `cap_drop: ALL`, `no-new-privileges:true`, and `GANTRY_CDR_SANDBOX=true` enabled by default.
+- [**Hardened Container Deployment**](docker-compose.yml) — Non-root user (`uid 65532`), `cap_drop: ALL`, `no-new-privileges:true`, and `GANTRY_CDR_SANDBOX=true` enabled by default.
 - **Automated Supply-Chain Checks:** CI continuously runs `cargo audit --deny warnings`, `npm audit --audit-level=high`, strict air-gap font verification, and live container security-header smoke tests (see [.github/workflows/ci.yml](.github/workflows/ci.yml)).

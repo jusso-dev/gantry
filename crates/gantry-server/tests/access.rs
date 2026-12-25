@@ -500,3 +500,24 @@ async fn a_password_from_somebody_else_must_be_replaced_first() {
         .await;
     assert_eq!(status, 403);
 }
+
+/// The password that Gantry made is of no use once there is another, so its file goes.
+#[tokio::test]
+async fn the_file_with_the_first_password_goes_with_it() {
+    let server = Server::new();
+    let (boss, _) = (server.person("boss", true), server.person("admin", true));
+    let data_dir = server.engine.filestore().root().parent().unwrap();
+    let file = data_dir.join(gantry_server::BOOTSTRAP_PASSWORD_FILE);
+    std::fs::write(&file, "generated").unwrap();
+    for (body, is_there) in [
+        (json!({ "name": "Admin" }), true),
+        (json!({ "password": "a-new-password-1" }), false),
+        (json!({ "password": "a-new-password-2" }), false),
+    ] {
+        let (status, reply) = server
+            .call(&boss, "post", "/api/v4/user/admin", &body)
+            .await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(file.exists(), is_there, "{body}");
+    }
+}

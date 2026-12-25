@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use gantry_markings::ClassificationEngine;
+use gantry_markings::{ClassificationEngine, Preset};
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 
 use crate::sdk::{
@@ -34,31 +34,6 @@ impl SafelistBadlistService {
     }
 }
 
-fn default_classification_engines() -> (&'static ClassificationEngine, &'static ClassificationEngine)
-{
-    static TLP_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    static PSPF_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    let tlp = TLP_ENGINE.get_or_init(ClassificationEngine::default);
-    let pspf = PSPF_ENGINE.get_or_init(|| {
-        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
-            .expect("built-in AU PSPF/ISM config must be valid")
-    });
-    let is_pspf = std::env::var("GANTRY_CLASSIFICATION_PRESET")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "au_pspf_ism" | "au-pspf-ism" | "pspf" | "ism" | "au"
-            )
-        })
-        .unwrap_or(false);
-    if is_pspf {
-        (pspf, tlp)
-    } else {
-        (tlp, pspf)
-    }
-}
-
 fn filter_match_for_submission(
     m: ListMatch,
     submission_c12n: &str,
@@ -70,7 +45,7 @@ fn filter_match_for_submission(
     if let Some(engine) = custom_engine {
         return m.filtered_for_clearance(submission_c12n, engine);
     }
-    let (primary, fallback) = default_classification_engines();
+    let [primary, fallback] = Preset::engines();
     if primary.is_valid(submission_c12n) {
         m.filtered_for_clearance(submission_c12n, primary)
     } else if fallback.is_valid(submission_c12n) {

@@ -144,7 +144,7 @@ GANTRY_ADMIN_PASSWORD="change-this-password" \
   ./target/release/gantry --bind 0.0.0.0:8080 --data-dir ./data
 ```
 
-> **Note:** There is no default password. On first boot with an empty database, Gantry creates the `admin` user from `GANTRY_ADMIN_PASSWORD`. If it is unset and Gantry is bound to a loopback address (the default `127.0.0.1:8080`), Gantry generates a random password and writes it to `bootstrap-admin-password.txt` (mode `0600`) in the data directory; read it, sign in, change it and delete the file. If it is unset on a non-loopback bind, Gantry refuses to start (unless `--no-auth`), and it also refuses the value `gantry-admin` on a non-loopback bind. The variable only seeds a new, empty datastore; changing it later has no effect. Authenticate via session cookie (`POST /api/v4/auth/login/`), `X-User` + `X-Apikey` headers, or `Authorization: Bearer <apikey>`.
+> **Note:** There is no default password. On first boot with an empty database, Gantry creates the `admin` user from `GANTRY_ADMIN_PASSWORD`. If it is unset and Gantry is bound to a loopback address (the default `127.0.0.1:8080`), Gantry generates a random password and writes it to `bootstrap-admin-password.txt` (mode `0600`) in the data directory; read it, sign in, and choose a new one. The file is then deleted. If it is unset on a non-loopback bind, Gantry refuses to start (unless `--no-auth`), and it also refuses the value `gantry-admin` on a non-loopback bind. The variable only seeds a new, empty datastore; changing it later has no effect. Authenticate via session cookie (`POST /api/v4/auth/login/`), `X-User` + `X-Apikey` headers, or `Authorization: Bearer <apikey>`.
 
 ### Option 2: Docker Compose
 
@@ -169,7 +169,7 @@ GANTRY_ADMIN_PASSWORD='a-long-random-password' docker compose up --build
 GANTRY_PORT=8080 GANTRY_NO_AUTH=true GANTRY_ADMIN_PASSWORD='any-non-default-value' docker compose up --build
 ```
 
-The compose health check uses the binary's built-in probe (`/usr/local/bin/gantry --healthcheck http://127.0.0.1:8080/readyz`); see [Configuration Reference](docs/reference/CONFIGURATION.md).
+The compose health check uses the binary's built-in probe (`/usr/local/bin/gantry --healthcheck`); see [Configuration Reference](docs/reference/CONFIGURATION.md).
 
 See [docker-compose.yml](docker-compose.yml) for the commented `worker-example` template showing how to attach external containerized analyzers alongside Gantry.
 

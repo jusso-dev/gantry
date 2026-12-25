@@ -10,6 +10,7 @@ pub(crate) mod connector_pull;
 pub mod connector_scheduler;
 pub mod enterprise_auth;
 pub mod error;
+pub mod health;
 pub mod icap;
 mod icap_names;
 mod icap_text;
@@ -42,6 +43,7 @@ use tower_http::trace::TraceLayer;
 pub use client_ip::{ClientIp, TrustedProxies};
 pub use config::ServerConfig;
 pub use connector_scheduler::spawn_connector_scheduler;
+pub use health::{run_healthcheck, HealthSocket};
 pub use icap::{
     load_icap_tls_acceptor, serve_icap, serve_icap_with_options, IcapMetrics, IcapOptions,
     IcapStatus, IcapTlsConfig, IcapUploadPolicy,
@@ -50,9 +52,10 @@ pub use smtp_gateway::{
     serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus, SmtpTls,
 };
 pub use state::{AppState, IcapRuntimeConfig};
-pub use tls::{
-    load_http_tls_acceptor, load_smtp_tls_acceptor, run_healthcheck, RustlsTcpListener, TlsPeerAddr,
-};
+pub use tls::{load_http_tls_acceptor, load_smtp_tls_acceptor, RustlsTcpListener, TlsPeerAddr};
+
+/// Has the password that Gantry made for the first administrator, until they choose another.
+pub const BOOTSTRAP_PASSWORD_FILE: &str = "bootstrap-admin-password.txt";
 
 /// Maximum accepted HTTP request body / multipart upload size (100 MiB) on file-upload routes.
 pub const MAX_BODY_SIZE_BYTES: usize = 100 * 1024 * 1024;

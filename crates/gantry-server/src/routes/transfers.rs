@@ -773,16 +773,6 @@ fn build_download_response(bytes: Vec<u8>, filename: &str) -> Response {
     resp
 }
 
-fn resolve_data_dir(state: &AppState) -> PathBuf {
-    let fs_root = state.filestore().root();
-    if fs_root.file_name().and_then(|n| n.to_str()) == Some("filestore") {
-        if let Some(parent) = fs_root.parent() {
-            return parent.to_path_buf();
-        }
-    }
-    fs_root.to_path_buf()
-}
-
 fn caller_has_explicit_role(user: &User, role: &str) -> bool {
     user.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
 }
@@ -2538,7 +2528,7 @@ pub async fn review_quarantine(
     // X-8f560d5d50: Remove any confined raw copy in quarantine_subdir once a final review decision is reached.
     if !is_partial_quorum {
         if let Some(ref rel) = item.quarantine_file_rel {
-            let data_dir = resolve_data_dir(&state);
+            let data_dir = state.data_dir();
             remove_confined_quarantine_artifact(&data_dir, rel).await;
         }
     }
@@ -3755,7 +3745,7 @@ pub async fn put_connector(
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
 
-    let data_dir = resolve_data_dir(&state);
+    let data_dir = state.data_dir();
     let watch_dir = resolve_confined_transfer_dir(&data_dir, &conn.watch_subdir)
         .map_err(|e| ApiError::BadRequest(format!("Invalid watch_subdir: {e}")))?;
     let output_dir = resolve_confined_transfer_dir(&data_dir, &conn.output_subdir)
@@ -3939,9 +3929,8 @@ async fn deliver_approved_connector_item(state: &AppState, item: &TransferQuaran
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "released blob is missing from the filestore".to_string())?;
-        let output_dir =
-            resolve_confined_transfer_dir(&resolve_data_dir(state), &conn.output_subdir)
-                .map_err(|e| e.to_string())?;
+        let output_dir = resolve_confined_transfer_dir(&state.data_dir(), &conn.output_subdir)
+            .map_err(|e| e.to_string())?;
         tokio::fs::create_dir_all(&output_dir)
             .await
             .map_err(|e| e.to_string())?;
@@ -4134,7 +4123,7 @@ async fn sweep_connector_locked(
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
 
-    let data_dir = resolve_data_dir(state);
+    let data_dir = state.data_dir();
     let watch_dir = resolve_confined_transfer_dir(&data_dir, &conn.watch_subdir)
         .map_err(|e| ApiError::BadRequest(format!("Invalid watch_subdir: {e}")))?;
     let output_dir = resolve_confined_transfer_dir(&data_dir, &conn.output_subdir)

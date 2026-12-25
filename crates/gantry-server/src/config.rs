@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 
 /// Gantry server CLI & environment configuration.
 #[derive(Debug, Clone, Parser)]
@@ -65,9 +66,9 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_OCR_SECONDS", default_value_t = 30)]
     pub ocr_seconds: u64,
 
-    /// Run a zero-dependency HTTP readiness probe (for container HEALTHCHECK without `curl`)
-    /// and exit `0` if healthy or `1` otherwise.
-    #[arg(long, num_args = 0..=1, default_missing_value = "http://127.0.0.1:8080/readyz")]
+    /// Check whether Gantry is ready, and exit (`0` if it is, `1` if not). Without a URL, this asks
+    /// the Gantry that uses `--data-dir`.
+    #[arg(long, value_name = "URL", num_args = 0..=1, default_missing_value = "")]
     pub healthcheck: Option<String>,
 
     /// Data directory for SQLite database (`gantry.db`) and sharded filestore.
@@ -98,7 +99,13 @@ pub struct ServerConfig {
     pub log_level: String,
 
     /// Structured log output format (`pretty` or `json`).
-    #[arg(long, env = "GANTRY_LOG_FORMAT", default_value = "pretty")]
+    #[arg(
+        long,
+        env = "GANTRY_LOG_FORMAT",
+        default_value = "pretty",
+        ignore_case = true
+    )]
+    #[arg(value_parser = ["pretty", "json"])]
     pub log_format: String,
 
     /// Optional socket address to bind the built-in RFC 3507 ICAP CDR server on (e.g. `0.0.0.0:1344`).
@@ -236,4 +243,64 @@ pub struct ServerConfig {
     /// (`0` if valid, `1` if tampered).
     #[arg(long, default_value_t = false)]
     pub verify_audit_log: bool,
+}
+
+impl ServerConfig {
+    /// Read the command line and the environment, or say what is wrong with them and exit.
+    ///
+    /// Call this before the first thread is started, because it changes the environment.
+    pub fn read() -> Self {
+        // Compose files and orchestrators pass on variables that nobody set as empty ones.
+        for (name, value) in std::env::vars_os() {
+            if value.is_empty() && name.to_string_lossy().starts_with("GANTRY_") {
+                std::env::remove_var(name);
+            }
+        }
+        Self::parse_arguments(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    fn parse_arguments(
+        arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> Result<Self, clap::Error> {
+        // `--flag`, `--flag=false`, and `GANTRY_FLAG=1` all say what they mean.
+        let command = Self::command().mut_args(|arg| match (arg.get_action(), arg.get_env()) {
+            (ArgAction::SetTrue, Some(_)) => arg
+                .action(ArgAction::Set)
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .value_parser(BoolishValueParser::new()),
+            _ => arg,
+        });
+        Self::from_arg_matches(&command.try_get_matches_from(arguments)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(arguments: &[&str]) -> Result<ServerConfig, String> {
+        let arguments = std::iter::once(&"gantry").chain(arguments);
+        ServerConfig::parse_arguments(arguments.map(Into::into)).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn switches_can_be_turned_on_and_off() {
+        let config = read(&[]).unwrap();
+        assert!(config.cdr_sandbox && !config.no_auth && !config.require_mfa);
+        let config = read(&["--no-auth", "--cdr-sandbox=false", "--require-mfa=yes"]).unwrap();
+        assert!(!config.cdr_sandbox && config.no_auth && config.require_mfa);
+        // A mistake is an error. It must not leave protection off that somebody asked for.
+        assert!(read(&["--require-mfa=ture"]).is_err());
+        assert!(read(&["--require-mfa="]).is_err());
+        // The next argument is not the value of a switch.
+        assert!(read(&["--require-mfa", "false"]).is_err());
+    }
+
+    #[test]
+    fn a_mistyped_log_format_is_an_error() {
+        assert!(read(&["--log-format", "JSON"]).is_ok());
+        assert!(read(&["--log-format=jsno"]).unwrap_err().contains("pretty"));
+    }
 }

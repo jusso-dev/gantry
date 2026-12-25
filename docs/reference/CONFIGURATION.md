@@ -55,22 +55,16 @@ Gantry has five configuration layers:
 For every option in `config.rs` the order is:
 
 1. Command-line flag, if given.
-2. Environment variable, if set (even if set to an empty string).
+2. Environment variable, if set and not empty.
 3. The default in `config.rs`.
 
-### Boolean server flags
+### Switches
 
-Boolean server options (`--no-auth`, `--cookie-secure`, `--cdr-sandbox`, `--metrics-public`, `--encrypt-at-rest`, `--require-mfa`, `--ism-password-policy`) are presence flags on the command line. The flag takes no value: `--no-auth` sets `true`, and `--no-auth=false` is rejected by the parser.
-
-Through the environment, these options accept exactly `true` or `false` (lower case). Any other value, including `1`, `yes`, `on`, `TRUE` or an empty string, makes Gantry exit at start-up with a clap "invalid value" error. This is true even for `GANTRY_REQUIRE_MFA`, `GANTRY_ISM_PASSWORD_POLICY` and `GANTRY_ENCRYPT_AT_REST`, which are also read a second time by other code that would accept `1`/`yes`/`on`; the clap parser runs first and rejects those values.
-
-`--cdr-sandbox` defaults to `true`. Because it is a presence flag, it **cannot be switched off from the command line**. Use `GANTRY_CDR_SANDBOX=false`.
+Write switches such as `--require-mfa` as `--require-mfa` or `--require-mfa=true` to turn them on, and as `--cdr-sandbox=false` to turn them off. The `=` is needed. Environment variables take `true` or `false`; `1`, `yes`, `on`, `0`, `no`, and `off` work too, in any case. Anything else stops Gantry at start-up, so that a typing mistake does not leave a protection off.
 
 ### Empty values
 
-- String options (for example `GANTRY_SERVICE_API_KEY=""`, `GANTRY_CORS_ORIGINS=""`, `GANTRY_ADMIN_PASSWORD=""`, `GANTRY_ICAP_BIND=""`, `GANTRY_SMTP_BIND=""`) are accepted by the parser. Gantry trims them and treats an empty result as "not set".
-- Path options (`GANTRY_TLS_CERT`, `GANTRY_TLS_KEY`, `GANTRY_TLS_CLIENT_CA`, `GANTRY_ICAP_TLS_CERT`, `GANTRY_ICAP_TLS_KEY`, `GANTRY_STATIC_DIR`, `GANTRY_DATA_DIR`) are rejected by the parser if set to an empty string. Leave them unset instead.
-- Integration variables read with `std::env::var` are almost all trimmed, and an empty value counts as unset. Exceptions are noted per variable.
+An empty `GANTRY_*` variable counts as not set, because Compose files and orchestrators pass on unset variables that way.
 
 ### Boolean integration variables
 
@@ -145,14 +139,14 @@ See §3 for the full first-boot rules. Summary:
 ### `--log-level` / `GANTRY_LOG_LEVEL` and `RUST_LOG`
 
 - At start-up Gantry first tries `RUST_LOG`. If `RUST_LOG` is set and valid, `GANTRY_LOG_LEVEL` is ignored.
-- If `RUST_LOG` is unset or contains an invalid directive, Gantry uses `GANTRY_LOG_LEVEL`. Invalid directives in `GANTRY_LOG_LEVEL` are dropped; if none remain, only `error` events are logged.
+- If `RUST_LOG` is unset or contains an invalid directive, Gantry uses `GANTRY_LOG_LEVEL`. An invalid `GANTRY_LOG_LEVEL` stops start-up.
 - **The container image sets `RUST_LOG=info,gantry=info`, and `docker-compose.yml` sets `RUST_LOG` too, so `GANTRY_LOG_LEVEL` has no effect in the container unless you change `RUST_LOG`.**
 - Accepts any `tracing-subscriber` `EnvFilter` directive, for example `debug` or `gantry_server=debug,info`.
 - Example: `RUST_LOG=info,gantry_server=debug`
 
 ### `--log-format` / `GANTRY_LOG_FORMAT`
 
-- `json` (trimmed, case-insensitive) selects JSON lines. **Any other value**, including typos, selects `pretty`; there is no validation.
+- `pretty` or `json` (JSON lines). Any other value stops start-up.
 - Example: `GANTRY_LOG_FORMAT=json`
 
 ### `--classification-preset` / `GANTRY_CLASSIFICATION_PRESET`
@@ -163,13 +157,8 @@ See §3 for the full first-boot rules. Summary:
 | `au_pspf_ism`, `au-pspf-ism`, `pspf`, `ism`, `au` | Australian Government PSPF/ISM (`OFFICIAL` to `TOP SECRET`, with markers and dissemination groups) |
 
 - An unknown value stops start-up with `unknown GANTRY_CLASSIFICATION_PRESET '<value>'; expected one of: tlp, au_pspf_ism`.
-- **The value is stored in the database on first start** (`system_meta.classification_preset`). The stored value is the trimmed, lower-cased text you supplied, not a canonical name, so `au` and `au_pspf_ism` are stored differently.
-- On later starts, if the supplied value differs from the stored value and any classified rows exist, Gantry refuses to start: `classification preset mismatch: datastore was initialized under '<stored>' and contains classified rows; refusing to open under '<new>'`. If no classified rows exist, the stored value is updated. **Always use the same spelling**; `tlp` and `au_pspf_ism` are recommended.
-- **Set this through the environment variable, not the flag.** Several components read `GANTRY_CLASSIFICATION_PRESET` directly from the environment and never see the flag:
-  - outbound egress guardrails for external services and SIEM export (`crates/gantry-services/src/external_intel.rs`),
-  - classification validation of results from external service workers (`crates/gantry-core/src/registry.rs`),
-  - YARA and safelist/badlist marking defaults (`crates/gantry-services/src/yara_scanner.rs`, `safelist_badlist.rs`).
-  If you pass only `--classification-preset au_pspf_ism`, those components behave as if the preset were `tlp`.
+- **The value is stored in the database on first start** (`system_meta.classification_preset`). All spellings of a scheme count as the same.
+- On later starts, if the supplied value differs from the stored value and any classified rows exist, Gantry refuses to start: `classification preset mismatch: datastore was initialized under '<stored>' and contains classified rows; refusing to open under '<new>'`. If no classified rows exist, the stored value is updated.
 - Example: `GANTRY_CLASSIFICATION_PRESET=au_pspf_ism`
 
 ---
@@ -194,7 +183,7 @@ Notes:
 - The account is created with the `administration` role and a full set of view/manage roles, `is_admin = true`, group `ADMINS`, email `admin@gantry.local`, and clearance set to the highest marking of the active classification preset.
 - The check is "no `admin` user exists", not "the database is empty". If the `admin` user is later deleted by another administrator, the next start creates it again with the current `GANTRY_ADMIN_PASSWORD` (or a generated one). Behaviour of the deleted-username tombstone table in this case is not specified in code.
 - **A generated password has to be changed at the first sign-in,** and so does `gantry-admin`. One that you chose with `GANTRY_ADMIN_PASSWORD` does not, because scripts may sign in with it. Until it is changed, the account can do nothing else.
-- Gantry does not delete `bootstrap-admin-password.txt`. Delete it after the first sign-in.
+- `bootstrap-admin-password.txt` is deleted when the password of `admin` is changed.
 - Built-in CDR policies (`default`, `strict`, `permissive`), Gatekeeper profiles (`default`, `zero-trust`, `email-gateway`, `kiosk`) and directional transfer policies (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`) are inserted on every start if missing. Existing rows with the same name are not overwritten.
 - The classification preset is recorded on first start (see §2).
 - The agency signing key and (if enabled) the master key are generated on first start if not supplied (see §6).
@@ -223,15 +212,14 @@ Behaviour:
 
 `--tls-client-ca`:
 
-- Only used when `--tls-cert` and `--tls-key` are also set. **If set alone it is silently ignored**, although the start-up log still reports `mtls=true` (the log checks only whether the option is set).
+- Needs `--tls-cert` and `--tls-key`. Gantry does not start without them.
 - Client certificates are mandatory once enabled: connections without a valid certificate fail the handshake.
 - Client certificate identity is not used for Gantry authorisation anywhere in the code. Users and API clients still authenticate with a session, API key or bearer token.
 - The file must contain at least one PEM certificate, otherwise start-up fails with `No PEM CA certificates found in '<path>'`.
 
 Interactions:
 
-- `--healthcheck` defaults to `http://127.0.0.1:8080/readyz`, which fails against an HTTPS listener. With native TLS, pass an `https://` URL whose host matches the certificate and whose chain is trusted by the bundled web PKI roots, or run the healthcheck another way. With mTLS enabled the built-in probe cannot present a client certificate. Behaviour of the probe under mTLS is therefore a failed handshake.
-- The container image's `HEALTHCHECK` uses the plain-HTTP URL, so it reports unhealthy when native TLS is on.
+- `gantry --healthcheck` and the health check of the container work with TLS and with client certificates (§8).
 
 Example:
 
@@ -333,7 +321,6 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 
 ### `--require-mfa` / `GANTRY_REQUIRE_MFA`
 
-- The final value is the flag value OR the environment value. Both are read.
 - Applies to reviewing transfers, every change that only administrators may make, and creating API keys for administrators and approvers. Without a second factor these give HTTP 403, and an audit event `transfer.mfa_required_blocked` or `auth.mfa_required_blocked` is written. For an API key, its owner must have TOTP enabled.
 - An administrator without a second factor can delete their own submissions only, and files that raised an alert stay.
 - Reading, setting up a second factor, and changing one's own password need none.
@@ -344,7 +331,6 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 
 ### `--ism-password-policy` / `GANTRY_ISM_PASSWORD_POLICY`
 
-- The final value is the flag value OR the environment value.
 - Applies when creating a user and when changing a password through the user API. Rule (`validate_ism_passphrase`): at least 14 characters of any kind, or at least 10 characters with at least 3 of 4 classes (ASCII lower case, ASCII upper case, ASCII digit, symbol).
 - Does not apply to `GANTRY_ADMIN_PASSWORD` or the generated bootstrap password.
 - ISM-1595 also asks for passwords to be changed on first use. The console asks for that when you create a user, and API requests can with `must_change_password: true`. Change the one in `GANTRY_ADMIN_PASSWORD` yourself after the first sign-in; Gantry does not force that.
@@ -423,7 +409,7 @@ Used for signed release receipts and transfer bundles, and other Ed25519 signatu
 3. `<data-dir>/agency_signing_key.pem`, if it exists. On Unix, Gantry **refuses to load it if group or other permission bits are set** (`expected 0600`). This permission check is not applied to `GANTRY_SIGNING_KEY_FILE`.
 4. Otherwise a new Ed25519 key is generated and written to `<data-dir>/agency_signing_key.pem` with mode `0600`.
 
-Any failure here aborts start-up (the server panics with a message naming the three sources).
+Any failure here stops start-up with a message that names the three sources.
 
 Losing the key: Gantry generates a new one on the next start. Existing signatures remain verifiable only with the old public key. Anyone who verifies Gantry signatures must be given the new public key.
 
@@ -447,7 +433,7 @@ Source: `crates/gantry-server/src/cdr_sandbox.rs`, `crates/gantry-server/src/sec
 
 - On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.
 - Off: parsing runs inside the server process. The start-up log shows `sandbox_mode="disabled (in-process)"`.
-- Cannot be turned off from the command line (see §1). Use `GANTRY_CDR_SANDBOX=false`.
+- To turn it off: `--cdr-sandbox=false` or `GANTRY_CDR_SANDBOX=false`.
 - The setting also applies to CDR in the ICAP server, the SMTP gateway, Gatekeeper evaluation, the `/api/v4/file/disarm` routes and MCP tools.
 - Up to 8 CDR workers run at once. If none frees up within `min(timeout, 10)` seconds, the file fails closed with item `SYS-SANDBOX-BUSY`.
 - Security: leave this on in production.
@@ -469,7 +455,7 @@ These flags run a task and exit instead of starting the server. They have no env
 
 | Flag | Value | Exit codes | Description |
 | :--- | :--- | :--- | :--- |
-| `--healthcheck [URL]` | Optional URL; default when given without a value: `http://127.0.0.1:8080/readyz` | `0` healthy (HTTP 2xx); `1` otherwise | HTTP GET with a 5-second timeout and no redirects. Used by the container `HEALTHCHECK`; needs no `curl`. |
+| `--healthcheck [URL]` | Optional URL | `0` ready; `1` otherwise | Without a URL, asks the Gantry that uses the same `--data-dir`, through the socket `health.sock` in it. That works with any address, certificate, or client certificates. If there is no socket, it asks `http://127.0.0.1:<port of --bind>/readyz`. With a URL, HTTP GET with a 5-second timeout and no redirects. Used by the container `HEALTHCHECK`; needs no `curl`. |
 | `--verify-audit-log` | (none) | `0` chain valid; `1` tampered; `2` could not open or query | Opens `<data-dir>/gantry.db` read-only, verifies the SHA-256 hash chain over `audit_log`, prints a JSON report. Does not migrate or modify the database. |
 | `--backup <DIRECTORY>` | Directory for backups | `0` complete; `1` failed | Backs up `--data-dir` into a new directory under this one while Gantry runs, and prints what is in it as JSON. The keys are not included. See `docs/BACKUP_AND_DR.md`. |
 | `--verify-backup <BACKUP>` | One backup | `0` can be restored; `1` cannot | Compares every file of the backup with its digest, and checks its database and audit log. Changes nothing. |
@@ -500,6 +486,8 @@ Source: `crates/gantry-server/src/icap.rs`, `crates/gantry-server/src/main.rs` (
 | :--- | :--- | :--- | :--- | :--- |
 | `--icap-bind` | `GANTRY_ICAP_BIND` | Socket address | Unset (ICAP off) | Address for the RFC 3507 ICAP server. |
 | `--icap-policy` | `GANTRY_ICAP_POLICY` | CDR policy name | `default` | Policy for requests without `?policy=<name>`. |
+| `--icap-upload-policy` | `GANTRY_ICAP_UPLOAD_POLICY` | Transfer policy name | Unset (uploads are not checked) | Policy whose markings, caveats, dirty words, and DLP rules apply to files that leave through ICAP. Without it, uploads are only scanned for malware and rebuilt. |
+| `--icap-upload-classification` | `GANTRY_ICAP_UPLOAD_CLASSIFICATION` | Classification | Lowest level | Classification of where uploads go. Files that are marked higher are blocked. |
 | `--icap-tls-cert` | `GANTRY_ICAP_TLS_CERT` | Path to PEM | Unset | Certificate chain for ICAPS (ICAP over TLS). |
 | `--icap-tls-key` | `GANTRY_ICAP_TLS_KEY` | Path to PEM | Unset | Private key for ICAPS. |
 
@@ -512,6 +500,7 @@ Behaviour:
 - ICAPS uses rustls safe default protocol versions. Client certificates are not requested.
 - The ICAP listener does not authenticate clients. Restrict it with network controls.
 - At most 100 concurrent connections. Over the limit, plain ICAP clients get `503 Service Unavailable`; TLS clients are dropped.
+- **To stop marked or sensitive files leaving,** set `--icap-upload-policy`. It has to name an existing transfer policy, or Gantry does not start. Without it, Gantry logs a warning. See [Checking outbound files](../ICAP_MFT_INTEROP.md#checking-outbound-files).
 - CDR runs under `--cdr-sandbox`.
 - Status: `GET /api/v4/system/icap`.
 
@@ -556,7 +545,7 @@ Behaviour:
 - The Gatekeeper profile is fixed to `email-gateway` and is not configurable. If it is missing from the database the built-in profile is used. Its CDR and DLP policies are the ones that the profile names. If one of them does not exist, mail is refused with a temporary error (`451`), so that the sending server tries again.
 - Limits (fixed in code): 64 concurrent connections, 25 MiB per message, 100 recipients, 60-second I/O timeout, 10 minutes for one message to arrive, and 300 commands without a message.
 - CDR runs under `--cdr-sandbox`.
-- The container image does not `EXPOSE` an SMTP port; publish one yourself.
+- The container image exposes port `2525` for it.
 
 Example:
 
@@ -910,10 +899,11 @@ Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): callback delivery, SI
 | `filestore/` | Server start | Content-addressed file blobs, sharded as `filestore/a/b/c/d/<sha256>` | Inherits | Files cannot be downloaded, re-analysed or released. Metadata in `gantry.db` remains. |
 | `transfers/` | Admin, when creating watched folder connectors | Connector watch, output and quarantine subfolders. All connector paths are confined under this folder. | Inherits | Pending files in those folders are lost. |
 | `sinks/` | API, when an NDJSON sink is given a bare file name | Elastic NDJSON output | Inherits | Log output only. |
+| `health.sock` | Server start | Socket for `gantry --healthcheck` | `0600` | Made again at the next start. |
 | `gantry.master.key` | Server, with `--encrypt-at-rest` and no other key source | AES-256-GCM master key (hex) | `0600` | **Not recoverable.** Encrypted secrets and blobs are unreadable (see §6). |
 | `.gantry.master.key.<uuid>.tmp` | Server, transient | Atomic key creation | `0600` | Safe to delete when the server is stopped. |
 | `agency_signing_key.pem` | Server, if no other signing key source | Ed25519 signing key (PKCS#8 PEM) | `0600` (enforced on load) | A new key is generated on next start; distribute the new public key (see §6). |
-| `bootstrap-admin-password.txt` | Server, first boot without `GANTRY_ADMIN_PASSWORD` | Generated admin password | `0600` | No impact once the password has been changed. Delete after first sign-in. |
+| `bootstrap-admin-password.txt` | Server, first boot without `GANTRY_ADMIN_PASSWORD` | Generated admin password | `0600` | Deleted when the password is changed. |
 
 Back up with `gantry --backup`, which copies `gantry.db`, `filestore/` and `transfers/` together. Store `gantry.master.key` and `agency_signing_key.pem` separately. Full procedure: `docs/BACKUP_AND_DR.md`.
 
@@ -925,14 +915,13 @@ Back up with `gantry --backup`, which copies `gantry.db`, `filestore/` and `tran
 
 | Setting | Value |
 | :--- | :--- |
-| Base images | `node:26-alpine` (console build), `rust:bookworm` (binary build), `debian:bookworm-slim` (runtime) |
-| Runtime packages | `ca-certificates` only. **`curl` is not installed.** |
-| User | `gantry`, UID `10001`, system user, home `/data`, shell `/usr/sbin/nologin` |
+| Runtime image | Distroless (`gcr.io/distroless/cc-debian13:nonroot`): no shell, no package manager, no `curl` |
+| User | `65532:65532` |
 | Working directory | `/data` |
 | Volume | `/data` |
-| Exposed ports | `8080` (HTTP), `1344` (ICAP). SMTP and ICAPS ports are not exposed. |
+| Exposed ports | `8080` (HTTP), `1344` (ICAP), `2525` (mail gateway) |
 | Environment | `GANTRY_BIND=0.0.0.0:8080`, `GANTRY_DATA_DIR=/data`, `GANTRY_CDR_SANDBOX=true`, `RUST_LOG=info,gantry=info` |
-| Health check | `gantry --healthcheck http://127.0.0.1:8080/readyz`, every 30 s, timeout 5 s, start period 10 s, 3 retries |
+| Health check | `gantry --healthcheck`, every 30 s, timeout 5 s, start period 10 s, 3 retries |
 | Entrypoint | `/usr/local/bin/gantry` (arguments after the image name become flags) |
 
 Because `GANTRY_BIND` is `0.0.0.0:8080`, the first-boot rules for non-loopback binds apply (§3): `GANTRY_ADMIN_PASSWORD` must be set to something other than `gantry-admin`, unless `GANTRY_NO_AUTH=true` (in which case a password file is generated).
@@ -948,7 +937,7 @@ Because `GANTRY_BIND` is `0.0.0.0:8080`, the first-boot rules for non-loopback b
 | `ports` | `${GANTRY_BIND_HOST:-127.0.0.1}:${GANTRY_PORT:-8080}:8080` |
 | `volumes` | Named volume `gantry_data` mounted at `/data` |
 | `environment` | `GANTRY_BIND=0.0.0.0:8080`, `GANTRY_DATA_DIR=/data`, `GANTRY_ADMIN_PASSWORD=${GANTRY_ADMIN_PASSWORD:?set a strong admin password in GANTRY_ADMIN_PASSWORD}` (required), `GANTRY_NO_AUTH=${GANTRY_NO_AUTH:-false}`, `GANTRY_SERVICE_API_KEY=${GANTRY_SERVICE_API_KEY:-}`, `GANTRY_CORS_ORIGINS=${GANTRY_CORS_ORIGINS:-}`, `GANTRY_CDR_SANDBOX=${GANTRY_CDR_SANDBOX:-true}`, `GANTRY_LOG_FORMAT=${GANTRY_LOG_FORMAT:-pretty}`, `GANTRY_METRICS_PUBLIC=${GANTRY_METRICS_PUBLIC:-false}`, `RUST_LOG=${RUST_LOG:-info,gantry=info}` |
-| `healthcheck` | `["CMD", "/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]`, the same built-in probe as the image |
+| `healthcheck` | `["CMD", "/usr/local/bin/gantry", "--healthcheck"]`, the same check as the image |
 
 Compose-only interpolation variables (read by Docker Compose, not by Gantry):
 
@@ -1160,9 +1149,7 @@ Deliberately not set, because they reach the internet: `GANTRY_OSV_ONLINE`, `GAN
 
 Notes:
 
-- `GANTRY_CLASSIFICATION_PRESET` is set as an environment variable, not a flag, so every component sees it (§2).
 - `GANTRY_SIEM_ALLOW_RESTRICTED` is left unset; under `au_pspf_ism`, `PROTECTED` and above are not exported. Set it only if the SIEM is accredited for that data.
-- Run health checks with `gantry --healthcheck https://<host-in-certificate>:8443/readyz` only if the probe can complete the handshake; with mandatory client certificates it cannot (§4). Use `/healthz` from a client that holds a certificate, or monitor the process instead.
 - A multi-line PEM value needs a service manager or `.env` loader that supports multi-line values. Behaviour of specific loaders is outside Gantry.
 
 ---
@@ -1191,6 +1178,8 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `--icap-policy` / `GANTRY_ICAP_POLICY` | 9 |
 | `--icap-tls-cert` / `GANTRY_ICAP_TLS_CERT` | 9 |
 | `--icap-tls-key` / `GANTRY_ICAP_TLS_KEY` | 9 |
+| `--icap-upload-classification` / `GANTRY_ICAP_UPLOAD_CLASSIFICATION` | 9 |
+| `--icap-upload-policy` / `GANTRY_ICAP_UPLOAD_POLICY` | 9 |
 | `--ism-password-policy` / `GANTRY_ISM_PASSWORD_POLICY` | 5 |
 | `--log-format` / `GANTRY_LOG_FORMAT` | 2 |
 | `--log-level` / `GANTRY_LOG_LEVEL` | 2 |

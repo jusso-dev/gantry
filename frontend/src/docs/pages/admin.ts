@@ -57,7 +57,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'tip',
           title: 'After first sign-in',
-          body: 'Change the bootstrap password on Account, then delete `bootstrap-admin-password.txt`. Gantry never deletes it for you. If `admin` already exists, `GANTRY_ADMIN_PASSWORD` is ignored.',
+          body: 'Gantry asks for a new password at the first sign-in, and then deletes `bootstrap-admin-password.txt`. If `admin` already exists, `GANTRY_ADMIN_PASSWORD` is ignored.',
         },
       },
       {

@@ -108,6 +108,11 @@ pub struct AppState {
     pub packing_semaphore: Arc<Semaphore>,
 }
 
+fn data_dir_of(engine: &GantryEngine) -> PathBuf {
+    let files = engine.storage().filestore.root();
+    files.parent().unwrap_or(files).to_path_buf()
+}
+
 impl AppState {
     pub fn new(
         engine: GantryEngine,
@@ -115,14 +120,9 @@ impl AppState {
         static_dir: Option<PathBuf>,
         alert_threshold: i32,
     ) -> Self {
-        let key_dir = engine
-            .storage()
-            .filestore
-            .root()
-            .parent()
-            .unwrap_or(engine.storage().filestore.root());
+        let key_dir = data_dir_of(&engine);
         let signing_key = Arc::new(
-            AgencySigningKey::load_or_create(key_dir).unwrap_or_else(|err| {
+            AgencySigningKey::load_or_create(&key_dir).unwrap_or_else(|err| {
                 panic!(
                     "Failed loading or initializing Ed25519 agency signing key (check GANTRY_SIGNING_KEY_PEM / GANTRY_SIGNING_KEY_FILE / {}): {err}",
                     key_dir.display()
@@ -151,8 +151,8 @@ impl AppState {
             cookie_secure: false,
             cdr_sandbox: true,
             metrics_public: false,
-            require_mfa: crate::enterprise_auth::org_require_mfa_enabled(),
-            ism_password_policy: crate::enterprise_auth::ism_password_policy_enabled(),
+            require_mfa: false,
+            ism_password_policy: false,
             oidc_allow_loopback: false,
             api_rate_limiter: ApiRateLimiter::new(0),
             callback_signing_secret: None,
@@ -293,6 +293,11 @@ impl AppState {
                 self.icap_config.default_policy.clone(),
             )
         }
+    }
+
+    /// Where the database, the stored files, and the key files are.
+    pub fn data_dir(&self) -> PathBuf {
+        data_dir_of(&self.engine)
     }
 
     pub fn storage(&self) -> &Storage {

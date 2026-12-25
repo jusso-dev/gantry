@@ -435,6 +435,16 @@ pub async fn save_user(
                 .set_password_change_due(&updated_user.username, must_change)?;
         }
 
+        if password_changed && updated_user.username == "admin" {
+            let file = state.data_dir().join(crate::BOOTSTRAP_PASSWORD_FILE);
+            match std::fs::remove_file(&file) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!("could not delete {}: {err}", file.display());
+                }
+                _ => {}
+            }
+        }
+
         // A user changing their own password from the console keeps the browser session that
         // made the change; every other session and all API keys are still revoked.
         let keep_session = if caller.is_session_cookie

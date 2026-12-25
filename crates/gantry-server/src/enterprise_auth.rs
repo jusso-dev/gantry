@@ -695,32 +695,6 @@ pub fn validate_ism_passphrase(password: &str) -> std::result::Result<(), String
     Ok(())
 }
 
-/// Returns `true` when `GANTRY_ISM_PASSWORD_POLICY` is enabled.
-pub fn ism_password_policy_enabled() -> bool {
-    std::env::var("GANTRY_ISM_PASSWORD_POLICY")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
-/// Returns `true` when org-wide MFA enforcement (`GANTRY_REQUIRE_MFA`) is enabled.
-pub fn org_require_mfa_enabled() -> bool {
-    std::env::var("GANTRY_REQUIRE_MFA")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 /// Token endpoint response from an OIDC provider (`authorization_code` grant).
 #[derive(Debug, Clone, Deserialize)]
 pub struct OidcTokenResponse {

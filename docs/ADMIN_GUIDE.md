@@ -30,7 +30,7 @@ Verify these five items before exposing Gantry to users or network traffic:
 
 ### 1. Set a Strong Bootstrap Admin Password (Disable Lab Mode)
 - Set `GANTRY_ADMIN_PASSWORD` (or `--admin-password`) to a strong random password **before first boot**. There is no built-in default:
-  - Unset on a loopback bind (such as the default `127.0.0.1:8080`): Gantry generates a random password and writes it to `bootstrap-admin-password.txt` (mode `0600`) in the data directory. Read it, sign in, change the password, then delete the file.
+  - Unset on a loopback bind (such as the default `127.0.0.1:8080`): Gantry generates a random password and writes it to `bootstrap-admin-password.txt` (mode `0600`) in the data directory. Read it, sign in, and choose a new password. The file is then deleted.
   - Unset on a non-loopback bind (such as `0.0.0.0:8080`): Gantry refuses to start (unless `--no-auth` is set).
   - Set to `gantry-admin` on a non-loopback bind: Gantry refuses to start.
 - **Never** set `GANTRY_NO_AUTH=true` (`--no-auth`) in production. `--no-auth` bypasses all authentication and grants every request full `admin` privileges.
@@ -582,6 +582,22 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v4/mcp" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
+
+The answer has the tools that this key may use. MCP clients need the address, the transport "Streamable HTTP", and the `Authorization` header. Many take this form:
+
+```json
+{
+  "mcpServers": {
+    "gantry": {
+      "type": "http",
+      "url": "https://gantry.example.gov.au/api/v4/mcp",
+      "headers": { "Authorization": "Bearer <key>" }
+    }
+  }
+}
+```
+
+**An agent reads what is in malicious files.** Names and text in the results can be written to mislead it. Gantry tells agents to treat them as data, but not every agent keeps to that. Give it a key with `R` only, from an account with no higher clearance than it needs.
 
 ### 6. Managing Detection Rules, Workflows & Hash Lists
 

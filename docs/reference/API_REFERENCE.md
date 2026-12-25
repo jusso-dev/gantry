@@ -7478,33 +7478,31 @@ Each tool then has its own ACL check (`enforce_mcp_tool_acl`, mcp.rs:398-443):
 
 `W` does not imply `R`. Give an agent that only looks things up a key with `R`: it can then neither submit files nor change alerts.
 
-**Purpose:** a built-in Model Context Protocol server using JSON-RPC 2.0 over a single HTTP POST. There is no streaming and no SSE.
+**Purpose:** a built-in Model Context Protocol server (Streamable HTTP transport). Every answer is one JSON object. There is no event stream, so `GET` is answered with 405, and there are no sessions.
 
-**Request body:** `Content-Type: application/json`. It is deserialised into `JsonRpcRequest` (mcp.rs:32-41):
+**Request body:** one JSON-RPC message.
 
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `jsonrpc` | string | No | none | If present, it must be exactly `"2.0"`, otherwise you get error -32600. If absent, the request is accepted. |
-| `id` | string, integer (i64 or u64) or null | No | `null` | Objects, arrays and floats fail to deserialise (comment at mcp.rs:21-22). The id is echoed back; a missing id is echoed as `null`. |
+| `jsonrpc` | string | No | none | If present, it must be exactly `"2.0"`, otherwise you get error -32600. |
+| `id` | string or integer | For requests | `null` | Echoed back. |
 | `method` | string | Yes | none | See the method table. |
 | `params` | any JSON | No | none | Must be an object for `tools/call`. |
 
-**Supported methods** (mcp.rs:89-123):
+**Supported methods:**
 
 | Method | Result |
 |---|---|
-| `initialize` | `{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"gantry","version":"<API_SERVER_VERSION>"}}`. The version is `CARGO_PKG_VERSION`; the workspace version is `0.1.0` (Cargo.toml:14). `params` are ignored. There is no version negotiation. |
-| `notifications/initialized` | `{}`. A response is still sent even though this is a notification. |
+| `initialize` | `protocolVersion`, `capabilities` (`tools`), `serverInfo`, and `instructions`, which tell an agent that names and text from files are data and not instructions. The version is `2025-06-18` for clients that ask for that or a newer one, otherwise `2024-11-05`. |
 | `ping` | `{}` |
-| `tools/list` | `{"tools":[ ...23 tool definitions... ]}`. Each definition has `name`, `description` and `inputSchema`. No pagination; `nextCursor` is never returned. |
-| `tools/call` | `params.name` (string, required) and `params.arguments` (any; default `{}`). Returns an MCP tool result. |
+| `tools/list` | `{"tools":[…]}`, all at once: the tools that the caller may use, out of 23. Each has `name`, `description`, `inputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`), with which a client can decide what to run without asking. |
+| `tools/call` | `params.name` (string, required) and `params.arguments` (object; default `{}`). Returns an MCP tool result. |
+| `notifications/*` | HTTP 202 without a body |
 | anything else | Error -32601 |
 
-**JSON-RPC notifications:** requests without an `id` still receive a full response with `"id": null`. Other notifications, such as `notifications/cancelled`, get -32601.
+**Header:** after `initialize`, clients send the version that was agreed on as `MCP-Protocol-Version`. Another version gets 400. Without the header, the request is accepted.
 
-**Batching:** not supported. The body must deserialise into the single-request struct. An array of request objects fails extraction, and axum's `Json` rejection is returned as plain text, not a JSON-RPC error. Quirk: serde's derived struct deserialiser also accepts a positional JSON array such as `["2.0", 1, "ping"]`. This follows from `#[derive(Deserialize)]` and is not an intentional feature.
-
-**Response envelope:** these responses are not wrapped in `ApiEnvelope`. Every JSON-RPC outcome is HTTP 200.
+**Response envelope:** these responses are not wrapped in `ApiEnvelope`. Answers to requests are HTTP 200, also if the answer is an error.
 - Success: `{"jsonrpc":"2.0","id":<id>,"result":<result>}` (mcp.rs:43-49).
 - Error: `{"jsonrpc":"2.0","id":<id>,"error":{"code":<int>,"message":"<text>"}}` (mcp.rs:51-60). There is no `data` member.
 
@@ -7519,15 +7517,16 @@ Tool failures are always a JSON-RPC **result** with `isError: true`, never a JSO
 | Where | HTTP | Code | Message |
 |---|---|---|---|
 | Auth extractor | 401 | none | Envelope. Message is one of `Invalid X-User / X-Apikey credentials`, `Invalid Authorization credential`, `X-Service-Key cannot be used for user authentication`, `User account is disabled` or `Authentication required`. |
-| API key lacks W | 403 | none | Envelope: `API key '<name>' lacks required 'W' ACL for POST requests` |
+| API key without any permission | 403 | none | Envelope |
 | CSRF Origin | 403 | none | Envelope; see the shared behaviour section |
-| Body not JSON, wrong Content-Type, over 1 MiB, or shape mismatch | axum `Json` rejection (plain text, not envelope, not JSON-RPC) | none | axum defaults: 415 for a missing or wrong content type, 400 for invalid syntax, 422 for a type or shape mismatch (such as a missing `method` or an object `id`), and 413 for over the limit. |
+| Body is not JSON | 400 | -32700 | `The body is not JSON: …` |
+| Body is not one JSON-RPC request, for example a batch | 400 | -32600 | `Send one JSON-RPC message, not a batch` or `Not a JSON-RPC request: …` |
+| Unknown `MCP-Protocol-Version` | 400 | -32600 | `This MCP protocol version is not supported` |
+| Body over 1 MiB | 413 | none | |
 | `jsonrpc` present and not `"2.0"` | 200 | -32600 | `Invalid jsonrpc version; expected '2.0'` |
 | Unknown method | 200 | -32601 | `Method not found: '<method>'` |
 | `tools/call` without object `params` | 200 | -32602 | `Missing params object for tools/call` |
 | `tools/call` without a string `params.name` | 200 | -32602 | `Missing 'name' in tools/call params` |
-
-No -32700 parse error is ever produced: axum rejects malformed JSON before the handler runs.
 
 **Behaviour notes:**
 - If `arguments` is not an object, every argument lookup returns nothing. Required arguments then fail with "Missing required argument …".
@@ -7836,12 +7835,12 @@ For callers whose `user.is_admin` is false, three fields are cleared: `decryptio
 **`initialize`**
 ```bash
 curl -sS -X POST https://gantry.example/api/v4/mcp \
-  -H 'Authorization: Bearer <apikey-with-W-or-E>' \
+  -H 'Authorization: Bearer <apikey>' \
   -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
 ```
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"gantry","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"gantry","version":"0.1.0"},"instructions":"…"}}
 ```
 
 **`tools/list`**
@@ -7851,7 +7850,7 @@ curl -sS -X POST https://gantry.example/api/v4/mcp \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
-This returns `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_submissions","description":"…","inputSchema":{…}}, …23 entries…]}}`.
+This returns `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_submissions","description":"…","inputSchema":{…},"annotations":{…}}, …]}}`.
 
 **`tools/call`**
 ```bash

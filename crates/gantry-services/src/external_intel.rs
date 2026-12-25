@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use gantry_markings::ClassificationEngine;
+use gantry_markings::{ClassificationEngine, Preset};
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -38,18 +37,6 @@ fn is_pspf_engine(engine: &ClassificationEngine) -> bool {
     engine.unrestricted().eq_ignore_ascii_case("OFFICIAL") || engine.parts("PROTECTED").is_ok()
 }
 
-fn is_pspf_preset_active() -> bool {
-    std::env::var("GANTRY_CLASSIFICATION_PRESET")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "au_pspf_ism" | "au-pspf-ism" | "pspf" | "ism" | "au"
-            )
-        })
-        .unwrap_or(false)
-}
-
 /// Evaluate whether `classification` is restricted for outbound egress under the provided
 /// [`ClassificationEngine`].
 ///
@@ -73,21 +60,8 @@ pub fn is_restricted_for_egress(classification: &str, engine: &ClassificationEng
     }
 }
 
-/// The built-in TLP 2.0 and AU PSPF/ISM engines, in that order.
-pub(crate) fn builtin_marking_engines(
-) -> (&'static ClassificationEngine, &'static ClassificationEngine) {
-    static TLP_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    static PSPF_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    let tlp = TLP_ENGINE.get_or_init(ClassificationEngine::default);
-    let pspf = PSPF_ENGINE.get_or_init(|| {
-        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
-            .expect("built-in AU PSPF/ISM config must be valid")
-    });
-    (tlp, pspf)
-}
-
 /// Returns `true` when the classification is restricted for outbound transmission:
-/// - Evaluates against AU PSPF/ISM first when `GANTRY_CLASSIFICATION_PRESET` selects AU PSPF/ISM
+/// - Evaluates against the active scheme first
 ///   (so unnormalized `TLP:AMBER` maps to `PROTECTED` level 120 and is blocked).
 /// - Under TLP 2.0: blocks `TLP:AMBER+STRICT` (`>= 125`), `TLP:RED`, and any caveat/group.
 /// - Under AU PSPF/ISM (including fallback when TLP preset is active): blocks `PROTECTED`
@@ -98,25 +72,10 @@ pub fn is_tlp_red(classification: &str) -> bool {
     if classification.trim().is_empty() {
         return true;
     }
-    let (tlp, pspf) = builtin_marking_engines();
-
-    if is_pspf_preset_active() {
-        if pspf.parts(classification).is_ok() {
-            return is_restricted_for_egress(classification, pspf);
-        }
-        if tlp.parts(classification).is_ok() {
-            return is_restricted_for_egress(classification, tlp);
-        }
-        return true;
-    }
-
-    if tlp.parts(classification).is_ok() {
-        return is_restricted_for_egress(classification, tlp);
-    }
-    if pspf.parts(classification).is_ok() {
-        return is_restricted_for_egress(classification, pspf);
-    }
-    true
+    Preset::engines()
+        .into_iter()
+        .find(|engine| engine.parts(classification).is_ok())
+        .is_none_or(|engine| is_restricted_for_egress(classification, engine))
 }
 
 fn tlp_red_blocked_output(service_name: &str, classification: &str) -> ServiceOutput {

@@ -5,11 +5,10 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use clap::Parser;
 use gantry_core::{EngineConfig, GantryEngine, MailServer};
-use gantry_markings::ClassificationEngine;
+use gantry_markings::Preset;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
-use gantry_server::backup;
+use gantry_server::{backup, health, BOOTSTRAP_PASSWORD_FILE};
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
     load_smtp_tls_acceptor, run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
@@ -112,7 +111,7 @@ fn write_bootstrap_password_file(path: &std::path::Path, password: &str) -> anyh
 }
 
 fn main() -> anyhow::Result<()> {
-    let cfg = ServerConfig::parse();
+    let cfg = ServerConfig::read();
 
     // Isolated CDR worker mode: execute a single stdin/stdout CDR job with OS rlimits + seccomp
     // without spawning a Tokio thread pool or opening SQLite.
@@ -200,8 +199,14 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()
             .context("failed building healthcheck runtime")?;
-        if let Err(err) = rt.block_on(run_healthcheck(url)) {
-            eprintln!("Healthcheck failed: {err}");
+        let result = rt.block_on(async {
+            match url.trim() {
+                "" => health::check(&cfg.data_dir, &cfg.bind).await,
+                url => run_healthcheck(url).await,
+            }
+        });
+        if let Err(err) = result {
+            eprintln!("Healthcheck failed: {err:#}");
             std::process::exit(1);
         }
         return Ok(());
@@ -215,9 +220,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg.log_level.clone()));
-    if cfg.log_format.trim().eq_ignore_ascii_case("json") {
+    let env_filter = match EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(_) => EnvFilter::try_new(&cfg.log_level).context("invalid --log-level")?,
+    };
+    if cfg.log_format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_target(true)
@@ -230,15 +237,13 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .init();
     }
 
-    let markings_def =
-        gantry_markings::config_from_preset(&cfg.classification_preset).ok_or_else(|| {
-            anyhow::anyhow!(
-                "unknown GANTRY_CLASSIFICATION_PRESET '{}'; expected one of: tlp, au_pspf_ism",
-                cfg.classification_preset
-            )
-        })?;
-    let markings = ClassificationEngine::new(markings_def)
-        .context("failed to initialize classification engine")?;
+    let preset = Preset::from_name(&cfg.classification_preset).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown GANTRY_CLASSIFICATION_PRESET '{}'; expected one of: tlp, au_pspf_ism",
+            cfg.classification_preset
+        )
+    })?;
+    preset.activate();
     if cfg.accept_new_master_key {
         warn!("--accept-new-master-key is set; remove it once Gantry has started");
     }
@@ -254,7 +259,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             "AES-256-GCM application-level encryption at rest enabled for DB secrets and filestore blobs"
         );
     }
-    let storage = Storage::open_with_cipher(&cfg.data_dir, markings, at_rest_cipher)
+    let storage = Storage::open_with_cipher(&cfg.data_dir, preset.engine().clone(), at_rest_cipher)
         .with_context(|| format!("failed to open Gantry storage at {:?}", cfg.data_dir))?;
 
     storage
@@ -263,7 +268,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .context("refusing to start with a different master key")?;
     storage
         .db
-        .verify_or_store_classification_preset(&cfg.classification_preset)
+        .verify_or_store_classification_preset(preset.name())
         .context("failed to verify classification preset compatibility with datastore")?;
 
     let is_loopback_bind = bind_addr_is_loopback(&cfg.bind);
@@ -326,7 +331,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
 
         if seeded_admin {
             if was_generated {
-                let pw_file = cfg.data_dir.join("bootstrap-admin-password.txt");
+                let pw_file = cfg.data_dir.join(BOOTSTRAP_PASSWORD_FILE);
                 write_bootstrap_password_file(&pw_file, &bootstrap_pw).with_context(|| {
                     format!(
                         "failed to write one-time bootstrap password file at {}",
@@ -337,7 +342,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     username = "admin",
                     clearance = %storage.markings.restricted(),
                     password_file = %pw_file.display(),
-                    "generated one-time random administrator bootstrap password; read from 0600 file, rotate immediately, and delete the file"
+                    "generated one-time random administrator bootstrap password; read it from the file and sign in. The file is deleted when you choose a new password"
                 );
             } else if bootstrap_pw == "gantry-admin" {
                 warn!(
@@ -629,6 +634,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let trusted_proxies = TrustedProxies::parse(cfg.trusted_proxies.as_deref().unwrap_or(""))
         .context("invalid --trusted-proxies")?;
 
+    // It is loaded again below, where a problem could only end in a panic.
+    gantry_core::AgencySigningKey::load_or_create(&cfg.data_dir)
+        .context("the signing key cannot be used (GANTRY_SIGNING_KEY_PEM, GANTRY_SIGNING_KEY_FILE, or agency_signing_key.pem in the data directory)")?;
     let mut state = AppState::new(
         engine.clone(),
         cfg.no_auth,
@@ -700,6 +708,11 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         "Gantry server started and ready"
     );
 
+    let _health = health::HealthSocket::open(&cfg.data_dir, state.clone())
+        .inspect_err(|err| {
+            warn!("`gantry --healthcheck` needs a URL, because its socket cannot be made: {err}");
+        })
+        .ok();
     let scheduler_handle = spawn_connector_scheduler(
         state,
         connector_scheduler::DEFAULT_TICK,

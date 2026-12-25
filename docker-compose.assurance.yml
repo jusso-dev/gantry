@@ -62,7 +62,6 @@ services:
           "CMD",
           "/usr/local/bin/gantry",
           "--healthcheck",
-          "http://127.0.0.1:8080/readyz",
         ]
       interval: 10s
       timeout: 5s
