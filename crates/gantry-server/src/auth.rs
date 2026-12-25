@@ -9,7 +9,7 @@ use gantry_models::{ApiKeyRecord, User, UserSettings};
 
 use crate::error::ApiError;
 use crate::icap_names::percent_decode;
-use crate::state::AppState;
+use crate::state::{AppState, SecondFactorFor};
 
 /// Name of the HTTP-only session cookie set by `POST /api/v4/auth/login/`.
 pub const SESSION_COOKIE_NAME: &str = "gantry_session";
@@ -350,8 +350,8 @@ impl FromRequestParts<AppState> for AdminUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
-        if !user.is_admin {
+        let caller = CallerAuth::from_request_parts(parts, state).await?;
+        if !caller.user.is_admin {
             return Err(ApiError::Forbidden(
                 "Administrator privileges required".to_string(),
             ));
@@ -364,7 +364,11 @@ impl FromRequestParts<AppState> for AdminUser {
                 ));
             }
         }
-        Ok(AdminUser(user))
+        if !parts.method.is_safe() {
+            let path = parts.uri.path();
+            state.ensure_second_factor(&caller, SecondFactorFor::Administration, path)?;
+        }
+        Ok(AdminUser(caller.user))
     }
 }
 

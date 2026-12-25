@@ -10,6 +10,7 @@ use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use crate::auth::CallerAuth;
 use crate::client_ip::TrustedProxies;
 use crate::enterprise_auth::{ApiRateLimiter, OidcDiscoveryCache};
 use crate::error::ApiError;
@@ -327,6 +328,57 @@ impl AppState {
             .map_err(|_| ApiError::NotFound(format!("{resource} not found")))
     }
 
+    /// Whether `caller` used a second factor, or need not because `GANTRY_REQUIRE_MFA` is off.
+    pub fn has_second_factor(&self, caller: &CallerAuth) -> Result<bool, ApiError> {
+        if !self.require_mfa || self.no_auth {
+            return Ok(true);
+        }
+        // Single sign-on does not ask for the Gantry code, so having one is not enough in a browser.
+        if caller.is_session_cookie {
+            return Ok(caller.session_second_factor);
+        }
+        let mfa = self.db().get_user_mfa(&caller.user.username)?;
+        Ok(mfa.is_some_and(|m| m.enabled))
+    }
+
+    /// With `GANTRY_REQUIRE_MFA`, refuse `caller` unless they used a second factor.
+    pub fn ensure_second_factor(
+        &self,
+        caller: &CallerAuth,
+        purpose: SecondFactorFor,
+        target: &str,
+    ) -> Result<(), ApiError> {
+        if self.has_second_factor(caller)? {
+            return Ok(());
+        }
+        let username = &caller.user.username;
+        let (action, what) = match purpose {
+            SecondFactorFor::Review => ("transfer.mfa_required_blocked", "Reviewing transfers"),
+            SecondFactorFor::Administration => (
+                "auth.mfa_required_blocked",
+                "Making changes as an administrator",
+            ),
+            SecondFactorFor::ApiKey => ("auth.mfa_required_blocked", "Creating an API key"),
+        };
+        let _ = self.db().append_audit_log(
+            username,
+            action,
+            target,
+            "denied",
+            serde_json::json!({
+                "reason": "GANTRY_REQUIRE_MFA is on, and no second factor was used to sign in",
+            }),
+        );
+        let advice = if self.db().has_oidc_identity(username)? {
+            "Your identity provider did not say that it asked you for a second factor. Ask an administrator to check the provider's second-factor setting, then sign out and sign in again."
+        } else {
+            "Turn on two-factor authentication under Transfers → Folders & identity, then sign out and sign in again."
+        };
+        Err(ApiError::Forbidden(format!(
+            "{what} needs multi-factor authentication (GANTRY_REQUIRE_MFA). {advice}"
+        )))
+    }
+
     /// Check whether `classification` is restricted from external egress under the active
     /// classification marking engine (e.g. TLP:RED, TLP:AMBER+STRICT, or AU PSPF SECRET/TOP SECRET).
     pub fn is_restricted_classification(&self, classification: &str) -> bool {
@@ -370,6 +422,15 @@ impl AppState {
         self.ensure_accessible(user, &normalized)?;
         Ok(normalized)
     }
+}
+
+/// What `GANTRY_REQUIRE_MFA` asks a second factor for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondFactorFor {
+    Review,
+    Administration,
+    /// A key of an administrator or an approver can do what they can do.
+    ApiKey,
 }
 
 #[cfg(test)]

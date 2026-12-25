@@ -14,7 +14,7 @@ use crate::audit_detail::with_changes;
 use crate::auth::{extract_session_cookie, AdminUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
-use crate::state::AppState;
+use crate::state::{AppState, SecondFactorFor};
 
 const MAX_USERNAME_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
@@ -170,6 +170,16 @@ pub async fn save_user(
         return Err(ApiError::Forbidden(
             "Cannot modify another user's account".to_string(),
         ));
+    }
+
+    let is_administration = caller.user.username != uname
+        || req.classification.is_some()
+        || req.roles.is_some()
+        || req.groups.is_some()
+        || req.is_admin.is_some()
+        || req.is_active.is_some();
+    if is_admin && is_administration {
+        state.ensure_second_factor(&caller, SecondFactorFor::Administration, uname)?;
     }
 
     let existing = state.db().get_user(uname)?;

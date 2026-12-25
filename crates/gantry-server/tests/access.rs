@@ -271,6 +271,82 @@ async fn deleting_a_submission_or_dismissing_an_alert_leaves_a_trace() {
     assert!(db.get_file(sha256).unwrap().is_none());
 }
 
+/// With `GANTRY_REQUIRE_MFA`, the password of an administrator is not enough to change anything.
+#[tokio::test]
+async fn an_administrator_needs_a_second_factor_for_every_change() {
+    let server = Server::with_policy(true);
+    let (jo, boss) = (server.person("jo", false), server.person("boss", true));
+    let both = server
+        .engine
+        .db()
+        .create_session_with("boss", 3600, true)
+        .unwrap();
+    let both = format!("gantry_session={}", both.token);
+    let missing = |reply: &str| reply.contains("needs multi-factor authentication");
+    let mut asked = 0;
+    let changes = |(path, method): &&(String, &str)| *method != "get" && !path.ends_with("/logout");
+    for (path, method) in routes().iter().filter(changes) {
+        let path = path.replace(['{', '}'], "");
+        let (_, reply) = server.call(&jo, method, &path, &json!({})).await;
+        if !reply.contains("Administrator privileges required") {
+            continue;
+        }
+        let (status, reply) = server.call(&boss, method, &path, &json!({})).await;
+        assert!(
+            status == 403 && missing(&reply),
+            "{method} {path}: {status} {reply}"
+        );
+        let (_, reply) = server.call(&both, method, &path, &json!({})).await;
+        assert!(!missing(&reply), "{method} {path}: {reply}");
+        asked += 1;
+    }
+    assert!(asked >= 45, "{asked}");
+
+    // Changes that ordinary users can make too, but only to what is theirs.
+    let account = json!({ "password": "a-long-enough-password", "is_admin": true });
+    let key = json!({ "name": "k", "acl": ["R"] });
+    let listed = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "add_safelist", "arguments": { "sha256": "a".repeat(64) } },
+    });
+    for (path, body) in [
+        ("/api/v4/user/new", &account),
+        ("/api/v4/auth/apikey", &key),
+        ("/api/v4/mcp", &listed),
+    ] {
+        let (_, reply) = server.call(&boss, "post", path, body).await;
+        assert!(missing(&reply), "{path}: {reply}");
+        let (status, reply) = server.call(&both, "post", path, body).await;
+        assert!(status == 200 && !missing(&reply), "{path}: {reply}");
+    }
+
+    // Looking is allowed, and so is what it takes to set up a second factor.
+    let (status, reply) = server
+        .call(&boss, "get", "/api/v4/user/whoami", &Value::Null)
+        .await;
+    assert!(
+        status == 200 && reply.contains(r#""second_factor_missing":true"#),
+        "{reply}"
+    );
+    let (_, reply) = server
+        .call(&both, "get", "/api/v4/user/whoami", &Value::Null)
+        .await;
+    assert!(
+        reply.contains(r#""second_factor_missing":false"#),
+        "{reply}"
+    );
+    let mut ask = Vec::new();
+    for (path, body) in [
+        ("/api/v4/auth/mfa/enroll", json!({})),
+        ("/api/v4/user/boss", json!({ "name": "The Boss" })),
+        ("/api/v4/user/boss", json!({ "roles": ["approver"] })),
+    ] {
+        let (_, reply) = server.call(&boss, "post", path, &body).await;
+        ask.push(missing(&reply));
+    }
+    assert_eq!(ask, [false, false, true]);
+}
+
 /// An agent that only looks things up needs no key with which it could change them.
 #[tokio::test]
 async fn a_read_only_key_can_use_the_read_only_tools_of_mcp() {

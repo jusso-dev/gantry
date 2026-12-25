@@ -17,12 +17,18 @@ pub struct Server {
 
 impl Server {
     pub fn new() -> Self {
+        Self::with_policy(false)
+    }
+
+    /// With or without `GANTRY_REQUIRE_MFA`.
+    pub fn with_policy(require_mfa: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path(), Default::default()).unwrap();
         let engine = GantryEngine::new(storage, EngineConfig::default());
         engine.bootstrap().unwrap();
         let state =
             AppState::new(engine.clone(), false, None, 500).with_runtime_flags(false, false);
+        let state = state.with_defence_auth_policy(require_mfa, false);
         Self {
             app: build_router(state),
             engine,

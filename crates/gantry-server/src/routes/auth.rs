@@ -16,7 +16,8 @@ use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::routes::system::{build_classification_payload, build_system_config};
-use crate::state::AppState;
+use crate::routes::transfers::caller_can_approve;
+use crate::state::{AppState, SecondFactorFor};
 
 const MAX_USERNAME_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
@@ -44,6 +45,7 @@ pub async fn whoami(
     State(state): State<AppState>,
     caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
+    let second_factor_missing = caller_can_approve(&caller) && !state.has_second_factor(&caller)?;
     let user = caller.user;
     let classification_definition = build_classification_payload(&state);
     let system_config = build_system_config(&state);
@@ -62,6 +64,7 @@ pub async fn whoami(
         "no_auth": state.no_auth,
         "session_idle_secs": state.session_idle_secs,
         "password_change_due": caller.password_change_due,
+        "second_factor_missing": second_factor_missing,
     }))
 }
 
@@ -416,6 +419,10 @@ pub async fn create_apikey(
                 )));
             }
         }
+    }
+
+    if caller.is_effective_admin() || caller_can_approve(&caller) {
+        state.ensure_second_factor(&caller, SecondFactorFor::ApiKey, name)?;
     }
 
     // Creating a key replaces one with the same name, so it needs the same authority as revoking it.

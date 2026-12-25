@@ -93,6 +93,8 @@ export interface WhoAmIResponse {
   session_idle_secs?: number;
   /** Nothing else works until the password has been changed. */
   password_change_due?: boolean;
+  /** They may administer or review, but the server wants a second factor for that. */
+  second_factor_missing?: boolean;
 }
 
 export interface SsoProviderSummary {

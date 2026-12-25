@@ -37,7 +37,7 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_ACCEPT_NEW_MASTER_KEY", default_value_t = false)]
     pub accept_new_master_key: bool,
 
-    /// Enforce org-wide MFA for sensitive transfer approvals and admin policy mutations (ISM-0421).
+    /// Require a second factor for reviewing transfers and for changes by administrators.
     #[arg(long, env = "GANTRY_REQUIRE_MFA", default_value_t = false)]
     pub require_mfa: bool,
 

@@ -408,6 +408,28 @@ export function Layout() {
         {/* Main Workspace */}
         <main className="flex-1 min-w-0 px-3.5 py-4 sm:px-5 sm:py-5 lg:px-8 lg:py-7 overflow-x-clip">
           <div className="max-w-[1440px] mx-auto min-w-0">
+            {user?.second_factor_missing && (
+              <div
+                role="status"
+                className="mb-4 flex items-start gap-2.5 rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] px-3.5 py-2.5 text-xs text-[var(--color-ink-2)]"
+              >
+                <ShieldAlert
+                  className="mt-px h-4 w-4 shrink-0 text-[var(--verdict-suspicious)]"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <p>
+                  <strong className="font-semibold text-[var(--color-ink)]">
+                    You did not sign in with a second factor.
+                  </strong>{' '}
+                  This server needs one to review transfers and to change settings. Set up{' '}
+                  <Link to="/transfers?tab=identity" className="font-medium underline">
+                    two-factor authentication
+                  </Link>
+                  , then sign out and sign in again.
+                </p>
+              </div>
+            )}
             <Outlet />
           </div>
         </main>

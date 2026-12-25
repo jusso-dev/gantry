@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **`GANTRY_REQUIRE_MFA` covers every change that only administrators may make,** not only the review of transfers. The help text always said so. With it on, the password of an administrator is no longer enough to loosen a policy, add an account, switch off a scanner, or create an API key with their access. The console says so to those who signed in without a second factor. Set up the second factor of your administrators before you upgrade.
 - **Deleting a submission left its files on the server.** The file, everything that was unpacked from it, and all results could still be opened and downloaded, although the console said "permanently delete". They are now deleted too, unless another submission, a transfer, or an external share uses them, and the database keeps no remains of them. If a submission raised an alert, its files stay until an administrator deletes it, so that somebody who sent malware cannot remove it. The Admin Guide has steps for a file that was uploaded to the wrong system.
 - **Read-only API keys work with MCP.** An agent that only looks things up needed a key with which it could also submit files and change alerts.
 - **Defender could be told to block files that are not malicious.** With a sink that sends indicators to Microsoft Defender, the file of a transfer that a reviewer rejected, or that a rebuild policy did not allow, was blocked on every computer of the organisation. Only files that analysis found malicious are sent now. An indicator that could not be delivered is no longer sent later if the file has been put on the safelist, or its alert marked as not malicious, in the meantime.
@@ -87,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- Approvers and auditors can see the status and the signed receipt of transfers that others submitted.
 - **Events that could not be delivered to a SIEM waited until an administrator sent them again through the API.** Gantry now does this itself once the receiver is back. Events that are still queued when Gantry stops are kept, and one sink that is down can no longer push out the events of the others.
 - **A sink did not say that it withholds events** because their marking may not leave Gantry, so it seemed to work while nothing arrived. The status page and `/metrics` now count them, and those that wait to be delivered.
 - **A full queue was reported as an internal server error.** The answer is now 503 with `Retry-After`, and says that Gantry is busy. A scan that takes longer than the caller allows gives 504.

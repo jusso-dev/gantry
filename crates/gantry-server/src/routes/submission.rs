@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::auth::{AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
-use crate::state::AppState;
+use crate::state::{AppState, SecondFactorFor};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListSubmissionsQuery {
@@ -176,15 +176,19 @@ pub async fn delete_submission(
         .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
     state.ensure_accessible_or_not_found(&caller.user, &sub.classification, &resource)?;
 
-    if !caller.is_effective_admin() && sub.params.submitter != caller.user.username {
+    let is_owner = sub.params.submitter == caller.user.username;
+    if !is_owner && !caller.is_effective_admin() {
         return Err(ApiError::Forbidden(
             "Only administrators or the submission owner may delete a submission".to_string(),
         ));
     }
+    if !is_owner {
+        state.ensure_second_factor(&caller, SecondFactorFor::Administration, &sid)?;
+    }
 
     // Cancel any in-flight dispatcher task and remove the submission/alert atomically (X-8b85d60174).
     // Somebody who sent malware must not be able to remove it before it was looked into.
-    let keep_evidence = !caller.is_effective_admin();
+    let keep_evidence = !caller.is_effective_admin() || !state.has_second_factor(&caller)?;
     let deleted = state.engine.delete_submission(&sid, keep_evidence).await?;
     // Its alerts went with it, so this is all that is left to say what was there.
     let files: Vec<&str> = sub.files.iter().map(|f| f.sha256.as_str()).collect();

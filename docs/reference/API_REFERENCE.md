@@ -139,7 +139,7 @@ Role matching in `caller_has_explicit_role` is case-insensitive but does not tri
 ### 2.6 MFA and password policy
 
 - **TOTP MFA** is per user. When enabled, `POST /api/v4/auth/login` requires `totp_code` or `recovery_code` (see [5.2](#post-apiv4authlogin)). Enrolment endpoints are in [section 6](#6-users-and-mfa).
-- **`GANTRY_REQUIRE_MFA=true`** is enforced in exactly one place: `POST /api/v4/transfer/quarantine/{id}/review` refuses reviewers who did not use a second factor to sign in. With single sign-on, that is a provider whose ID token has `mfa` in `amr`, or whose `enforces_mfa` setting is on. For an API key, its owner must have TOTP enabled. It does not force a TOTP code at review time, and it is not checked by any admin policy mutation, despite the flag's help text (`config.rs:35`).
+- **`GANTRY_REQUIRE_MFA=true`** applies to reviewing transfers, every change that only administrators may make, and creating API keys for administrators and approvers. Whoever did not use a second factor to sign in gets 403 `… needs multi-factor authentication (GANTRY_REQUIRE_MFA). …`, and `GET /api/v4/user/whoami` has `second_factor_missing: true` for them. With single sign-on, a second factor counts if the provider's ID token has `mfa` in `amr`, or if its `enforces_mfa` setting is on. For an API key, its owner must have TOTP enabled. No TOTP code is asked for at the time of the change.
 - **`GANTRY_ISM_PASSWORD_POLICY=true`** enforces ISM-0421 passphrase complexity (14 or more characters, or 10 or more with three of the four character classes) when a password is set through `POST /api/v4/user/{username}`.
 
 ### 2.7 Bootstrap administrator
@@ -370,9 +370,9 @@ A submission whose `max_score` reaches `GANTRY_ALERT_THRESHOLD` (default `500`) 
 | 39 | GET | `/api/v4/transfer/quarantine/{id}` | User (approver, auditor or submitter) | Transfers and quarantine |
 | 40 | POST | `/api/v4/transfer/quarantine/{id}/review` | User with role `approver`, or effective admin | Transfers and quarantine |
 | 41 | GET | `/api/v4/transfer/quarantine/{id}/download` | User (approver, auditor or submitter; released items only) | Transfers and quarantine |
-| 42 | GET | `/api/v4/transfer/quarantine/{id}/receipt` | User (submitter or effective admin) | Receipts, status and reports |
+| 42 | GET | `/api/v4/transfer/quarantine/{id}/receipt` | Submitter, approver, auditor, or admin | Receipts, status and reports |
 | 43 | POST | `/api/v4/transfer/receipt/verify` | User | Receipts, status and reports |
-| 44 | GET | `/api/v4/transfer/status/{id}` | User (submitter or effective admin) | Receipts, status and reports |
+| 44 | GET | `/api/v4/transfer/status/{id}` | Submitter, approver, auditor, or admin | Receipts, status and reports |
 | 45 | GET | `/api/v4/transfer/report/monthly` | Admin or auditor | Receipts, status and reports |
 | 46 | POST | `/api/v4/diode/package` | Admin | Diode transport |
 | 47 | POST | `/api/v4/diode/ingest` | Admin | Diode transport |
@@ -3770,7 +3770,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
   - `CallerAuth`: same authentication as `AuthUser`. It also exposes `is_effective_admin()`, which is `is_admin` AND (no API key, or the key has `E`/`C`).
   - `--no-auth`: every request is authenticated as the `admin` user.
 - **CSRF.** A mutating request authenticated by session cookie (or any request under `--no-auth`) that has no explicit bearer or `X-User`/`X-Apikey` token is rejected if its `Origin` header is not allowed: `403 "Cross-origin state-changing request rejected by CSRF protection"`.
-- **MFA.** None of the handlers in this section check `GANTRY_REQUIRE_MFA` (`state.require_mfa`). Admin changes to CDR policies, Gatekeeper profiles, DLP policies, feed imports and TIP connectors do **not** require MFA step-up. The only enforcement found is in `routes/transfers.rs:2249`.
+- **MFA.** With `GANTRY_REQUIRE_MFA`, changes in this section need a second factor (see [2.6](#26-mfa-and-password-policy)).
 - **Classification access check.** `ensure_accessible` fails with `403 "Insufficient classification clearance"`. It always passes when marking enforcement is disabled.
 
 ---
@@ -5143,7 +5143,7 @@ Preset values that differ from the serde defaults:
 **Behaviour notes:** Read-only. No audit entry.
 
 #### `PUT /api/v4/transfer/policy/{name}`
-**Auth:** `AdminUser` (`is_admin`; an API key must hold `E` or `C`). `GANTRY_REQUIRE_MFA` is not checked.
+**Auth:** `AdminUser` (`is_admin`; an API key must hold `E` or `C`).
 
 **Purpose:** Creates or replaces a directional policy, including overrides of the built-ins.
 
@@ -5818,7 +5818,7 @@ curl -sS -o released.pdf \
 - **`AdminUser` failures.** 403 `"Administrator privileges required"`, or 403 `"API key lacks required 'E' (extended/admin) ACL"`. In `--no-auth` mode every extractor resolves to the stored `admin` user, or a fallback admin.
 - **Identifier rule** (`validate_identifier_name`, `transfers.rs:99`). The value is trimmed and must be 1–64 characters of ASCII alphanumerics, `-` or `_`. Otherwise: 400 `"<Label> name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"`.
 - **Callback webhooks.** None of these endpoints sends a status callback, so `GANTRY_CALLBACK_SECRET` is not used here. Quarantine items created by connectors have `callback_url: null`.
-- **ISM passphrase policy and org-wide MFA.** No handler in this section calls `enterprise_auth::validate_ism_passphrase` (ISM-0421: at least 14 characters, or at least 10 characters with 3 of the 4 classes; enabled by `GANTRY_ISM_PASSWORD_POLICY`). It is used in `routes/user.rs:144,382`. `GANTRY_REQUIRE_MFA` (`org_require_mfa_enabled`) affects quarantine review (`transfers.rs:2249`), not these endpoints.
+- **ISM passphrase policy and org-wide MFA.** No handler in this section calls `enterprise_auth::validate_ism_passphrase` (ISM-0421: at least 14 characters, or at least 10 characters with 3 of the 4 classes; enabled by `GANTRY_ISM_PASSWORD_POLICY`). It is used in `routes/user.rs:144,382`. With `GANTRY_REQUIRE_MFA`, changes here need a second factor (see [2.6](#26-mfa-and-password-policy)).
 
 ---
 
@@ -6021,7 +6021,7 @@ All fields default (`#[serde(default)]`).
 | `manifest` | `ReleaseReceiptManifest` | Must equal the parsed `canonical_manifest_json`. |
 
 #### `GET /api/v4/transfer/quarantine/{id}/receipt`
-**Auth:** `CallerAuth`. The caller must be the submitter (exact, case-sensitive username match) or `is_effective_admin()` (admin, plus ACL `E` when using an API key). The caller also needs clearance for the item's `classification` and `highest_detected_marking`.
+**Auth:** `CallerAuth`. The caller must be the submitter, an approver, an auditor, or `is_effective_admin()` (admin, plus ACL `E` when using an API key); others get 404. The caller also needs clearance for the item's `classification` and `highest_detected_marking`.
 **Purpose:** Issues a freshly signed Ed25519 release receipt for an approved and released transfer, as JSON or as a ZIP bundle.
 
 **Path parameters**
@@ -6094,7 +6094,7 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 ```
 
 #### `GET /api/v4/transfer/status/{id}`
-**Auth:** `CallerAuth`. Same rules as the receipt: submitter (case-sensitive) or effective admin, plus clearance for `classification` and `highest_detected_marking`.
+**Auth:** `CallerAuth`. Same rules as the receipt: submitter, approver, auditor, or effective admin, plus clearance for `classification` and `highest_detected_marking`.
 **Purpose:** Shows the status of a transfer, why it was held, and plain-language remediation steps.
 
 **Path parameters**
@@ -6659,7 +6659,7 @@ Source: `crates/gantry-server/src/routes/system.rs`.
 | `AdminUser` | `AuthUser`, then `user.is_admin == true`. When authenticated by API key, the key must also have `E` or `C`. | Same as `AuthUser`, plus 403 `Administrator privileges required` and 403 `API key lacks required 'E' (extended/admin) ACL` |
 | `WorkerAuth` | In `--no-auth` mode it always succeeds. Otherwise:<br>1. `X-Service-Key` equal to `GANTRY_SERVICE_API_KEY` (constant-time compare)<br>2. `Authorization: Bearer <token>` where the token equals `GANTRY_SERVICE_API_KEY`, or else passes `AdminUser` as an API key<br>3. `X-User` and `X-Apikey` passing `AdminUser`<br>The session cookie is never accepted. | 401: `Invalid X-Service-Key credential`. This also occurs when `GANTRY_SERVICE_API_KEY` is unset and the header is sent. `AdminUser` errors for the Bearer or X-User paths.<br>401: `Worker endpoints require explicit X-Service-Key, Authorization: Bearer, or X-User/X-Apikey credentials` |
 
-**MFA and password policy.** `GANTRY_REQUIRE_MFA` is not checked by any endpoint in this section. It is only enforced in `routes/transfers.rs:2249`, and no MFA step-up applies here. `GANTRY_ISM_PASSWORD_POLICY` is enforced on password set and change in `POST /api/v4/user/{username}`.
+**MFA and password policy.** With `GANTRY_REQUIRE_MFA`, changes by administrators need a second factor (see [2.6](#26-mfa-and-password-policy)). `GANTRY_ISM_PASSWORD_POLICY` is enforced on password set and change in `POST /api/v4/user/{username}`.
 
 ---
 
@@ -8758,7 +8758,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - List response shapes differ: CDR policy list returns a bare array (`cdr.rs:472-479`); Gatekeeper and DLP lists return `{items,total}` (`gatekeeper.rs:314,694`).
 - Name rules differ: CDR policy names allow `.` and have no length limit (`cdr.rs:503-511`); Gatekeeper and DLP names are 1–64 characters with no `.` (`gatekeeper.rs:80-93`).
 - `tip.rs:452,475`: STIX exports use `ensure_accessible` (403), not `ensure_accessible_or_not_found` (404). This reveals that inaccessible submissions and alerts exist.
-- None of the admin mutation handlers in scope check `GANTRY_REQUIRE_MFA`.
 
 **`/cdr/protect` behaviour**
 - `cdr.rs:916-941`: with `format=binary`, an outcome of `clean` with no sanitised bytes would return 422 with the message "was disallowed by CDR policy". Whether engines ever return `clean` without bytes is (meaning not evident from code).
@@ -8784,9 +8783,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 ### B.4 Transfers, quarantine and shares
 
 - **Wrong paths in doc comments.** The handler doc comments for `CreateShareRequest`, `list_shares`, `create_share` and `revoke_share` give the path as `/api/v4/transfer/share[/{id}]` (`transfers.rs:2765, 2814, 2849, 3105`). The registered routes are `/api/v4/shares` and `/api/v4/shares/{id}` (`routes/mod.rs:196–200`).
-- **`GANTRY_REQUIRE_MFA` scope.**
-  - `config.rs:35` says it covers "sensitive transfer approvals and admin policy mutations", but `put_directional_policy` and `delete_directional_policy` (`transfers.rs:1285–1361`) do not check it.
-  - `review_quarantine` (`2249–2267`) only checks that MFA is enabled. It does not verify a TOTP code, so this is an enrolment gate, not a step-up check.
 - **Body-limit overflow returns 400, not 413.** On the 100 MiB routes, a body that exceeds the route limit surfaces as 400 because read errors are mapped to `BadRequest` (`1474–1491`, `1558–1560`, `1606–1608`, `3228–3246`, `3264–3276`).
 - **Default policy differs.** `resolve_directional_policy` defaults an empty name to `bidirectional-controlled` (`155–156`), while submit defaults to `one-way-low-to-high` (`1618–1619`). There is no practical effect, because submit never passes an empty name.
 - **Role matching differs.** `caller_has_explicit_role` (`843–845`) does not trim role strings. `gantry_models::user_has_role` (`transfer.rs:29–40`) does.
@@ -8808,7 +8804,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - For SharePoint, `delete_source_after_ingest` does not delete the remote item, unlike the other remote kinds.
 - `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
 - `DirectoryConfig` is stored but nothing reads it for LDAP sync. `bind_password_env` has no `GANTRY_*` namespace restriction (`transfers.rs:5553`), unlike `client_secret_env` and `secret_env`.
-- Receipt and status access uses owner-or-effective-admin with a case-sensitive username comparison (`transfers.rs:5612, 5837`). `caller_can_view_quarantine_item` uses approver/auditor roles and a case-insensitive comparison (`transfers.rs:855-858`). Approvers and auditors therefore get 404 on status and receipt for other users' transfers.
 - In ingest, `payload_sha256` (`stored_sha`) is the hash of `effective_bytes`. When Gatekeeper produces output bytes, the filestore key is the hash of those bytes instead (`transfers.rs:6405-6409`).
 - The ingest error text repeats itself for crypto failures: `"Diode bundle cryptographic verification failed: diode bundle cryptographic verification failed"` (`transfers.rs:6333` with `diode.rs:314`).
 - The structured guard's empty-payload error reads `"Structured payload payload cannot be empty"` (`transfers.rs:748` with `6480`).
@@ -8845,7 +8840,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **`system.rs:518-528`.** The export signature covers the CSV after formula neutralisation (`system.rs:411-421`). For fields starting with `=`, `+`, `-` or `@`, entry hashes therefore cannot be recomputed directly from CSV values. The JSON export uses the raw `ts_raw` and `detail_json_raw` and is suitable for hash verification.
 - **`datastore.rs:6287-6320`.** Export date and action filtering reads the whole `audit_log` table in Rust on every call, and `verify_audit_chain` is also run on every export.
 - **Username trimming.** `user.rs:98` trims the username for `POST`, but `GET` and `DELETE` (`user.rs:55, 457, 482`) use the raw path value. Lookups are case-sensitive, while the deleted-username tombstone check is case-insensitive (`datastore.rs:3516-3524`).
-- **`user.rs:477-497`.** MFA reset has no `GANTRY_REQUIRE_MFA` or step-up check and no self-reset guard.
 - **`user.rs:518-539`.** Settings updates write no audit entry, and `settings.classification` is not validated against the user's clearance (also `user.rs:415-418`).
 - **`auth.rs:21`.** The doc comment says `AdminUser` requires the `E` ACL. `has_extended()` (`auth.rs:39-43`) also accepts `C`.
 

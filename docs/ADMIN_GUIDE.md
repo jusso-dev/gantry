@@ -229,7 +229,7 @@ Each operator (especially `admin` and `approver` accounts) should enroll RFC 623
 4. Enter the 6-digit code and click **Verify & activate** (`POST /api/v4/auth/mfa/verify`).
 5. Subsequent logins will return an MFA challenge requiring a 6-digit `totp_code` or single-use `recovery_code` (strictly rate-limited to 5 attempts per window).
 
-`GANTRY_REQUIRE_MFA=true` is enforced in one place only: reviewing quarantined transfers (`POST /api/v4/transfer/quarantine/{id}/review`) is refused for reviewers who did not use a second factor when they signed in. It does not force MFA at sign-in or for admin changes.
+With `GANTRY_REQUIRE_MFA=true`, a password is not enough for reviewing transfers, every change that only administrators may make, and creating API keys for administrators and approvers. Whoever signed in without a second factor can look, set up two-factor authentication, and change their own password, and the console tells them so. Set up the second factor of at least two administrators before you turn this on, so that one can help the other after losing a device.
 
 People who use single sign-on do not get asked for a Gantry code, so for them the second factor is up to the identity provider. It counts if the provider's token says so (`mfa` in the `amr` claim), or if you tick **This provider always asks for a second factor** in its settings. Tick it only if the provider enforces that for everybody, because Gantry cannot check. Entra ID leaves `amr` out, so it needs the tick.
 
@@ -711,6 +711,6 @@ Report the spill through your agency's incident process before you start. It may
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | `15` | Minutes without activity before a person is signed out (`0` disables) |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | *(off; on in the container)* | Folder with the text recognition models, which turns on reading of pictures and scanned pages |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | `30` | Seconds allowed for reading the pictures in one file; a file that needs longer is held |
-| `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require a second factor at sign-in before a reviewer can review quarantined transfers (the only place it is enforced) |
+| `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require a second factor for reviewing transfers and for changes by administrators |
 
 This table is a selection. For every flag and environment variable, see the [Configuration Reference](reference/CONFIGURATION.md).

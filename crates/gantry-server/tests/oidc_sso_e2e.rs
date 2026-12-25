@@ -179,7 +179,10 @@ async fn setup_gantry_app_with(require_mfa: bool) -> (tempfile::TempDir, Router,
         last_login: None,
     };
     engine.db().put_user(&admin).unwrap();
-    let admin_session = engine.db().create_session("admin", 3600).unwrap();
+    let admin_session = engine
+        .db()
+        .create_session_with("admin", 3600, require_mfa)
+        .unwrap();
 
     let state = AppState::new(engine, false, None, 500)
         .with_runtime_flags(false, false)

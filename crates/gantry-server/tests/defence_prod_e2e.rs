@@ -538,6 +538,14 @@ async fn persistent_siem_dlq_replay_crash_recovery_and_ism_password_policy_e2e()
     engine.db().put_user(&make_admin()).unwrap();
     let cookie = format!(
         "gantry_session={}",
+        engine
+            .db()
+            .create_session_with("admin", 3600, true)
+            .unwrap()
+            .token
+    );
+    let password_only = format!(
+        "gantry_session={}",
         engine.db().create_session("admin", 3600).unwrap().token
     );
     let state = AppState::new(engine, false, None, 500)
@@ -711,7 +719,7 @@ async fn persistent_siem_dlq_replay_crash_recovery_and_ism_password_policy_e2e()
             Request::builder()
                 .method("POST")
                 .uri("/api/v4/transfer/quarantine/nonexistent-q-id/review")
-                .header(header::COOKIE, &cookie)
+                .header(header::COOKIE, &password_only)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from(
                     json!({ "action": "approve", "justification": "testing mfa gate" }).to_string(),

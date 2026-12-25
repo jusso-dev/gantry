@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Ban,
@@ -4663,7 +4664,10 @@ export function TransfersPage() {
     [user?.classification_definition],
   );
 
-  const [activeTab, setActiveTab] = useState<TransfersWorkbenchTab>('quarantine');
+  const [searchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState<TransfersWorkbenchTab>(
+    searchParams.get('tab') === 'identity' ? 'identity' : 'quarantine'
+  );
   const [selectedQuarantineId, setSelectedQuarantineId] = useState<string | null>(null);
 
   const [quarantineItems, setQuarantineItems] = useState<TransferQuarantineItem[]>([]);

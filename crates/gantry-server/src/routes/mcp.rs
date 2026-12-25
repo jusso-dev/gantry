@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::CallerAuth;
-use crate::state::AppState;
+use crate::state::{AppState, SecondFactorFor};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_MCP_LIST_SOURCES: usize = 64;
@@ -1064,6 +1064,9 @@ fn add_list_entry_mcp(
                 .to_string(),
         );
     }
+    state
+        .ensure_second_factor(caller, SecondFactorFor::Administration, "mcp")
+        .map_err(|e| e.to_string())?;
     let user = &caller.user;
 
     let sha256 = args

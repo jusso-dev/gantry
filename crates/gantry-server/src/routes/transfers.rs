@@ -57,7 +57,7 @@ use crate::response::{ok, save_as, ApiJson};
 use crate::routes::auth::MaybeClientIp;
 use crate::routes::system::{csv_escape_field, AuditReader};
 use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
-use crate::state::AppState;
+use crate::state::{AppState, SecondFactorFor};
 
 const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
@@ -2268,34 +2268,7 @@ pub async fn review_quarantine(
             "Approver or administrator role required to review quarantined transfers".to_string(),
         ));
     }
-    if state.require_mfa && !state.no_auth {
-        // Single sign-on does not ask for the Gantry code, so having one is not enough in a browser.
-        let used_mfa = if caller.is_session_cookie {
-            caller.session_second_factor
-        } else {
-            state
-                .db()
-                .get_user_mfa(&user.username)?
-                .is_some_and(|m| m.enabled)
-        };
-        if !used_mfa {
-            let _ = state.db().append_audit_log(
-                &user.username,
-                "transfer.mfa_required_blocked",
-                id.trim(),
-                "denied",
-                json!({ "reason": "GANTRY_REQUIRE_MFA active but reviewer did not sign in with a second factor" }),
-            );
-            return Err(ApiError::Forbidden(
-                if state.db().has_oidc_identity(&user.username)? {
-                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA), and your identity provider did not say that it asked you for a second factor. Ask an administrator to check the provider's second-factor setting, then sign out and sign in again."
-                } else {
-                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA). Turn on two-factor authentication under Transfers → Folders & identity."
-                }
-                .to_string(),
-            ));
-        }
-    }
+    state.ensure_second_factor(&caller, SecondFactorFor::Review, id.trim())?;
     if req.urgent_override && !caller.is_effective_admin() {
         return Err(ApiError::Forbidden(
             "Only an administrator with extended (E) privileges may use urgent_override"
@@ -6105,7 +6078,7 @@ pub async fn get_transfer_receipt(
         )));
     };
     // Check ownership/role BEFORE classification so unauthorised callers cannot probe clearances.
-    if !caller.is_effective_admin() && item.submitter != caller.user.username {
+    if !caller_can_view_quarantine_item(&caller, &item) {
         return Err(ApiError::NotFound(format!(
             "Transfer '{trimmed}' not found"
         )));
@@ -6327,7 +6300,7 @@ pub async fn get_transfer_status(
             "Transfer '{trimmed}' not found"
         )));
     };
-    if !caller.is_effective_admin() && item.submitter != caller.user.username {
+    if !caller_can_view_quarantine_item(&caller, &item) {
         return Err(ApiError::NotFound(format!(
             "Transfer '{trimmed}' not found"
         )));

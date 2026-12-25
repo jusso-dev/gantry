@@ -386,14 +386,14 @@ async fn feature_1_and_2_dual_control_quorum_and_diode_udp_fec_recovery_e2e() {
         2
     );
 
-    // 7. Signed Release Receipt cryptographically binds BOTH distinct approvers
+    // 7. Signed Release Receipt cryptographically binds BOTH distinct approvers, who can read it
     let receipt_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
                 .uri(format!("/api/v4/transfer/quarantine/{tx_id}/receipt"))
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::COOKIE, &bob_cookie)
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
