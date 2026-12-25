@@ -1162,6 +1162,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vstd",
+ "webpki-roots",
  "zeroize",
  "zip",
 ]
@@ -1258,7 +1259,9 @@ dependencies = [
  "rust-embed",
  "rustls-pki-types",
  "serde",
+ "serde_ignored",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "thiserror",
  "tokio",
@@ -1267,7 +1270,9 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
+ "zeroize",
  "zip",
 ]
 
@@ -3274,6 +3279,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

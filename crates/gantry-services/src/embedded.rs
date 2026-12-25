@@ -225,7 +225,11 @@ pub fn rtf_objects(data: &[u8]) -> Option<Result<Vec<EmbeddedFile>, String>> {
             Err(reason) => return Some(Err(reason)),
         }
     }
-    for (n, bytes) in rtf_pictures(text).into_iter().enumerate() {
+    let pictures = match rtf_pictures(text) {
+        Ok(pictures) => pictures,
+        Err(reason) => return Some(Err(reason)),
+    };
+    for (n, bytes) in pictures.into_iter().enumerate() {
         found = true;
         files.push(EmbeddedFile {
             name: format!("picture {}", n + 1),

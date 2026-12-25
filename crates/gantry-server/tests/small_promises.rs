@@ -308,7 +308,7 @@ async fn a_dlp_rule_that_cannot_work_is_refused_and_never_skipped() {
     let mut profile = db.get_gatekeeper_profile("default").unwrap().unwrap();
     profile.dlp_policy_name = "ours".to_string();
     db.put_gatekeeper_profile(&profile).unwrap();
-    let transfer = json!({ "file_name": "a.txt", "content": "CAB-1", "profile": "default" });
+    let transfer = json!({ "filename": "a.txt", "content": "CAB-1", "profile": "default" });
     let (status, reply) = server
         .call(&boss, "post", "/api/v4/transfer/submit", &transfer)
         .await;

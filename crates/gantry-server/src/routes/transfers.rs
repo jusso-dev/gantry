@@ -3,14 +3,13 @@ use std::path::{Component, Path as StdPath, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, FromRequestParts, Multipart, Path, Query, Request, State};
+use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, PRAGMA,
     SET_COOKIE, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::Json;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{Duration, Utc};
@@ -53,6 +52,7 @@ use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
 use crate::policies;
+use crate::request::{check_size, file_in_json, Json, OtherBody, Query, Upload};
 use crate::response::{ok, save_as, ApiJson};
 use crate::routes::auth::MaybeClientIp;
 use crate::routes::system::{csv_escape_field, AuditReader};
@@ -91,14 +91,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 fn non_empty(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn parse_bool_str(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
 }
 
 fn validate_identifier_name(raw: &str, label: &str) -> ApiResult<String> {
@@ -669,24 +661,6 @@ fn redact_content_report_for_non_admin(
     r
 }
 
-fn header_filename(req: &Request) -> Option<String> {
-    req.headers()
-        .get("x-filename")
-        .or_else(|| req.headers().get("x-file-name"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn request_content_type(req: &Request) -> String {
-    req.headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
 fn extract_idempotency_key(req: &Request) -> ApiResult<Option<String>> {
     let Some(raw) = req.headers().get("idempotency-key") else {
         return Ok(None);
@@ -709,41 +683,6 @@ fn extract_idempotency_key(req: &Request) -> ApiResult<Option<String>> {
         ));
     }
     Ok(Some(trimmed.to_string()))
-}
-
-fn ensure_payload_bounds(state: &AppState, bytes: &[u8], context: &str) -> ApiResult<()> {
-    if bytes.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "{context} payload cannot be empty"
-        )));
-    }
-    let max_size = state.engine.config().max_file_size;
-    if (bytes.len() as u64) > max_size {
-        return Err(ApiError::PayloadTooLarge(format!(
-            "Payload size {} bytes exceeds maximum allowed {max_size} bytes",
-            bytes.len()
-        )));
-    }
-    Ok(())
-}
-
-fn decode_json_bytes(
-    content: Option<String>,
-    content_base64: Option<String>,
-    context: &str,
-) -> ApiResult<Vec<u8>> {
-    if let Some(b64) = content_base64 {
-        let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-        STANDARD
-            .decode(cleaned)
-            .map_err(|e| ApiError::BadRequest(format!("Invalid base64 in {context} request: {e}")))
-    } else if let Some(text) = content {
-        Ok(text.into_bytes())
-    } else {
-        Err(ApiError::BadRequest(format!(
-            "JSON {context} request requires 'content' or 'content_base64'"
-        )))
-    }
 }
 
 fn build_download_response(bytes: Vec<u8>, filename: &str) -> Response {
@@ -1409,72 +1348,23 @@ pub(crate) fn refuse_if_connectors_use(
 // 2. Controlled Transfer Submission
 // ============================================================================
 
-/// Query parameters for `POST /api/v4/transfer/submit`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SubmitTransferQuery {
-    #[serde(default)]
-    pub filename: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub policy: Option<String>,
-    #[serde(default)]
-    pub profile: Option<String>,
-    #[serde(default)]
-    pub source_domain: Option<String>,
-    #[serde(default)]
-    pub target_domain: Option<String>,
-    #[serde(default)]
-    pub classification: Option<String>,
-    #[serde(default)]
-    pub target_classification: Option<String>,
-    #[serde(default)]
-    pub urgent: Option<bool>,
-    #[serde(default)]
-    pub urgent_justification: Option<String>,
-    #[serde(default)]
-    pub callback_url: Option<String>,
-    #[serde(default)]
-    pub retention_days: Option<u32>,
-    #[serde(default)]
-    pub retention_purpose: Option<String>,
-    #[serde(default)]
-    pub run_scan: Option<bool>,
-}
-
 #[derive(Debug, Default, Deserialize)]
-struct SubmitTransferJsonBody {
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    content_base64: Option<String>,
-    #[serde(default)]
+#[serde(default)]
+struct TransferSettings {
     policy: Option<String>,
-    #[serde(default)]
     profile: Option<String>,
-    #[serde(default)]
     source_domain: Option<String>,
-    #[serde(default)]
     target_domain: Option<String>,
-    #[serde(default)]
     classification: Option<String>,
-    #[serde(default)]
     target_classification: Option<String>,
-    #[serde(default)]
     urgent: Option<bool>,
-    #[serde(default)]
     urgent_justification: Option<String>,
-    #[serde(default)]
     callback_url: Option<String>,
-    #[serde(default)]
     retention_days: Option<u32>,
-    #[serde(default)]
     retention_purpose: Option<String>,
-    #[serde(default)]
+    #[serde(alias = "scan_threat")]
     run_scan: Option<bool>,
-    #[serde(default)]
+    #[serde(alias = "file_password")]
     password: Option<String>,
 }
 
@@ -1484,172 +1374,36 @@ struct SubmitTransferJsonBody {
 pub async fn submit_transfer(
     State(state): State<AppState>,
     caller: CallerAuth,
-    Query(query): Query<SubmitTransferQuery>,
     req: Request,
 ) -> ApiResult<Response> {
     let user = caller.user.clone();
     let idempotency_key = extract_idempotency_key(&req)?;
-    let content_type = request_content_type(&req);
-    let hdr_filename = header_filename(&req);
-
-    let mut filename = non_empty(query.filename)
-        .or_else(|| non_empty(query.name))
-        .or(hdr_filename);
-    let mut policy_name = non_empty(query.policy);
-    let mut profile_name = non_empty(query.profile);
-    let mut source_domain = non_empty(query.source_domain);
-    let mut target_domain = non_empty(query.target_domain);
-    let mut classification_raw = non_empty(query.classification);
-    let mut target_classification_raw = non_empty(query.target_classification);
-    let mut urgent = query.urgent;
-    let mut urgent_justification = non_empty(query.urgent_justification);
-    let mut callback_url = non_empty(query.callback_url);
-    let mut retention_days = query.retention_days;
-    let mut retention_purpose = non_empty(query.retention_purpose);
-    let mut run_scan = query.run_scan;
-    let mut file_password = super::file_password_header(req.headers())?;
-
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state).await.map_err(|e| {
-            ApiError::BadRequest(format!("Invalid multipart transfer payload: {e}"))
-        })?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else {
-                let text = field.text().await.unwrap_or_default();
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match field_name.as_str() {
-                    "filename" | "name" if filename.is_none() => {
-                        filename = Some(trimmed.to_string());
-                    }
-                    "policy" if policy_name.is_none() => {
-                        policy_name = Some(trimmed.to_string());
-                    }
-                    "profile" if profile_name.is_none() => {
-                        profile_name = Some(trimmed.to_string());
-                    }
-                    "source_domain" if source_domain.is_none() => {
-                        source_domain = Some(trimmed.to_string());
-                    }
-                    "target_domain" if target_domain.is_none() => {
-                        target_domain = Some(trimmed.to_string());
-                    }
-                    "classification" if classification_raw.is_none() => {
-                        classification_raw = Some(trimmed.to_string());
-                    }
-                    "target_classification" if target_classification_raw.is_none() => {
-                        target_classification_raw = Some(trimmed.to_string());
-                    }
-                    "urgent" if urgent.is_none() => {
-                        urgent = parse_bool_str(trimmed);
-                    }
-                    "urgent_justification" if urgent_justification.is_none() => {
-                        urgent_justification = Some(trimmed.to_string());
-                    }
-                    "callback_url" if callback_url.is_none() => {
-                        callback_url = Some(trimmed.to_string());
-                    }
-                    "retention_days" if retention_days.is_none() => {
-                        retention_days = trimmed.parse::<u32>().ok();
-                    }
-                    "retention_purpose" if retention_purpose.is_none() => {
-                        retention_purpose = Some(trimmed.to_string());
-                    }
-                    "run_scan" | "scan_threat" if run_scan.is_none() => {
-                        run_scan = parse_bool_str(trimmed);
-                    }
-                    "password" | "file_password" if file_password.is_none() => {
-                        file_password = super::file_password(trimmed)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart transfer request requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else if content_type.starts_with("application/json") {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("JSON transfer body", e))?;
-        let body: SubmitTransferJsonBody = serde_json::from_slice(&raw)?;
-        if filename.is_none() {
-            filename = non_empty(body.filename);
-        }
-        if policy_name.is_none() {
-            policy_name = non_empty(body.policy);
-        }
-        if profile_name.is_none() {
-            profile_name = non_empty(body.profile);
-        }
-        if source_domain.is_none() {
-            source_domain = non_empty(body.source_domain);
-        }
-        if target_domain.is_none() {
-            target_domain = non_empty(body.target_domain);
-        }
-        if classification_raw.is_none() {
-            classification_raw = non_empty(body.classification);
-        }
-        if target_classification_raw.is_none() {
-            target_classification_raw = non_empty(body.target_classification);
-        }
-        if urgent.is_none() {
-            urgent = body.urgent;
-        }
-        if urgent_justification.is_none() {
-            urgent_justification = non_empty(body.urgent_justification);
-        }
-        if callback_url.is_none() {
-            callback_url = non_empty(body.callback_url);
-        }
-        if retention_days.is_none() {
-            retention_days = body.retention_days;
-        }
-        if retention_purpose.is_none() {
-            retention_purpose = non_empty(body.retention_purpose);
-        }
-        if run_scan.is_none() {
-            run_scan = body.run_scan;
-        }
-        if file_password.is_none() {
-            file_password = super::file_password(body.password.as_deref().unwrap_or_default())?;
-        }
-        decode_json_bytes(body.content, body.content_base64, "transfer")?
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("transfer body", e))?;
-        raw.to_vec()
+    let header_password = super::file_password_header(req.headers())?;
+    let (settings, file) = Upload::<TransferSettings>::read(req, &state, OtherBody::JsonOrFile)
+        .await?
+        .one_file()?;
+    let bytes = file.bytes;
+    check_size(&state, &bytes)?;
+    let filename = file.name;
+    let file_password = match header_password {
+        Some(password) => Some(password),
+        None => super::file_password(settings.password.as_deref().unwrap_or_default())?,
     };
-
-    ensure_payload_bounds(&state, &bytes, "Transfer")?;
+    let TransferSettings {
+        policy: policy_name,
+        profile: profile_name,
+        source_domain,
+        target_domain,
+        classification: classification_raw,
+        target_classification: target_classification_raw,
+        urgent,
+        urgent_justification,
+        callback_url,
+        retention_days,
+        retention_purpose,
+        run_scan,
+        password: _,
+    } = settings;
 
     let final_filename = sanitize_metadata_filename(
         filename.as_deref().unwrap_or("transfer.bin"),
@@ -2852,15 +2606,9 @@ pub struct CreateShareRequest {
     pub passphrase: Option<String>,
 }
 
+/// The file is all there is to an upload to a share.
 #[derive(Debug, Default, Deserialize)]
-struct PublicShareUploadJsonBody {
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    content_base64: Option<String>,
-}
+struct NoSettings {}
 
 /// Query parameters for `GET /api/v4/shares`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3292,63 +3040,11 @@ pub async fn public_share_upload(
     }
     verify_share_passphrase(&state, &share, &headers).await?;
 
-    let content_type = request_content_type(&req);
-    let mut filename = header_filename(&req);
-
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid multipart upload payload: {e}")))?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else if matches!(field_name.as_str(), "filename" | "name") && filename.is_none() {
-                let text = field.text().await.unwrap_or_default();
-                filename = non_empty(Some(text));
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart share upload requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else if content_type.starts_with("application/json") {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("JSON upload body", e))?;
-        let body: PublicShareUploadJsonBody = serde_json::from_slice(&raw)?;
-        if filename.is_none() {
-            filename = non_empty(body.filename);
-        }
-        decode_json_bytes(body.content, body.content_base64, "share upload")?
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("upload body", e))?;
-        raw.to_vec()
-    };
-
-    ensure_payload_bounds(&state, &bytes, "Share upload")?;
+    let (NoSettings {}, file) = Upload::read(req, &state, OtherBody::JsonOrFile)
+        .await?
+        .one_file()?;
+    let (filename, bytes) = (file.name, file.bytes);
+    check_size(&state, &bytes)?;
 
     // Council H4: Atomically reserve one share use in an IMMEDIATE SQLite transaction BEFORE
     // running slow AV/Gatekeeper/CDR work, and never overwrite `revoked` or concurrent uploads.
@@ -5562,7 +5258,8 @@ fn sanitize_oidc_audit_fragment(raw: &str) -> String {
 /// page with a reason they can act on. The details are in the audit log.
 pub async fn oidc_callback(
     State(state): State<AppState>,
-    Query(query): Query<OidcCallbackQuery>,
+    // Identity providers add settings of their own.
+    axum::extract::Query(query): axum::extract::Query<OidcCallbackQuery>,
     MaybeClientIp(client): MaybeClientIp,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -7158,8 +6855,10 @@ pub async fn validate_structured_payload(
     AuthUser(user): AuthUser,
     Json(req): Json<StructuredValidateRequest>,
 ) -> ApiResult<ApiJson<Value>> {
-    let bytes = decode_json_bytes(req.content, req.content_base64, "structured validation")?;
-    ensure_payload_bounds(&state, &bytes, "Structured payload")?;
+    let bytes = file_in_json(req.content, req.content_base64)?
+        .map(|file| file.bytes)
+        .unwrap_or_default();
+    check_size(&state, &bytes)?;
     let rule = req.rule;
     let canonicalize = req.canonicalize;
     if canonicalize {

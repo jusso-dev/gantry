@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Write};
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, X_CONTENT_TYPE_OPTIONS,
 };
@@ -26,6 +26,7 @@ use zip::ZipWriter;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::request::Query;
 use crate::response::{ok, save_as, ApiJson};
 use crate::state::AppState;
 

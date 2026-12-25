@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
-use axum::Json;
 use gantry_models::{is_secret_name, ServiceParam, ServiceSpec, ServiceStage};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -9,6 +8,7 @@ use serde_json::{json, Value};
 use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
+use crate::request::Json;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 

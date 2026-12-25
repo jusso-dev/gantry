@@ -1158,8 +1158,7 @@ async fn dual_control_3_of_n_quorum_sponsor_sod_connectors_acls_and_isolation_e2
                 .body(Body::from(
                     json!({
                         "filename": html_xss.filename,
-                        "content_base64": STANDARD.encode(&html_xss.bytes),
-                        "passphrase": "PartnerDrop!2026"
+                        "content_base64": STANDARD.encode(&html_xss.bytes)
                     })
                     .to_string(),
                 ))

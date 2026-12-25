@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
 use axum::http::{header::COOKIE, HeaderMap};
-use axum::Json;
 use chrono::Utc;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{User, UserSettings};
@@ -13,6 +12,7 @@ use serde_json::{json, Value};
 use crate::audit_detail::with_changes;
 use crate::auth::{extract_session_cookie, AdminUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
+use crate::request::Json;
 use crate::response::{ok, ApiJson};
 use crate::state::{AppState, SecondFactorFor};
 

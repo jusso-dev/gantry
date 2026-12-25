@@ -2,10 +2,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
-use axum::body::Bytes;
-use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
-use axum::http::header::CONTENT_TYPE;
-use axum::Json;
+use axum::extract::{Path, Request, State};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
@@ -35,6 +32,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::policies::{
     self, is_builtin, BUILTIN_DLP_POLICY_NAMES, BUILTIN_GATEKEEPER_PROFILE_NAMES,
 };
+use crate::request::{check_size, Json, OtherBody, Upload};
 use crate::response::{ok, ApiJson};
 use crate::routes::transfers::refuse_if_connectors_use;
 use crate::scanners::ScannerSettings;
@@ -84,68 +82,6 @@ fn validate_identifier_name(raw: &str, label: &str) -> ApiResult<String> {
 
 fn non_empty(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn parse_bool_str(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn header_filename(req: &Request) -> Option<String> {
-    req.headers()
-        .get("x-filename")
-        .or_else(|| req.headers().get("x-file-name"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn request_content_type(req: &Request) -> String {
-    req.headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-fn ensure_payload_bounds(state: &AppState, bytes: &[u8], context: &str) -> ApiResult<()> {
-    if bytes.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "{context} payload cannot be empty"
-        )));
-    }
-    let max_size = state.engine.config().max_file_size;
-    if (bytes.len() as u64) > max_size {
-        return Err(ApiError::PayloadTooLarge(format!(
-            "Payload size {} bytes exceeds maximum allowed {max_size} bytes",
-            bytes.len()
-        )));
-    }
-    Ok(())
-}
-
-fn decode_json_bytes(
-    content: Option<String>,
-    content_base64: Option<String>,
-    context: &str,
-) -> ApiResult<Vec<u8>> {
-    if let Some(b64) = content_base64 {
-        let trimmed = b64.trim();
-        let cleaned: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        STANDARD
-            .decode(cleaned)
-            .map_err(|e| ApiError::BadRequest(format!("Invalid base64 in {context} request: {e}")))
-    } else if let Some(text) = content {
-        Ok(text.into_bytes())
-    } else {
-        Err(ApiError::BadRequest(format!(
-            "JSON {context} request requires 'content' or 'content_base64'"
-        )))
-    }
 }
 
 fn policy_has_enforce_action(policy: &DlpPolicy) -> bool {
@@ -198,39 +134,13 @@ pub struct GatekeeperProfileInput {
     pub on_threat_action: Option<GatekeeperAction>,
 }
 
-/// Query parameters for `POST /api/v4/gatekeeper/evaluate`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct EvaluateQuery {
-    #[serde(default)]
-    pub profile: Option<String>,
-    #[serde(default)]
-    pub filename: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub classification: Option<String>,
-    #[serde(default)]
-    pub run_scan: Option<bool>,
-    #[serde(default)]
-    pub scan_threat: Option<bool>,
-}
-
 #[derive(Debug, Default, Deserialize)]
-struct EvaluateJsonBody {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    content_base64: Option<String>,
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
+#[serde(default)]
+struct EvaluateSettings {
     profile: Option<String>,
-    #[serde(default)]
     classification: Option<String>,
-    #[serde(default)]
+    #[serde(alias = "scan_threat")]
     run_scan: Option<bool>,
-    #[serde(default)]
-    scan_threat: Option<bool>,
 }
 
 /// `GET /api/v4/gatekeeper/profile` — List all Gatekeeper workflow profiles.
@@ -394,102 +304,17 @@ pub async fn delete_profile(
 pub async fn evaluate(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Query(query): Query<EvaluateQuery>,
     req: Request,
 ) -> ApiResult<ApiJson<Value>> {
-    let content_type = request_content_type(&req);
-    let hdr_filename = header_filename(&req);
+    let (settings, file) = Upload::<EvaluateSettings>::read(req, &state, OtherBody::JsonOrFile)
+        .await?
+        .one_file()?;
+    let bytes = file.bytes;
+    check_size(&state, &bytes)?;
 
-    let mut profile_name = non_empty(query.profile);
-    let mut filename = non_empty(query.filename)
-        .or_else(|| non_empty(query.name))
-        .or(hdr_filename);
-    let mut classification_raw = non_empty(query.classification);
-    let mut run_scan = query.run_scan.or(query.scan_threat);
+    let final_filename = file.name.unwrap_or_else(|| "upload.bin".to_string());
 
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state).await.map_err(|e| {
-            ApiError::BadRequest(format!("Invalid multipart gatekeeper payload: {e}"))
-        })?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else {
-                let text = field.text().await.unwrap_or_default();
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match field_name.as_str() {
-                    "profile" if profile_name.is_none() => profile_name = Some(trimmed.to_string()),
-                    "classification" if classification_raw.is_none() => {
-                        classification_raw = Some(trimmed.to_string());
-                    }
-                    "filename" | "name" if filename.is_none() => {
-                        filename = Some(trimmed.to_string());
-                    }
-                    "scan_threat" | "run_scan" if run_scan.is_none() => {
-                        run_scan = parse_bool_str(trimmed);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart gatekeeper evaluate request requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else if content_type.starts_with("application/json") {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("JSON request body", e))?;
-        let body: EvaluateJsonBody = serde_json::from_slice(&raw)?;
-        if profile_name.is_none() {
-            profile_name = non_empty(body.profile);
-        }
-        if filename.is_none() {
-            filename = non_empty(body.filename);
-        }
-        if classification_raw.is_none() {
-            classification_raw = non_empty(body.classification);
-        }
-        if run_scan.is_none() {
-            run_scan = body.run_scan.or(body.scan_threat);
-        }
-        decode_json_bytes(body.content, body.content_base64, "gatekeeper evaluate")?
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("gatekeeper request body", e))?;
-        raw.to_vec()
-    };
-
-    ensure_payload_bounds(&state, &bytes, "Gatekeeper evaluate")?;
-
-    let final_filename = filename.unwrap_or_else(|| "upload.bin".to_string());
-
-    let profile = if let Some(requested_name) = profile_name {
+    let profile = if let Some(requested_name) = settings.profile {
         policies::gatekeeper_profile(state.db(), &requested_name)?
     } else {
         state
@@ -501,11 +326,12 @@ pub async fn evaluate(
     let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
     let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
 
-    let classification = state.declared_classification(&user, classification_raw.as_deref())?;
+    let classification =
+        state.declared_classification(&user, settings.classification.as_deref())?;
 
     // Fail closed when payload > 10 MiB and run_scan is omitted so attackers cannot pad files
     // past the inline limit to silently skip malware scanning (X-73c94dd098 / F-929ba0c5f9).
-    let should_scan = match run_scan {
+    let should_scan = match settings.run_scan {
         Some(explicit) => explicit,
         None => {
             if bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
@@ -589,30 +415,10 @@ pub async fn evaluate(
 // 2. Proactive DLP Policies & On-Demand Scan / Redact
 // ============================================================================
 
-/// Query parameters for `POST /api/v4/dlp/scan`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct DlpScanQuery {
-    #[serde(default)]
-    pub policy: Option<String>,
-    #[serde(default)]
-    pub filename: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub redact: Option<bool>,
-}
-
 #[derive(Debug, Default, Deserialize)]
-struct DlpScanJsonBody {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    content_base64: Option<String>,
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
+#[serde(default)]
+struct DlpScanSettings {
     policy: Option<String>,
-    #[serde(default)]
     redact: Option<bool>,
 }
 
@@ -769,93 +575,18 @@ pub async fn delete_dlp_policy(
 pub async fn scan_dlp(
     State(state): State<AppState>,
     AuthUser(_user): AuthUser,
-    Query(query): Query<DlpScanQuery>,
     req: Request,
 ) -> ApiResult<ApiJson<Value>> {
-    let content_type = request_content_type(&req);
-    let hdr_filename = header_filename(&req);
+    let (settings, file) = Upload::<DlpScanSettings>::read(req, &state, OtherBody::JsonOrFile)
+        .await?
+        .one_file()?;
+    let bytes = file.bytes;
+    check_size(&state, &bytes)?;
 
-    let mut policy_name = non_empty(query.policy);
-    let mut filename = non_empty(query.filename)
-        .or_else(|| non_empty(query.name))
-        .or(hdr_filename);
-    let mut redact_opt = query.redact;
-
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid multipart DLP payload: {e}")))?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else {
-                let text = field.text().await.unwrap_or_default();
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match field_name.as_str() {
-                    "policy" if policy_name.is_none() => policy_name = Some(trimmed.to_string()),
-                    "filename" | "name" if filename.is_none() => {
-                        filename = Some(trimmed.to_string());
-                    }
-                    "redact" if redact_opt.is_none() => redact_opt = parse_bool_str(trimmed),
-                    _ => {}
-                }
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart DLP scan request requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else if content_type.starts_with("application/json") {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("JSON DLP body", e))?;
-        let body: DlpScanJsonBody = serde_json::from_slice(&raw)?;
-        if policy_name.is_none() {
-            policy_name = non_empty(body.policy);
-        }
-        if filename.is_none() {
-            filename = non_empty(body.filename);
-        }
-        if redact_opt.is_none() {
-            redact_opt = body.redact;
-        }
-        decode_json_bytes(body.content, body.content_base64, "DLP scan")?
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("DLP request body", e))?;
-        raw.to_vec()
-    };
-
-    ensure_payload_bounds(&state, &bytes, "DLP scan")?;
-
-    let final_filename = filename.unwrap_or_else(|| "upload.txt".to_string());
-    let mut policy = policies::dlp_policy(state.db(), policy_name.as_deref().unwrap_or("default"))?;
-    let redact_requested = redact_opt.unwrap_or(false);
+    let final_filename = file.name.unwrap_or_else(|| "upload.txt".to_string());
+    let mut policy =
+        policies::dlp_policy(state.db(), settings.policy.as_deref().unwrap_or("default"))?;
+    let redact_requested = settings.redact.unwrap_or(false);
 
     if redact_requested {
         if policy.secrets_action == DlpAction::Detect {
@@ -903,102 +634,24 @@ pub async fn scan_dlp(
 // 3. File-Based SBOM & Vulnerability Assessment
 // ============================================================================
 
-/// Query parameters for `POST /api/v4/sbom/assess`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SbomQuery {
-    #[serde(default)]
-    pub filename: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
+/// The file is all there is to this request.
 #[derive(Debug, Default, Deserialize)]
-struct SbomJsonBody {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    content_base64: Option<String>,
-    #[serde(default)]
-    filename: Option<String>,
-}
+struct NoSettings {}
 
 /// `POST /api/v4/sbom/assess` — Pure-Rust SBOM extraction, CycloneDX 1.5 generation,
 /// and offline vulnerability assessment.
 pub async fn assess_sbom(
     State(state): State<AppState>,
     AuthUser(_user): AuthUser,
-    Query(query): Query<SbomQuery>,
     req: Request,
 ) -> ApiResult<ApiJson<Value>> {
-    let content_type = request_content_type(&req);
-    let hdr_filename = header_filename(&req);
+    let (NoSettings {}, file) = Upload::read(req, &state, OtherBody::JsonOrFile)
+        .await?
+        .one_file()?;
+    let bytes = file.bytes;
+    check_size(&state, &bytes)?;
 
-    let mut filename = non_empty(query.filename)
-        .or_else(|| non_empty(query.name))
-        .or(hdr_filename);
-
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid multipart SBOM payload: {e}")))?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else {
-                let text = field.text().await.unwrap_or_default();
-                let trimmed = text.trim();
-                if !trimmed.is_empty()
-                    && matches!(field_name.as_str(), "filename" | "name")
-                    && filename.is_none()
-                {
-                    filename = Some(trimmed.to_string());
-                }
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart SBOM assess request requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else if content_type.starts_with("application/json") {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("JSON SBOM body", e))?;
-        let body: SbomJsonBody = serde_json::from_slice(&raw)?;
-        if filename.is_none() {
-            filename = non_empty(body.filename);
-        }
-        decode_json_bytes(body.content, body.content_base64, "SBOM assess")?
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("SBOM request body", e))?;
-        raw.to_vec()
-    };
-
-    ensure_payload_bounds(&state, &bytes, "SBOM assess")?;
-
-    let final_filename = filename.unwrap_or_else(|| "upload.bin".to_string());
+    let final_filename = file.name.unwrap_or_else(|| "upload.bin".to_string());
     let task_filename = final_filename.clone();
 
     let (sha256, file_type, report) = tokio::task::spawn_blocking(move || {

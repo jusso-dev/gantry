@@ -29,6 +29,9 @@ pub enum ApiError {
     PayloadTooLarge(String),
 
     #[error("{0}")]
+    UnsupportedMediaType(String),
+
+    #[error("{0}")]
     TooManyRequests(String),
 
     /// A dependency is down, or the queue is full. The request was not processed and can be sent
@@ -53,6 +56,7 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,

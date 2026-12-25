@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use gantry_models::{SearchResult, Submission, SubmissionFull, SubmissionSummary};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
+use crate::request::Query;
 use crate::response::{ok, ApiJson};
 use crate::state::{AppState, SecondFactorFor};
 

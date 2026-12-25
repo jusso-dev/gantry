@@ -214,13 +214,13 @@ Handler errors (`ApiError`, `crates/gantry-server/src/error.rs`) use the same en
 - Engine errors map as: `ClassificationDenied` → 403; `NotFound` → 404; `InvalidInput`, `Workflow`, `Markings` → 400; `FileTooLarge` → 413 `File size <n> bytes exceeds maximum allowed <max> bytes`; `Busy` (the submission queue is full) → 503; `Timeout` → 504; anything else → 500.
 - `serde_json` errors raised inside a handler → 400 `Invalid JSON payload: <detail>`.
 
-**Extractor rejections are not enveloped.** No custom rejection handler is registered. When axum's own `Json<T>`, `Query<T>`, `Path<T>`, `Multipart` or `WebSocketUpgrade` extractors reject a request, the response is axum's default plain-text body:
+**Requests that cannot be read** get the same envelope:
 
-- `Json<T>`: 415 if `Content-Type` is not `application/json`; 400 for malformed JSON; 422 for a body that does not match the type (missing required field, wrong type, unknown enum value).
-- `Query<T>`: 400 for an unparsable value (for example `rows=abc`).
-- Body over the route's limit: 413 from the body-limit layer when the extractor reads the whole body. Some handlers read the body themselves and report an overflow as 400 instead (noted per endpoint).
+- 415 if a JSON body has no `Content-Type: application/json`.
+- 400 for anything else that is wrong with a body or the address. The message names the field, for example ``The request cannot be read: `kind`: unknown variant `watch_folder`, expected one of …``.
+- 413 if the body is over the limit of the route.
 
-Clients should handle both shapes.
+Two answers come from the web framework in plain text: a WebSocket request that is not one, and everything about the external worker API (`/api/v1/service/*`), which uses 422 for JSON that does not fit.
 
 ### 3.3 Paths and trailing slashes
 
@@ -314,7 +314,26 @@ Scores map to verdicts as follows (`Verdict::from_score`, `crates/gantry-models/
 
 A submission whose `max_score` reaches `GANTRY_ALERT_THRESHOLD` (default `500`) raises an alert.
 
-### 3.12 Other conventions
+### 3.12 Settings that are not known
+
+A name that Gantry does not know is refused with 400, in a JSON body, a form, and the address: ``There is no setting called `clasification` here. Nothing was done.`` Otherwise a file that was sent with a misspelt marking would be kept with the default one, and nobody would notice. The same goes for a value that cannot be read, and for a setting that is given twice with different values, for example in the form and in the address.
+
+- Fields that Gantry fills in itself, such as `id`, `is_builtin`, `updated`, or `stats`, are accepted at the top level of a JSON body and ignored. So what a `GET` returned can be changed and sent back.
+- The external worker API and the sign-in callback of identity providers ignore names that they do not know, because other programs add their own.
+
+**Uploads.** `/submit`, `/ingest`, `/transfer/submit`, `/gatekeeper/evaluate`, `/dlp/scan`, `/sbom/assess`, `/cdr/protect`, and the upload to a share take a file and settings in the same ways:
+
+| Sent as | File | Settings |
+|---|---|---|
+| Form (`multipart/form-data`) | The part `bin` or `file`, or any other part with a file name | One part for each setting, or all of them as a JSON object in a part called `json` or `params` |
+| JSON (not `/cdr/protect`) | `content` (text) or `content_base64` | Fields of the object, or of an object in it called `params` |
+| The bare file (not `/submit`) | The body | |
+
+In all three, settings can also be in the address, but not passwords and content, because addresses are kept in logs. In a form or address, a yes-or-no setting is `true`, `1`, `yes`, or `on`, or the opposite. Values are trimmed, and a blank one counts as not given. `filename` and `name` mean the same, and come before the headers `X-Filename` and `X-File-Name`, and before the file name in a form.
+
+All of them but `/submit` take one file at a time, and refuse a request that has several.
+
+### 3.13 Other conventions
 
 - **Timestamps** are RFC 3339 strings in UTC.
 - **Idempotency.** Only `POST /api/v4/transfer/submit` reads `Idempotency-Key` (24-hour retention). No other endpoint deduplicates retries.
@@ -861,7 +880,7 @@ curl -fsS -X POST https://gantry.example/api/v4/user/jsmith \
 **Errors:**
 - 403 `Cannot modify another user's settings`
 - 404 `User '{username}' not found or inactive`
-- Axum 422 or 400 for type errors
+- 400 for type errors
 
 **Behaviour notes:** Atomic update that applies only to active users. No audit entry is written.
 
@@ -1027,7 +1046,6 @@ Sources: `crates/gantry-server/src/routes/{submit,ingest,submission,file}.rs`.
 - Successful calls return HTTP 200 with `api_error_message: ""`. No endpoint in this section returns 201.
 - Errors raised as `ApiError` return `api_response: null`.
 - For any 5xx error, `api_error_message` is replaced by `"Internal server error"`.
-- Rejections from the axum `Query<...>` and `Path<...>` extractors are plain-text 400 responses without the envelope. This happens, for example, when `offset=abc` or `cdr=maybe` is sent as a query parameter on an endpoint that uses `Query<T>`.
 
 **Authentication** (`crates/gantry-server/src/auth.rs`). Every endpoint here uses `AuthUser` or `CallerAuth`, which accept the same credentials:
 
@@ -1327,7 +1345,7 @@ The sanitised bytes themselves are never serialised.
 
 | Name | Required | Notes |
 |---|---|---|
-| `Content-Type` | yes | A value starting with `multipart/form-data` selects multipart mode. Anything else is parsed as JSON, and axum's `Json` extractor requires `application/json`. |
+| `Content-Type` | yes | `multipart/form-data` or `application/json`. Anything else is refused with 415. |
 | `X-File-Password` | no | Trimmed. Ignored if empty. UTF-8, at most 256 bytes; anything else is refused with 400. Takes precedence over the multipart `password`/`file_password` part. Kept in memory only (`#[serde(skip)]`) and merged into the services' `passwords` temporary data. At most 8 distinct passwords are used. |
 
 **Request body: multipart**
@@ -1335,9 +1353,9 @@ The sanitised bytes themselves are never serialised.
 | Part name | Type | Required | Limits | Notes |
 |---|---|---|---|---|
 | `bin`, `file`, or any part with a filename | file | at least one | up to 64 file parts | The part's filename is used. If it is blank, the name becomes `upload-<n>.bin`. Each part becomes one root file of the single submission. |
-| `json` or `params` | JSON text (SubmissionParamsPatch) | no | 64 KiB | Blank text is ignored. If several are sent, the last one wins. |
+| `json` or `params` | JSON object with settings of the submission | no | 64 KiB | An object in it called `params` is read as well. |
 | `password` or `file_password` | text | no | 512-byte part; value ≤ 256 bytes once trimmed, or 400 | Read only when `X-File-Password` is absent. |
-| any other part without a filename | — | — | — | Ignored. |
+| any setting | text | no | 64 KiB | Each of the settings below can also be a part of its own, for example `classification`. |
 
 **Request body: JSON**
 
@@ -1347,13 +1365,11 @@ The sanitised bytes themselves are never serialised.
 | `content` | string | as above | — | UTF-8 text submitted as file bytes. |
 | `url` | string | as above | — | Trimmed. Not validated. |
 | `name` | string | no | see Behaviour notes | |
-| `params` | SubmissionParamsPatch | no | see below | |
+| `params` | settings of a submission | no | see below | |
 
-Unknown keys are ignored.
+**Settings of a submission**
 
-**SubmissionParamsPatch** (`routes/submit.rs:67-109`)
-
-The patch is merged onto server-side defaults (`submit.rs:242-407`). Unknown keys are ignored, including `submitter` and `psid`. A type mismatch is a 400: a negative or overflowing integer, or `null` inside `service_spec`.
+They can be in `params`, next to it, or in the address (see [3.12](#312-settings-that-are-not-known)), and come before the defaults of the user. `submitter` and `psid` cannot be set.
 
 | Key | Type | Who may set | Default when omitted | Validation and limits |
 |---|---|---|---|---|
@@ -1498,7 +1514,7 @@ curl -sS -X POST "$GANTRY/api/v4/submit" \
 |---|---|---|---|---|
 | `source` | string | no | none | Trimmed; blank is ignored. |
 | `persist` | string | no | `malicious_only` | `always`, `malicious_only`, `malicious` (alias) or `never`. Case-insensitive. |
-| `cdr` | bool | no | false | Must be `true` or `false`; anything else gives a plain-text 400 from the query extractor. |
+| `cdr` | bool | no | false | Clean the file as well. |
 | `timeout_secs` | u64 | no | 30 | Takes precedence over `timeout`. Clamped to 1..=300. |
 | `timeout` | u64 | no | 30 | |
 | `name` or `filename` | string | no | — | Filename. |
@@ -1512,19 +1528,14 @@ curl -sS -X POST "$GANTRY/api/v4/submit" \
 | `Content-Type` | A value starting with `multipart/form-data` selects multipart. A value starting with `application/json` selects JSON. Anything else, including no `Content-Type`, treats the body as raw file bytes. |
 | `X-Filename`, then `X-File-Name` | Filename fallback, used only when the `name` query parameter is absent. |
 
-**Precedence:** body fields override query and header values. Within multipart, later parts override earlier ones.
-
 **Request body: multipart**
 
 | Part | Type | Limit | Notes |
 |---|---|---|---|
-| `bin`, `file`, or any part with a filename | file | 100 MiB body | **Required.** Only the first file part is used. Its filename is used only if no other name was given. |
+| `bin`, `file`, or any part with a filename | file | 100 MiB body | **Required.** Its filename is used only if no other name was given. |
 | `json` or `params` | JSON (JsonIngestRequest) | 64 KiB | Sets `name`, `source`, `persist`, `cdr`, `timeout_secs`/`timeout`, `classification`, `profile` and `metadata` (string values only). `content`/`content_base64` are ignored here. |
 | `metadata` | JSON object of flat scalar values (string, int, float, bool) | 64 KiB | Values are converted to strings. |
-| `source`, `persist`, `name`, `classification`, `profile` | text | 4 KiB | Blank values are ignored. |
-| `cdr` | text | 4 KiB | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`. Other values are ignored silently. |
-| `timeout` or `timeout_secs` | text | 4 KiB | Parsed as u64. Invalid values are ignored silently. |
-| any other part | text | 4 KiB | Ignored. |
+| any setting | text | 64 KiB | As in the table above. |
 
 **Request body: JSON** (`JsonIngestRequest`)
 
@@ -1565,7 +1576,6 @@ The HTTP status is 200 even when Gatekeeper blocks the file.
 
 | Status | Message |
 |---|---|
-| 400 (plain text, not enveloped) | Query extractor rejection |
 | 400 | `Invalid multipart ingest payload: <detail>` |
 | 400 | `Failed reading multipart field: <detail>` |
 | 400 | `Failed reading multipart file bytes: <detail>` |
@@ -1653,7 +1663,7 @@ curl -sS -X POST "$GANTRY/api/v4/ingest" -H "Authorization: Bearer $APIKEY" \
 
 **Errors:**
 
-- 400 plain text: query extractor rejection, e.g. a non-numeric `offset`.
+- 400 for a setting that cannot be read, such as a non-numeric `offset`.
 - 400: invalid query syntax (`StoreError::InvalidQuery`).
 
 ```bash
@@ -2175,11 +2185,7 @@ For any 5xx status, the real message is logged and the client only sees `"Intern
 | `CoreError::InvalidInput` or `CoreError::Workflow` | 400 | The inner message |
 | `CoreError::ClassificationDenied` | 403 | The inner message |
 
-**Extractor rejections are plain text, not the envelope.** These come from axum's own extractors:
-
-- `Json<T>` bodies need `Content-Type: application/json`. A missing content type gives 415. Malformed JSON gives 400. JSON that does not match the expected type (wrong enum value, missing required field, wrong type) gives 422.
-- `Query<T>` with an unparsable value (for example `rows=abc`) gives 400.
-- `Path<String>` always succeeds, and the value is percent-decoded.
+Requests that cannot be read are described in [3.2](#32-errors).
 
 **Body limit.** The default request body limit is 1 MiB (`DEFAULT_API_BODY_LIMIT_BYTES`, `lib.rs:48`). None of the routes in this section override it.
 
@@ -2778,7 +2784,7 @@ Filter values are trimmed, and empty values are ignored. `\` and `"` are escaped
 
 - Common auth errors.
 - 400 with the query-parser message, for example `unterminated quoted string`, `missing closing parenthesis ')'`, or `expected integer value for field 'score', got "abc"`.
-- 400 (plain text) for an unparsable `offset` or `rows`.
+- 400 for an unparsable `offset` or `rows`.
 
 **Behaviour notes:**
 
@@ -2866,7 +2872,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" \
 - 404 `Alert '<id>' not found` (also returned when clearance is denied).
 - 400 `Too many labels in a single request (maximum 50)`.
 - 400 `Alert label exceeds maximum length of 128 bytes`. The whole request is rejected and nothing is saved.
-- 415 / 400 / 422 (plain text) for JSON body problems.
+- 415 or 400 for JSON body problems.
 
 **Behaviour notes:**
 
@@ -2912,7 +2918,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" \
 
 - Common auth errors.
 - 404 `Alert '<id>' not found`.
-- 422 (plain text) for an invalid or missing `priority`.
+- 400 for an invalid or missing `priority`.
 
 **Behaviour notes:**
 
@@ -2935,7 +2941,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" \
 
 **Response:** `{ "success": true }`.
 
-**Errors:** Common auth errors; 404 `Alert '<id>' not found`; 422 (plain text) for an invalid value.
+**Errors:** Common auth errors; 404 `Alert '<id>' not found`; 400 for an invalid value.
 
 **Behaviour notes:** Always appends an AlertEvent with `status`, saves, and publishes `alert_updated`.
 
@@ -3001,7 +3007,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" \
 |---|---|---|---|---|
 | `alert_ids` | string[] | yes | — | At most 200 entries. Each is trimmed. Empty IDs and duplicates are skipped. |
 | `action` | string | yes | — | Trimmed and lowercased. Values are listed below. |
-| `value` | string \| string[] | depends on action | — | Any other JSON type (number, object, bool) is a 422 extractor rejection. |
+| `value` | string \| string[] | depends on action | — | Any other JSON type (number, object, bool) is refused with 400. |
 
 **Actions:**
 
@@ -3027,7 +3033,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" \
 - 400 `Invalid verdict '<value>'; expected 'malicious' or 'non_malicious'`.
 - 400 `Invalid JSON payload: unknown variant ...` for a bad status or priority string.
 - 400 `Unsupported batch action: '<action>'`.
-- 422 (plain text) when `alert_ids` or `action` is missing.
+- 400 when `alert_ids` or `action` is missing.
 
 **Behaviour notes:**
 
@@ -3088,7 +3094,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_APIKEY" -H 'Content-Type: appl
 
 **Purpose:** Create a workflow.
 
-**Request body (`WorkflowInput`).** Unknown fields, and server-managed `Workflow` fields, are ignored.
+**Request body (`WorkflowInput`).** Fields of a `Workflow` that Gantry fills in are ignored.
 
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
@@ -3332,7 +3338,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" --get \
 
 **Path parameters:** `name` (string, required).
 
-**Request body (`ServicePatch`).** Every field is optional, and unknown fields are ignored.
+**Request body (`ServicePatch`).** Every field is optional.
 
 | Name | Type | Notes |
 |---|---|---|
@@ -3344,7 +3350,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" --get \
 | `default_result_classification` | string | Normalised with `markings().normalize_classification`. **Not checked against the admin's clearance.** |
 | `description` | string | |
 | `category` | string | Free text; not checked against `constants`. |
-| `stage` | enum | `FILTER`, `EXTRACT`, `CORE`, `SECONDARY` or `POST`. Otherwise 422. |
+| `stage` | enum | `FILTER`, `EXTRACT`, `CORE`, `SECONDARY` or `POST`. Otherwise 400. |
 | `config` | map<string, JSON> | **Replaces the whole map.** Checked for SSRF. |
 | `submission_params` | ServiceParam[] | **Replaces the whole list.** Each `value` and `default` is checked for SSRF using the parameter's `name` as the key. |
 
@@ -3369,7 +3375,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" --get \
 - 400 `Service config '<key>' must use http:// or https:// scheme`.
 - 400 `Service config '<key>' contains forbidden host characters`.
 - 400 `validate_sink_url` messages, for example `SIEM sink host '<h>' is blocked (cloud metadata / link-local address)`.
-- 422 (plain text) for wrong field types.
+- 400 for wrong field types.
 
 **Behaviour notes:** Audit log action: `service.update` with details `{enabled, changes}`.
 
@@ -3457,7 +3463,7 @@ Other types get no syntax check.
 - 400 `Invalid classification: <e>`.
 - 403 `Insufficient classification clearance`.
 - 409 `Signature '<id>' already exists`.
-- 422 (plain text) for a bad `status`.
+- 400 for a bad `status`.
 
 **Behaviour notes:**
 
@@ -3689,7 +3695,7 @@ The two lists have identical handlers. The only differences are the word `Badlis
 - 400 `Incompatible classifications: <e>` or `Incompatible source classification: <e>`.
 - 403 `Insufficient classification clearance`.
 - The merge errors listed above.
-- 422 (plain text) for a wrong enum value or a source missing `name`.
+- 400 for a wrong enum value or a source missing `name`.
 
 **Behaviour notes:** Audit log action: `badlist.upsert` or `safelist.upsert`, with details `{classification, enabled}`.
 
@@ -3724,7 +3730,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 
 - Common auth errors.
 - 404 `<List> entry '<id>' not found` when the entry is missing or the caller cannot access it. The clearance check happens in the same transaction as the update.
-- 422 (plain text) when `enabled` is missing or not a boolean.
+- 400 when `enabled` is missing or not a boolean.
 
 **Behaviour notes:** `updated` is set to now. Audit log action: `badlist.enable` or `safelist.enable`, with details `{enabled}`.
 
@@ -3753,7 +3759,6 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 
 - **Paths.** Routes are registered without a trailing slash. An outer `NormalizePath::trim_trailing_slash` makes `/api/v4/cdr/policy/` and `/api/v4/cdr/policy` equivalent (`crates/gantry-server/src/lib.rs:311-313`).
 - **Envelope.** JSON endpoints return `{ api_response, api_error_message, api_server_version, api_status_code }`. Errors from handlers return `api_response: null`. Any 5xx message is replaced with `"Internal server error"` (the real message is only logged).
-- **Extractor rejections are not enveloped.** These handlers use axum's `Json<T>`, `Query<T>` and `Path<T>` extractors without a custom rejection handler. When those extractors reject a request, axum's default response is returned: a plain-text body, not the envelope. For `Json`, a body that does not match the schema (for example an unknown enum value) gives 422, malformed JSON gives 400, and a missing `Content-Type: application/json` gives 415. A bad query value (for example `run_scan=maybe`) gives 400.
   - Handlers that read the body themselves and call `serde_json::from_slice` behave differently. That applies to the JSON branch of evaluate, DLP scan and SBOM assess. They return an enveloped 400 with `Invalid JSON payload: <serde error>`.
 - **Body limits.** The default limit is 1 MiB. The following routes use a 100 MiB limit (`MAX_BODY_SIZE_BYTES`):
   - `POST /api/v4/cdr/protect`
@@ -3822,7 +3827,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 | `name` | string | yes | — | Trimmed and lower-cased. Must be non-empty and contain only `[a-z0-9-_.]`. No length limit. |
 
 **Request body:** JSON, 1 MiB limit, type `CdrPolicyInput`.
-- Every field is optional, and unknown fields are ignored.
+- Every field is optional.
 - Each section you omit is copied whole from the **base** policy. Each field you omit within a supplied section is also copied from the base.
 - The base is chosen in this order: the existing stored policy, then the built-in preset of the same name, then `CdrPolicy::preset_default()`.
 
@@ -3838,7 +3843,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 | `image` / `images` | object | no | base | `images` is an alias. `image` wins if both are given. |
 | `archive` | object | no | base | `recursive` is an alias of `recursive_cdr`; `executables` is an alias of `strip_executables` |
 
-- **Switch values** use the `PolicyAction` serde enum, which is case-sensitive: `"sanitise"`, `"allow"` or `"disallow"`. Spellings such as `"sanitize"` are rejected by the `Json` extractor (plain-text 4xx).
+- **Switch values** use the `PolicyAction` serde enum, which is case-sensitive: `"sanitise"`, `"allow"` or `"disallow"`. Spellings such as `"sanitize"` are refused.
   - **Exception:** `archive.on_disallowed_member` is a free string parsed case-insensitively. `sanitise`, `sanitize` and `remove` mean Sanitise. `allow`, `pass_through` and `passthrough` mean Allow. `disallow`, `disallow_archive` and `block` mean Disallow.
 - **Clamping** happens only when the containing section is present:
   - `sys.max_input_bytes`: 1024..2 GiB
@@ -3898,15 +3903,15 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 
 **Request body.** There are two forms:
 1. **`multipart/form-data`.**
-   - The file part is the first part named `bin` or `file`, or the first part that has a filename. Later file parts are ignored.
-   - Text parts are read only when the same value was not already supplied by query or header: `policy`, `policy_json`, `format`, `name`, `password` / `file_password` (at most 256 chars). Unreadable or empty text parts are ignored.
+   - The file part is the first part named `bin` or `file`, or one that has a filename.
+   - Settings: `policy`, `policy_json`, `format`, `name`, and `password` or `file_password` (at most 256 bytes). `X-Gantry-Policy-Json` and `X-File-Password` come first.
 2. **Any other content type.** The raw body bytes are the file.
 
 **Query parameters:**
 
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `policy` | string | no | — | Named policy, lower-cased. Overrides the multipart `policy` part. |
+| `policy` | string | no | — | Named policy, lower-cased.  |
 | `format` | string | no | `json` | `json` \| `xml` \| `binary` (case-insensitive) |
 | `name` | string | no | — | Filename. Overrides `X-Filename` and the multipart `name` part. |
 
@@ -4214,7 +4219,6 @@ curl -sS -X POST "https://gantry.example/api/v4/gatekeeper/evaluate" \
 **Response:** `api_response` is the stored `DlpPolicy`.
 **Errors:**
 - `400 "DLP policy name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"`
-- Body or schema errors return plain-text axum rejections.
 
 **Behaviour notes:**
 - Built-in names (`default`, `strict`, `redact`) can be overwritten and are stored with `is_builtin = true`.
@@ -4360,7 +4364,7 @@ curl -sS -X POST "https://gantry.example/api/v4/sbom/assess" \
 
 **Errors:**
 - `400 "Threat feed 'data' payload cannot be empty"`
-- Schema errors return plain-text axum rejections, e.g. an unknown `kind`.
+- 400 for an unknown `kind`.
 
 **Behaviour notes:**
 - **Badlist merge.** When an entry already exists, the merge keeps the existing `enabled`, `expiry_ts` and `added`. It keeps the higher classification; incompatible markings make the result restricted. It merges provenance sources and reasons.
@@ -5006,10 +5010,7 @@ Source: `crates/gantry-server/src/routes/transfers.rs`, with models in `crates/g
 
 - **Success envelope.** `{ "api_response": <data>, "api_error_message": "", "api_server_version": "<ver>", "api_status_code": 200 }`.
 - **Error envelope.** `{ "api_response": null, "api_error_message": "<msg>", "api_server_version": "<ver>", "api_status_code": <code> }`. Every 5xx message is replaced with `"Internal server error"`.
-- **Malformed JSON bodies.** Handlers that use axum's `Json<T>` extractor (policy PUT, quarantine review, share create) inherit axum's default rejections. These come back as plain text, not the envelope:
-  - 415 when `Content-Type` is not `application/json`
-  - 400 for malformed JSON
-  - 422 when a required field is missing or has the wrong type
+- **Requests that cannot be read** are described in [3.2](#32-errors).
 - **Body limit.** The default is 1 MiB. `POST /api/v4/transfer/submit` and `POST /api/v4/public/share/{token}/upload` raise it to 100 MiB (`MAX_BODY_SIZE_BYTES`). Those two handlers also enforce `engine.config().max_file_size`, which defaults to 100 MiB (see `ensure_payload_bounds`).
 - **Global middleware.** This applies to every `/api/` path:
   - an optional per-IP rate limit (429 `"API rate limit exceeded (N req/min); retry after Ss"`, with `X-RateLimit-*` and `Retry-After` headers)
@@ -5165,7 +5166,7 @@ Preset values that differ from the serde defaults:
 - 400 `"Built-in 'one-way-low-to-high' diode policy cannot enable high-to-low release or urgent_override"`
 - 400 `"Invalid max_target_classification: <marking error>"`
 - 403 `"Administrator privileges required"` or `"API key lacks required 'E' (extended/admin) ACL"`
-- 415, 400 or 422 (plain text, axum) for a bad JSON body
+- 415 or 400 for a bad JSON body
 
 **Behaviour notes:** Audit action `directional_policy.save`, result `success`. The audit details include `is_builtin`, the domains, the direction flags, `require_human_approval_high_to_low`, `required_approvals`, `require_cdr_before_release` and `require_dlp_clean`. Changes take effect for later approvals and downloads, because both re-evaluate against the live policy.
 
@@ -5230,7 +5231,7 @@ Empty or whitespace-only values are ignored.
 | `target_domain` | string | no | policy's `target_domain` | |
 | `classification` | string | no | the caller's default marking | Normalised. The caller must be cleared for it. |
 | `target_classification` | string | no | same as `classification` | Normalised. Not clearance-checked against the caller at submit. |
-| `urgent` | bool | no | `false` | In multipart, accepts `true/1/yes/on` or `false/0/no/off`. Anything else is ignored. Forces a `manual_hold`. |
+| `urgent` | bool | no | `false` | Forces a `manual_hold`. |
 | `urgent_justification` | string | no | — | |
 | `callback_url` | string | no | — | Must pass `validate_callback_url`: `https://` only, no embedded credentials, no whitespace or control characters, not this machine or a cloud metadata service, no trailing dot, and the host has to be in `GANTRY_CALLBACK_ALLOWED_HOSTS`. It can be on your own network. |
 | `retention_days` | u32 | no | none (no expiry) | Clamped to 1..3650. Sets `expires_at`. |
@@ -6637,7 +6638,7 @@ Source: `crates/gantry-server/src/routes/system.rs`.
 
 - **Envelope.** JSON endpoints under `/api/v4/*` and `/api/v1/*` wrap results in `{ "api_response": …, "api_error_message": "", "api_server_version": "<crate version>", "api_status_code": 200 }`. Errors use `{ "api_response": null, "api_error_message": "<text>", "api_server_version": …, "api_status_code": <status> }`. For any 5xx error, `api_error_message` is replaced with `Internal server error` and the real error is only logged on the server (`crates/gantry-server/src/error.rs:54-66`).
 - **Not enveloped.** `GET /healthz`, `GET /readyz`, `GET /metrics` and `GET /api/v1/service/file/{sha256}` return raw bodies.
-- **Extractor rejections.** Axum's own extractors (`Json`, `Query`, `Path`, body limit) reject bad input before the handler runs. Their responses are Axum's default plain-text responses, not the Gantry envelope. For example, a missing required JSON field, a body that is not valid JSON, a missing `Content-Type: application/json` header, or a missing required query parameter. No custom rejection handler is registered in `crates/gantry-server/src`.
+- **Requests that cannot be read** are described in [3.2](#32-errors).
 - **Trailing slashes** are normalised. `/api/v4/user/list` and `/api/v4/user/list/` resolve to the same route (`crates/gantry-server/src/lib.rs:311-313`).
 - **Body limit.** The default is 1 MiB. `GET` and `PUT /api/v1/service/file/{sha256}` allow up to 100 MiB (`MAX_BODY_SIZE_BYTES`, `lib.rs:46-48`; `routes/mod.rs:429-434`).
 - **Request timeout.** Paths starting `/api/v4/auth/` or `/api/v4/user/` have 15 s. All other `/api/` paths have 120 s, except `/api/v4/ws/`, which has none. `/healthz`, `/readyz` and `/metrics` have no timeout. A timeout returns status 408 in the envelope with message `Request timed out` (`lib.rs:195-216`).
@@ -6883,7 +6884,7 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 **Response:** `{ items: AuditLogEntry[], total, limit, offset }`. `total` is the count matching the filter.
 
 **What was changed.** When an existing setting is saved, `detail.changes` has each field that is different: `{ "pdf.javascript": { "from": "sanitise", "to": "allow" } }`. For a new one, `detail.created` is `true`. That is so for services, signatures, workflows, CDR, DLP and transfer policies, gatekeeper profiles, connectors, single sign-on providers, and users. Values of secrets, DLP patterns, and dirty words are `[hidden]`. Long values are cut after 200 characters, and an entry lists up to 60 fields (`more_changes` says how many are left).
-**Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. Axum 400 (plain text) for a non-numeric `limit` or `offset`.
+**Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. 400 for a non-numeric `limit` or `offset`.
 
 #### `GET /api/v4/system/audit/verify`
 **Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
@@ -6942,7 +6943,7 @@ The `payload` string takes one of two forms:
 - 400 `Invalid 'format' parameter; expected 'json' or 'csv'`
 - 400 `Invalid 'from' timestamp; expected RFC 3339 format`
 - 400 `Invalid 'to' timestamp; expected RFC 3339 format`
-- Axum 400 (plain text) for a non-boolean `sign` or non-numeric `limit`
+- 400 for a non-boolean `sign` or non-numeric `limit`
 - 500 `Internal server error`
 
 **Behaviour notes:**
@@ -7141,7 +7142,7 @@ RFC 1918 private and loopback IPv4 addresses are not blocked by this check.
   - `SIEM sink host '{h}' is blocked (cloud metadata / link-local address)`
   - `SIEM sink host '{h}' is blocked (cloud metadata / non-global special-purpose IP)`
 - 500 if the data directory cannot be resolved
-- Axum 422 or 400 (plain text) for a missing `name` or `kind`, wrong types, or an invalid `protocol` value
+- 400 for a missing `name` or `kind`, wrong types, or an invalid `protocol` value
 
 **Behaviour notes:**
 - The sink is persisted to SQLite `siem_sinks`. A persistence failure is only logged and the request still succeeds.
@@ -8535,7 +8536,6 @@ S: 221 2.0.0 Bye
 - A label with a space is found by any of its words.
 
 **Answers**
-- A request that axum itself rejects, such as malformed JSON, gets a plain-text body and not the envelope. That is also so for MCP, which has no JSON-RPC parse error (`-32700`) and no batches.
 - `filtered` and `partial` in the file tree are always `false`. Files that you are not cleared for are left out without saying so, because their existence can be sensitive.
 - Threat lookups always say `cached: false`, so that nobody can tell what others looked up.
 - Service updates, connector and provider changes need `name` and `id` in the body, although those of the path count.

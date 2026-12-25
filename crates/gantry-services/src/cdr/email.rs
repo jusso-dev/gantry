@@ -1199,19 +1199,7 @@ fn is_executable_attachment(
     content_type: &str,
     bytes: &[u8],
 ) -> bool {
-    if file_type.starts_with("executable/")
-        || matches!(
-            file_type,
-            "shortcut/windows"
-                | "java/class"
-                | "android/dex"
-                | "code/powershell"
-                | "code/batch"
-                | "code/vbs"
-                | "code/shell"
-                | "code/javascript"
-        )
-    {
+    if super::is_program(file_type) {
         return true;
     }
 

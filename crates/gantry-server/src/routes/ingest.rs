@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
 
-use axum::body::Bytes;
-use axum::extract::{FromRequest, Multipart, Query, Request, State};
-use axum::http::header::CONTENT_TYPE;
-use axum::Json;
+use axum::extract::{Request, State};
 use base64::Engine as _;
 use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
 use gantry_core::{IngressOptions, PersistMode, ReleaseScan, StrelkaScanEvent};
@@ -14,15 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::policies;
+use crate::request::{OtherBody, Upload};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
 const DEFAULT_INGEST_TIMEOUT_SECS: u64 = 30;
 pub(crate) const MAX_INGEST_TIMEOUT_SECS: u64 = 300;
-const MAX_INGEST_METADATA_BYTES: usize = 64 * 1024;
 const MAX_INGEST_METADATA_ENTRIES: usize = 256;
 const MAX_INGEST_METADATA_VALUE_BYTES: usize = 4 * 1024;
-const MAX_INGEST_FIELD_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -46,45 +42,27 @@ impl ScalarMetadataValue {
     }
 }
 
-async fn read_bounded_multipart_text(
-    mut field: axum::extract::multipart::Field<'_>,
-    max_bytes: usize,
-    label: &str,
-) -> ApiResult<String> {
-    let mut buf = Vec::new();
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| ApiError::unreadable(&format!("{label} field"), e))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "Multipart '{label}' field exceeds maximum allowed size ({max_bytes} bytes)"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    String::from_utf8(buf)
-        .map_err(|e| ApiError::BadRequest(format!("Invalid UTF-8 in '{label}' field: {e}")))
-}
-
-fn insert_bounded_metadata(
-    target: &mut BTreeMap<String, String>,
-    key: String,
-    val: String,
-) -> ApiResult<()> {
-    if key.len() > 256 || val.len() > MAX_INGEST_METADATA_VALUE_BYTES {
-        return Err(ApiError::BadRequest(
-            "Metadata key or value exceeds maximum allowed length".to_string(),
-        ));
-    }
-    if !target.contains_key(&key) && target.len() >= MAX_INGEST_METADATA_ENTRIES {
+fn checked_metadata(
+    given: BTreeMap<String, ScalarMetadataValue>,
+) -> ApiResult<BTreeMap<String, String>> {
+    if given.len() > MAX_INGEST_METADATA_ENTRIES {
         return Err(ApiError::BadRequest(format!(
-            "Metadata exceeds maximum allowed entry count ({MAX_INGEST_METADATA_ENTRIES})"
+            "`metadata` has more than {MAX_INGEST_METADATA_ENTRIES} entries."
         )));
     }
-    target.insert(key, val);
-    Ok(())
+    let metadata: BTreeMap<_, _> = given
+        .into_iter()
+        .map(|(key, value)| (key, value.into_string()))
+        .collect();
+    if metadata
+        .iter()
+        .any(|(key, value)| key.len() > 256 || value.len() > MAX_INGEST_METADATA_VALUE_BYTES)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "`metadata` has a name over 256 bytes, or a value over {MAX_INGEST_METADATA_VALUE_BYTES}."
+        )));
+    }
+    Ok(metadata)
 }
 
 fn cdr_report_from_analysis(
@@ -133,50 +111,17 @@ fn cdr_report_from_analysis(
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-pub struct IngestQuery {
-    #[serde(default)]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub persist: Option<String>,
-    #[serde(default)]
-    pub cdr: Option<bool>,
-    #[serde(default)]
-    pub timeout: Option<u64>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub classification: Option<String>,
-    #[serde(default)]
-    pub profile: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct JsonIngestRequest {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    content_base64: Option<String>,
-    #[serde(default, alias = "filename")]
-    name: Option<String>,
-    #[serde(default)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct IngestSettings {
     source: Option<String>,
-    #[serde(default)]
     persist: Option<String>,
-    #[serde(default)]
     cdr: Option<bool>,
-    #[serde(default)]
+    #[serde(alias = "timeout")]
     timeout_secs: Option<u64>,
-    #[serde(default)]
-    timeout: Option<u64>,
-    #[serde(default)]
     classification: Option<String>,
-    #[serde(default)]
     profile: Option<String>,
-    #[serde(default)]
-    metadata: BTreeMap<String, String>,
+    metadata: BTreeMap<String, ScalarMetadataValue>,
 }
 
 #[derive(Debug, Serialize)]
@@ -202,237 +147,35 @@ fn parse_persist_mode(raw: &str) -> ApiResult<PersistMode> {
     }
 }
 
-fn parse_bool_str(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn non_empty(opt: Option<String>) -> Option<String> {
-    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-/// `POST /api/v4/ingest` — Strelka-inspired synchronous fast-path scanning endpoint.
+/// `POST /api/v4/ingest`: scan a file and answer with the result.
 ///
-/// Accepts:
-/// - `multipart/form-data`: file part (`bin` or `file`) + optional metadata/options fields
-/// - `application/json`: `{ content | content_base64, name?, source?, persist?, cdr?, timeout_secs?, classification?, metadata? }`
-/// - Raw binary/text body (e.g. `application/octet-stream`, `text/plain`, `text/html`, `application/pdf`)
-///
-/// Query parameters: `?source=...&persist=malicious_only|always|never&cdr=true|false&timeout=30&name=...&classification=...`
+/// The file can be the part `bin` or `file` of a form, `content` or `content_base64` in JSON, or the
+/// whole body. The settings can be in the form, the JSON, or the address.
 pub async fn ingest(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Query(query): Query<IngestQuery>,
     req: Request,
 ) -> ApiResult<ApiJson<IngestResponse>> {
-    let content_type = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let (settings, file) = Upload::<IngestSettings>::read(req, &state, OtherBody::JsonOrFile)
+        .await?
+        .one_file()?;
+    let bytes = file.bytes;
 
-    let header_filename = req
-        .headers()
-        .get("x-filename")
-        .or_else(|| req.headers().get("x-file-name"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let mut filename = non_empty(query.name).or(header_filename);
-    let mut source = non_empty(query.source);
-    let mut persist_raw = non_empty(query.persist);
-    let mut cdr_enabled = query.cdr;
-    let mut timeout_secs = query.timeout_secs.or(query.timeout);
-    let mut classification_raw = non_empty(query.classification);
-    let mut profile_name = non_empty(query.profile);
-    let mut metadata: BTreeMap<String, String> = BTreeMap::new();
-
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid multipart ingest payload: {e}")))?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else if field_name == "json" || field_name == "params" {
-                let text =
-                    read_bounded_multipart_text(field, MAX_INGEST_METADATA_BYTES, &field_name)
-                        .await?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    let patch: JsonIngestRequest = serde_json::from_str(trimmed)?;
-                    if let Some(n) = non_empty(patch.name) {
-                        filename = Some(n);
-                    }
-                    if let Some(s) = non_empty(patch.source) {
-                        source = Some(s);
-                    }
-                    if let Some(p) = non_empty(patch.persist) {
-                        persist_raw = Some(p);
-                    }
-                    if let Some(c) = patch.cdr {
-                        cdr_enabled = Some(c);
-                    }
-                    if let Some(t) = patch.timeout_secs.or(patch.timeout) {
-                        timeout_secs = Some(t);
-                    }
-                    if let Some(cl) = non_empty(patch.classification) {
-                        classification_raw = Some(cl);
-                    }
-                    if let Some(pr) = non_empty(patch.profile) {
-                        profile_name = Some(pr);
-                    }
-                    for (k, v) in patch.metadata {
-                        insert_bounded_metadata(&mut metadata, k, v)?;
-                    }
-                }
-            } else if field_name == "metadata" {
-                let text =
-                    read_bounded_multipart_text(field, MAX_INGEST_METADATA_BYTES, "metadata")
-                        .await?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    let map: BTreeMap<String, ScalarMetadataValue> = serde_json::from_str(trimmed)
-                        .map_err(|e| {
-                            ApiError::BadRequest(format!(
-                                "Invalid metadata JSON (expected flat key->scalar object): {e}"
-                            ))
-                        })?;
-                    for (k, v) in map {
-                        insert_bounded_metadata(&mut metadata, k, v.into_string())?;
-                    }
-                }
-            } else {
-                let text =
-                    read_bounded_multipart_text(field, MAX_INGEST_FIELD_BYTES, &field_name).await?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match field_name.as_str() {
-                    "source" => source = Some(trimmed.to_string()),
-                    "persist" => persist_raw = Some(trimmed.to_string()),
-                    "cdr" => {
-                        if let Some(b) = parse_bool_str(trimmed) {
-                            cdr_enabled = Some(b);
-                        }
-                    }
-                    "timeout" | "timeout_secs" => {
-                        if let Ok(t) = trimmed.parse::<u64>() {
-                            timeout_secs = Some(t);
-                        }
-                    }
-                    "name" | "filename" => filename = Some(trimmed.to_string()),
-                    "classification" => classification_raw = Some(trimmed.to_string()),
-                    "profile" => profile_name = Some(trimmed.to_string()),
-                    _ => {}
-                }
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart ingest requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else if content_type.starts_with("application/json") {
-        let Json(payload) = Json::<JsonIngestRequest>::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid JSON ingest request: {e}")))?;
-
-        let (decoded, default_name) = if let Some(b64) = non_empty(payload.content_base64) {
-            let raw = base64::engine::general_purpose::STANDARD
-                .decode(b64.as_bytes())
-                .map_err(|e| ApiError::BadRequest(format!("Invalid content_base64: {e}")))?;
-            (raw, "ingest.bin")
-        } else if let Some(text) = payload.content {
-            (text.into_bytes(), "ingest.txt")
-        } else {
-            return Err(ApiError::BadRequest(
-                "JSON ingest payload must specify `content` or `content_base64`".to_string(),
-            ));
-        };
-
-        if let Some(n) = non_empty(payload.name) {
-            filename = Some(n);
-        }
-        if filename.is_none() {
-            filename = Some(default_name.to_string());
-        }
-        if let Some(s) = non_empty(payload.source) {
-            source = Some(s);
-        }
-        if let Some(p) = non_empty(payload.persist) {
-            persist_raw = Some(p);
-        }
-        if let Some(c) = payload.cdr {
-            cdr_enabled = Some(c);
-        }
-        if let Some(t) = payload.timeout_secs.or(payload.timeout) {
-            timeout_secs = Some(t);
-        }
-        if let Some(cl) = non_empty(payload.classification) {
-            classification_raw = Some(cl);
-        }
-        if let Some(pr) = non_empty(payload.profile) {
-            profile_name = Some(pr);
-        }
-        for (k, v) in payload.metadata {
-            insert_bounded_metadata(&mut metadata, k, v)?;
-        }
-        decoded
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("ingest body", e))?;
-        if raw.is_empty() {
-            return Err(ApiError::BadRequest(
-                "Ingest request body cannot be empty".to_string(),
-            ));
-        }
-        raw.to_vec()
-    };
-
-    let persist = match persist_raw.as_deref() {
+    let persist = match settings.persist.as_deref() {
         Some(raw) => parse_persist_mode(raw)?,
         None => PersistMode::MaliciousOnly,
     };
 
     let normalized_classification =
-        state.declared_classification(&user, classification_raw.as_deref())?;
+        state.declared_classification(&user, settings.classification.as_deref())?;
 
-    let final_filename = filename.unwrap_or_else(|| "ingest.bin".to_string());
-    let final_timeout = timeout_secs
+    let final_filename = file.name.unwrap_or_else(|| "ingest.bin".to_string());
+    let final_timeout = settings
+        .timeout_secs
         .unwrap_or(DEFAULT_INGEST_TIMEOUT_SECS)
         .clamp(1, MAX_INGEST_TIMEOUT_SECS);
-    let run_cdr = cdr_enabled.unwrap_or(false);
-    let post_bytes = if run_cdr || profile_name.is_some() {
+    let run_cdr = settings.cdr.unwrap_or(false);
+    let post_bytes = if run_cdr || settings.profile.is_some() {
         Some(bytes.clone())
     } else {
         None
@@ -440,16 +183,16 @@ pub async fn ingest(
 
     let opts = IngressOptions {
         filename: final_filename,
-        source,
+        source: settings.source,
         classification: Some(normalized_classification.clone()),
         persist,
         timeout_secs: final_timeout,
-        metadata,
+        metadata: checked_metadata(settings.metadata)?,
         ..Default::default()
     };
 
     // Before the scan, so that a misspelt name does not cost one.
-    let profile = match profile_name {
+    let profile = match settings.profile {
         Some(name) => {
             let profile = policies::gatekeeper_profile(state.db(), &name)?;
             let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;

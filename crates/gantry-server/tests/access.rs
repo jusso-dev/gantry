@@ -379,9 +379,13 @@ async fn a_read_only_key_can_use_the_read_only_tools_of_mcp() {
             let body: Value = serde_json::from_slice(&body).unwrap();
             (status, body["result"]["isError"].clone())
         };
+        let arguments = match tool {
+            "submit_content" => json!({ "content": "hello", "name": "a.txt" }),
+            _ => json!({}),
+        };
         let call = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": tool, "arguments": { "content": "hello", "name": "a.txt" } },
+            "params": { "name": tool, "arguments": arguments },
         });
         let (status, is_error) = ask("/api/v4/mcp", call).await;
         assert_eq!(

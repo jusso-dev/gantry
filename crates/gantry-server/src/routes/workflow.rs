@@ -1,5 +1,4 @@
-use axum::extract::{Path, Query, State};
-use axum::Json;
+use axum::extract::{Path, State};
 use chrono::Utc;
 use gantry_models::{AlertPriority, AlertStatus, SearchResult, Workflow};
 use gantry_store::{compile_query, ALERTS_SCHEMA};
@@ -10,6 +9,7 @@ use uuid::Uuid;
 use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
+use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::routes::alert::{MAX_LABELS_PER_REQUEST, MAX_LABEL_LEN};
 use crate::state::AppState;

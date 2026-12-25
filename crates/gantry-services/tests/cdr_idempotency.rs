@@ -1162,3 +1162,26 @@ fn a_number_that_carries_on_as_a_formula_in_the_next_cell_is_neutralised() {
         );
     }
 }
+
+/// A reader does not see U+200B or colour codes, so the file looks like the script that it becomes.
+#[test]
+fn text_does_not_turn_into_a_script() {
+    let policy = CdrPolicy::preset_default();
+    let clean = |text: &str| protect_bytes(text.as_bytes(), "", "notes.txt", &policy);
+    for hidden in [
+        "#\u{200B}!/bin/sh\necho hello\n",
+        "@ec\u{1B}[0mho o\u{1B}[0mff\r\ngo\u{1B}[0mto :eof\r\n",
+    ] {
+        let (report, output) = clean(hidden);
+        assert_eq!(output, None, "{:?} {hidden}", report.outcome);
+    }
+
+    // A script that shows itself is a text file under this name, and other text is cleaned.
+    assert_eq!(
+        clean("#!/bin/sh\necho hello\n").0.outcome,
+        CdrOutcome::Clean
+    );
+    let (report, output) = clean("Meet\u{200B}ing\u{1B}[0m notes\n");
+    assert_eq!(report.outcome, CdrOutcome::Sanitised);
+    assert_eq!(output.unwrap(), b"Meeting notes\n");
+}

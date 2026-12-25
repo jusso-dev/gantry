@@ -26,7 +26,9 @@ fuzz_target!(|raw: &[u8]| {
     let rebuilt = replace_mime_leaves(raw, &same).expect("a message that was read can be rebuilt");
     let after = collect_mime_leaves(&rebuilt).expect("a rebuilt message can be read");
     let summary = |leaves: Vec<MimeLeaf>| -> Vec<_> {
-        leaves.into_iter().map(|l| (l.name, l.bytes)).collect()
+        // These two cannot be written in a header as they are.
+        let name = |l: &MimeLeaf| l.name.replace(['"', '\\'], "_");
+        leaves.into_iter().map(|l| (name(&l), l.bytes)).collect()
     };
     assert_eq!(summary(leaves), summary(after));
 });

@@ -10,11 +10,10 @@
 
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use chrono::Utc;
 use gantry_core::SinkEvent;
 use gantry_services::{
@@ -28,6 +27,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
+use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 use crate::tip_sync;
@@ -438,7 +438,7 @@ pub async fn export_submission_stix(
 
     let results = state.db().get_results_batch(&submission.results)?;
     let (bundle, _) = build_stix_bundle_for_submission(&submission, &results);
-    let mut resp = (StatusCode::OK, Json(bundle)).into_response();
+    let mut resp = (StatusCode::OK, axum::Json(bundle)).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/stix+json;version=2.1"),
@@ -460,7 +460,7 @@ pub async fn export_alert_stix(
     state.ensure_accessible_or_not_found(&user, &alert.classification, &format!("Alert '{id}'"))?;
 
     let (bundle, _) = build_stix_bundle_for_alert(&alert);
-    let mut resp = (StatusCode::OK, Json(bundle)).into_response();
+    let mut resp = (StatusCode::OK, axum::Json(bundle)).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/stix+json;version=2.1"),

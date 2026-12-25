@@ -1,9 +1,10 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use gantry_models::{Heuristic, SearchResult};
 use serde::Deserialize;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::request::Query;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 

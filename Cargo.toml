@@ -43,6 +43,10 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, the last digit of some numbers changes when JSON is rebuilt.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Fields that a request has and Gantry does not know, and where in it a mistake is.
+serde_ignored = "0.1"
+serde_path_to_error = "0.1"
+url = "2"
 serde_yaml_ng = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }

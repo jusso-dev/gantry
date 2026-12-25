@@ -1,5 +1,4 @@
-use axum::extract::{Path, Query, State};
-use axum::Json;
+use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
 use gantry_models::{
     list_entry_id, BadlistEntry, ListEntryType, ListFileInfo, ListHashes, ListSource,
@@ -11,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
+use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 

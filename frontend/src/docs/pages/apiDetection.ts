@@ -297,7 +297,8 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
         heading: 'Errors',
         paragraphs: [
           'Handler errors use the same envelope with `api_response: null`. For any 5xx the message is replaced with `Internal server error`; the real message is only logged. Queue-full and scan timeouts also surface as 500.',
-          'Requests rejected by the framework before the handler runs are not enveloped and return a plain-text body: 415 when `Content-Type` is not `application/json`, 400 for malformed JSON or an unparsable query value, 422 for a body of the wrong shape, and 413 when the body is over the route limit. Clients should handle both shapes.',
+          'A setting that Gantry does not know, in a body, a form, or the address, is refused with 400, and so is a value that it cannot read. The message names it: `There is no setting called clasification here. Nothing was done.` Fields that Gantry fills in itself, such as `id` or `updated`, are accepted and ignored, so what a `GET` returned can be changed and sent back.',
+          'Requests that cannot be read get the envelope too: 415 when `Content-Type` is not `application/json`, 413 when the body is over the route limit, and otherwise 400. Only the external worker API answers in plain text, with 422 for a body of the wrong shape.',
         ],
         table: {
           headers: ['Status', 'Typical cause'],

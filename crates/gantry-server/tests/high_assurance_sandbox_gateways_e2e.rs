@@ -521,7 +521,7 @@ async fn live_binary_sandbox_icap_smtp_structured_mcp_and_encrypted_storage_e2e(
                 "require_human_approval_high_to_low": true,
                 "require_cdr_before_release": true,
                 "require_dlp_clean": true,
-                "min_approvals": 1,
+                "required_approvals": 1,
                 "max_target_classification": "TOP SECRET"
             }),
         ),
@@ -1297,7 +1297,7 @@ async fn live_external_stack_100_file_e2e() {
                 "require_human_approval_high_to_low": true,
                 "require_cdr_before_release": true,
                 "require_dlp_clean": true,
-                "min_approvals": 1,
+                "required_approvals": 1,
                 "max_target_classification": "TOP SECRET",
                 "enforce_content_marking_match": true,
                 "dirty_words": ["Project Falcon"],

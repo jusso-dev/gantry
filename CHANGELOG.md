@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **A setting that Gantry does not know is refused,** in JSON, in forms, in the address, and in the arguments of MCP tools. Before, it was ignored without a word: a file that was sent with `clasification=SECRET` was kept with the default marking, and a policy with `min_approvals` had the usual number of approvals. The same goes for values that cannot be read, and for settings that are given twice with different values.
+- **`/submit` ignored a marking that was sent as a form field of its own,** such as `curl -F classification=SECRET`, and one in the address. Both count now.
+- **Text can no longer turn into a script when it is cleaned.** Colour codes between the letters hid it from the checks. It ran only if somebody renamed the file.
+- **An RTF file is held if there is anything but hexadecimal digits in a picture.** It could hide what the picture shows from the check for sensitive data.
 - **DLP rules with a mistake in the pattern were skipped without a word,** so what they should have blocked went through. They are refused when they are saved, and one that is stored already holds the file.
 - **Indicators that a platform withdrew stayed on the badlist.** They are taken off now, unless somebody else vouches for them too, and those with an end date stop then.
 - **A Purview label that was mapped to a mistyped marking protected nothing:** a file with it was neither treated as marked nor held. It is held now, and such an entry is refused when a transfer policy is saved.
@@ -112,6 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- A request with several files is refused where only one is taken. Before, the others were left out without a word.
+- Errors in JSON and in addresses look like all other errors, and name the field.
 - **Syncs with threat intelligence platforms were incomplete:** only the first page of a TAXII collection, always the same 2,000 attributes of MISP, and the newest 500 indicators of OpenCTI. All pages are fetched now, and a sync that was interrupted goes on where it stopped.
 - Scrolling over a number in a form changed it.
 - **The Services page refused addresses of ICAP scanners,** so they could only be set up through the environment.
@@ -230,6 +236,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The first published version. The upgrade notes are for people who built Gantry from source before this.
 
 ### Upgrade notes
+- **Requests with a misspelt or unknown setting get a 400.** They were accepted before, without the setting. Check scripts that call the API. Errors in JSON are 400 now, not 422.
 - **Sync each threat intelligence platform once from the start,** with `POST /api/v4/intel/tip/{id}/sync?full=true`. Earlier syncs left out indicators (see Fixed).
 - **Files are held if a DLP policy has a blocking or redacting rule that cannot be used.** Such rules were skipped before without a word. The message names the rule; correct it under **Gatekeeper → DLP**.
 - The built-in `default` Gatekeeper profile of existing installations still only reports what its DLP policy finds. New installations do what the policy says. To change it, set its DLP mode to **As the DLP policy says**.

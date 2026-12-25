@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use gantry_models::SearchResult;
 use gantry_store::search_fields_metadata;
 use serde::Deserialize;
@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::auth::AuthUser;
 use crate::error::ApiResult;
+use crate::request::Query;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 

@@ -1,19 +1,16 @@
 use std::collections::BTreeMap;
 
-use axum::extract::{FromRequest, Multipart, Request, State};
-use axum::http::header::CONTENT_TYPE;
-use axum::Json;
+use axum::extract::{Request, State};
 use gantry_models::{ServiceSelection, Submission, SubmissionParams};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::auth::CallerAuth;
 use crate::error::{ApiError, ApiResult};
+use crate::request::{OtherBody, Upload};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
-const MAX_SUBMIT_PARAMS_BYTES: usize = 64 * 1024;
-const MAX_MULTIPART_FILES: usize = 64;
 const MAX_INITIAL_DATA_BYTES: usize = 16 * 1024;
 const MAX_INITIAL_DATA_ARRAY_LEN: usize = 32;
 const MAX_INITIAL_DATA_KEYS: usize = 64;
@@ -62,10 +59,15 @@ impl ScalarSpecValue {
     }
 }
 
-/// Strongly typed allowlist patch for caller-supplied submission parameters.
-/// Unknown or forbidden fields are ignored without allocating an untrusted JSON DOM.
+/// What somebody who submits something can choose, and which file is meant if none is sent.
 #[derive(Debug, Default, Deserialize)]
-struct SubmissionParamsPatch {
+struct SubmitSettings {
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default, alias = "file_password")]
+    password: Option<String>,
     #[serde(default)]
     classification: Option<String>,
     #[serde(default)]
@@ -106,42 +108,6 @@ struct SubmissionParamsPatch {
     filetype_override: Option<String>,
     #[serde(default)]
     initial_data: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonSubmitRequest {
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default, alias = "filename")]
-    name: Option<String>,
-    #[serde(default)]
-    params: Option<SubmissionParamsPatch>,
-}
-
-async fn read_bounded_multipart_text(
-    mut field: axum::extract::multipart::Field<'_>,
-    max_bytes: usize,
-    label: &str,
-) -> ApiResult<String> {
-    let mut buf = Vec::new();
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("Invalid {label} field: {e}")))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "Multipart '{label}' field exceeds maximum allowed size ({max_bytes} bytes)"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    String::from_utf8(buf)
-        .map_err(|e| ApiError::BadRequest(format!("Invalid UTF-8 in '{label}' field: {e}")))
 }
 
 fn validate_initial_data_node(val: &Value, depth: usize, nodes: &mut usize) -> ApiResult<()> {
@@ -238,11 +204,11 @@ fn validate_service_selection(mut sel: ServiceSelection) -> ApiResult<ServiceSel
     Ok(sel)
 }
 
-/// Merge a strongly typed `SubmissionParamsPatch` onto defaults seeded from the user's profile.
+/// What was chosen, on top of the settings of the user.
 fn merge_submission_params(
     state: &AppState,
     caller: &CallerAuth,
-    patch: Option<SubmissionParamsPatch>,
+    p: SubmitSettings,
 ) -> ApiResult<SubmissionParams> {
     let user = &caller.user;
     let is_effective_admin = caller.is_effective_admin();
@@ -260,124 +226,121 @@ fn merge_submission_params(
         ..SubmissionParams::default()
     };
 
-    if let Some(p) = patch {
-        if let Some(c) = p.classification {
-            base.classification = c;
+    if let Some(c) = p.classification {
+        base.classification = c;
+    }
+    if let Some(d) = p.description {
+        if d.len() > MAX_DESCRIPTION_BYTES {
+            return Err(ApiError::BadRequest(format!(
+                "params.description exceeds maximum length ({MAX_DESCRIPTION_BYTES} bytes)"
+            )));
         }
-        if let Some(d) = p.description {
-            if d.len() > MAX_DESCRIPTION_BYTES {
-                return Err(ApiError::BadRequest(format!(
-                    "params.description exceeds maximum length ({MAX_DESCRIPTION_BYTES} bytes)"
-                )));
+        base.description = d;
+    }
+    if let Some(v) = p.deep_scan {
+        base.deep_scan = v;
+    }
+    if let Some(v) = p.ignore_cache {
+        base.ignore_cache = v;
+    }
+    if let Some(v) = p.ignore_filtering {
+        base.ignore_filtering = v;
+    }
+    if let Some(v) = p.ignore_recursion_prevention {
+        base.ignore_recursion_prevention = v;
+    }
+    if let Some(v) = p.generate_alert {
+        base.generate_alert = v;
+    }
+    if let Some(v) = p.malicious {
+        base.malicious = v;
+    }
+    if let Some(v) = p.max_extracted {
+        base.max_extracted = v;
+    }
+    if let Some(v) = p.max_supplementary {
+        base.max_supplementary = v;
+    }
+    if let Some(v) = p.max_depth {
+        base.max_depth = v;
+    }
+    if let Some(v) = p.priority {
+        base.priority = v;
+    }
+    if let Some(v) = p.ttl {
+        base.ttl = v;
+    }
+    if let Some(sel) = p.services {
+        base.services = validate_service_selection(sel)?;
+    }
+    if let Some(ft) = p.filetype_override {
+        let trimmed = ft.trim();
+        if trimmed.len() > 128 {
+            return Err(ApiError::BadRequest(
+                "params.filetype_override exceeds maximum length (128 bytes)".to_string(),
+            ));
+        }
+        base.filetype_override = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(raw_init) = p.initial_data {
+        let validated = validate_initial_data(raw_init)?;
+        base.initial_data = if validated.is_empty() {
+            None
+        } else {
+            Some(validated)
+        };
+    }
+
+    // Privileged submission fields are restricted to effective administrators (F-0f31e94f1d,
+    // F-5121f026af, X-461bf9dc8e).
+    if is_effective_admin {
+        if let Some(v) = p.ignore_size {
+            base.ignore_size = v;
+        }
+        if let Some(st) = p.submission_type {
+            let trimmed = st.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 64 {
+                base.submission_type = trimmed.to_string();
             }
-            base.description = d;
         }
-        if let Some(v) = p.deep_scan {
-            base.deep_scan = v;
-        }
-        if let Some(v) = p.ignore_cache {
-            base.ignore_cache = v;
-        }
-        if let Some(v) = p.ignore_filtering {
-            base.ignore_filtering = v;
-        }
-        if let Some(v) = p.ignore_recursion_prevention {
-            base.ignore_recursion_prevention = v;
-        }
-        if let Some(v) = p.generate_alert {
-            base.generate_alert = v;
-        }
-        if let Some(v) = p.malicious {
-            base.malicious = v;
-        }
-        if let Some(v) = p.max_extracted {
-            base.max_extracted = v;
-        }
-        if let Some(v) = p.max_supplementary {
-            base.max_supplementary = v;
-        }
-        if let Some(v) = p.max_depth {
-            base.max_depth = v;
-        }
-        if let Some(v) = p.priority {
-            base.priority = v;
-        }
-        if let Some(v) = p.ttl {
-            base.ttl = v;
-        }
-        if let Some(sel) = p.services {
-            base.services = validate_service_selection(sel)?;
-        }
-        if let Some(ft) = p.filetype_override {
-            let trimmed = ft.trim();
-            if trimmed.len() > 128 {
+        if let Some(groups) = p.groups {
+            if groups.len() > 64 || groups.iter().any(|g| g.len() > 128) {
                 return Err(ApiError::BadRequest(
-                    "params.filetype_override exceeds maximum length (128 bytes)".to_string(),
+                    "params.groups exceeds maximum count or entry length".to_string(),
                 ));
             }
-            base.filetype_override = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
+            base.groups = groups;
         }
-        if let Some(raw_init) = p.initial_data {
-            let validated = validate_initial_data(raw_init)?;
-            base.initial_data = if validated.is_empty() {
-                None
-            } else {
-                Some(validated)
-            };
-        }
-
-        // Privileged submission fields are restricted to effective administrators (F-0f31e94f1d,
-        // F-5121f026af, X-461bf9dc8e).
-        if is_effective_admin {
-            if let Some(v) = p.ignore_size {
-                base.ignore_size = v;
-            }
-            if let Some(st) = p.submission_type {
-                let trimmed = st.trim();
-                if !trimmed.is_empty() && trimmed.len() <= 64 {
-                    base.submission_type = trimmed.to_string();
-                }
-            }
-            if let Some(groups) = p.groups {
-                if groups.len() > 64 || groups.iter().any(|g| g.len() > 128) {
-                    return Err(ApiError::BadRequest(
-                        "params.groups exceeds maximum count or entry length".to_string(),
-                    ));
-                }
-                base.groups = groups;
-            }
-            if let Some(spec_map) = p.service_spec {
-                if spec_map.len() > MAX_SERVICE_SPEC_SERVICES {
-                    return Err(ApiError::BadRequest(format!(
+        if let Some(spec_map) = p.service_spec {
+            if spec_map.len() > MAX_SERVICE_SPEC_SERVICES {
+                return Err(ApiError::BadRequest(format!(
                         "params.service_spec exceeds maximum service count ({MAX_SERVICE_SPEC_SERVICES})"
                     )));
+            }
+            let mut converted: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+            for (svc, kvs) in spec_map {
+                if svc.len() > 128 || kvs.len() > MAX_SERVICE_SPEC_KEYS {
+                    return Err(ApiError::BadRequest(
+                        "params.service_spec service name or key count exceeds limit".to_string(),
+                    ));
                 }
-                let mut converted: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
-                for (svc, kvs) in spec_map {
-                    if svc.len() > 128 || kvs.len() > MAX_SERVICE_SPEC_KEYS {
+                let mut inner = BTreeMap::new();
+                for (k, v) in kvs {
+                    if k.len() > 128 {
                         return Err(ApiError::BadRequest(
-                            "params.service_spec service name or key count exceeds limit"
+                            "params.service_spec key exceeds maximum length (128 bytes)"
                                 .to_string(),
                         ));
                     }
-                    let mut inner = BTreeMap::new();
-                    for (k, v) in kvs {
-                        if k.len() > 128 {
-                            return Err(ApiError::BadRequest(
-                                "params.service_spec key exceeds maximum length (128 bytes)"
-                                    .to_string(),
-                            ));
-                        }
-                        inner.insert(k, v.into_json_value()?);
-                    }
-                    converted.insert(svc, inner);
+                    inner.insert(k, v.into_json_value()?);
                 }
-                base.service_spec = converted;
+                converted.insert(svc, inner);
             }
+            base.service_spec = converted;
         }
     }
 
@@ -402,177 +365,79 @@ fn merge_submission_params(
     Ok(base)
 }
 
-/// `POST /api/v4/submit`
-///
-/// Accepts BOTH:
-/// - `multipart/form-data`: one or more `bin` / `file` parts + optional `json` / `params` part
-/// - `application/json`: `{ sha256 | url | content, name?, params? }`
+/// `POST /api/v4/submit`: files, text, a file that Gantry has already (`sha256`), or a `url`, as a
+/// form or as JSON.
 pub async fn submit(
     State(state): State<AppState>,
     caller: CallerAuth,
     req: Request,
 ) -> ApiResult<ApiJson<Submission>> {
-    let content_type = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let header_password = super::file_password_header(req.headers())?;
+    let Upload {
+        mut settings,
+        name,
+        mut files,
+    } = Upload::<SubmitSettings>::read(req, &state, OtherBody::Json).await?;
+    let password = match header_password {
+        Some(password) => Some(password),
+        None => super::file_password(settings.password.take().as_deref().unwrap_or_default())?,
+    };
+    let (sha256, url) = (settings.sha256.take(), settings.url.take());
+    let mut params = merge_submission_params(&state, &caller, settings)?;
+    params.file_passwords.extend(password);
+    let username = &caller.user.username;
 
-    let mut file_password = super::file_password_header(req.headers())?;
-
-    if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid multipart payload: {e}")))?;
-
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut params_patch: Option<SubmissionParamsPatch> = None;
-
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let file_name = field.file_name().map(str::to_string);
-
-            if field_name == "json" || field_name == "params" {
-                let text = read_bounded_multipart_text(field, MAX_SUBMIT_PARAMS_BYTES, &field_name)
-                    .await?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    params_patch = Some(serde_json::from_str::<SubmissionParamsPatch>(trimmed)?);
-                }
-            } else if field_name == "password" || field_name == "file_password" {
-                if file_password.is_none() {
-                    let text = read_bounded_multipart_text(field, 512, &field_name).await?;
-                    file_password = super::file_password(&text)?;
-                }
-            } else if field_name == "bin" || field_name == "file" || file_name.is_some() {
-                if files.len() >= MAX_MULTIPART_FILES {
-                    return Err(ApiError::BadRequest(format!(
-                        "Multipart submission exceeds maximum root file count ({MAX_MULTIPART_FILES})"
-                    )));
-                }
-                let fname = file_name
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("upload-{}.bin", files.len() + 1));
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::unreadable("file bytes", e))?;
-                files.push((fname, data.to_vec()));
+    let submission = match (sha256, url, files.len()) {
+        (None, None, 1..) => {
+            if let Some(name) = name {
+                let [file] = files.as_mut_slice() else {
+                    return Err(ApiError::BadRequest(
+                        "`name` is for one file, and there are several in this request."
+                            .to_string(),
+                    ));
+                };
+                file.name = Some(name);
             }
+            let files = files
+                .into_iter()
+                .enumerate()
+                .map(|(i, file)| {
+                    let name = file.name.unwrap_or_else(|| format!("upload-{}.bin", i + 1));
+                    (name, file.bytes)
+                })
+                .collect();
+            state.engine.submit_files(files, params, username).await?
         }
-
-        if files.is_empty() {
-            return Err(ApiError::BadRequest(
-                "Multipart submission must include at least one file (`bin` or `file` part)"
-                    .to_string(),
-            ));
+        (Some(sha256), None, 0) => {
+            if let (Some(name), true) = (name, params.description.trim().is_empty()) {
+                params.description = format!("Inspection of {name} ({sha256})");
+            }
+            state.engine.submit_hash(&sha256, params, username).await?
         }
-
-        let mut params = merge_submission_params(&state, &caller, params_patch)?;
-        if let Some(pw) = file_password {
-            params.file_passwords.push(pw);
-        }
-        let sub = state
-            .engine
-            .submit_files(files, params, &caller.user.username)
-            .await?;
-        return ok(sub);
-    }
-
-    // JSON payload path
-    let Json(payload) = Json::<JsonSubmitRequest>::from_request(req, &state)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("Invalid JSON submission request: {e}")))?;
-
-    let mut params = merge_submission_params(&state, &caller, payload.params)?;
-    if let Some(pw) = file_password {
-        params.file_passwords.push(pw);
-    }
-
-    if let Some(sha) = payload
-        .sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(name) = payload
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        (None, Some(url), 0) => {
             if params.description.trim().is_empty() {
-                params.description = format!("Inspection of {name} ({sha})");
+                params.description = format!("Inspection of URL: {url}");
             }
+            // The address is examined as a shortcut file. Gantry does not open it, because it could
+            // lead to a server in its own network.
+            let url: String = url.chars().filter(|c| !c.is_control()).collect();
+            let shortcut = format!("[InternetShortcut]\nURL={url}\n");
+            let name = name.unwrap_or_else(|| "url-target.url".to_string());
+            state
+                .engine
+                .submit_bytes(shortcut.into_bytes(), name, params, username)
+                .await?
         }
-        let sub = state
-            .engine
-            .submit_hash(sha, params, &caller.user.username)
-            .await?;
-        return ok(sub);
-    }
-
-    if let Some(content) = payload.content {
-        let filename = payload
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("snippet.txt")
-            .to_string();
-        let sub = state
-            .engine
-            .submit_bytes(
-                content.into_bytes(),
-                filename,
-                params,
-                &caller.user.username,
-            )
-            .await?;
-        return ok(sub);
-    }
-
-    if let Some(url) = payload
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let filename = payload
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("url-target.url")
-            .to_string();
-        if params.description.trim().is_empty() {
-            params.description = format!("Inspection of URL: {url}");
+        (None, None, 0) => return Err(ApiError::BadRequest(
+            "There is nothing to submit. Send files as the parts `bin` or `file` of a form, or \
+                 `content`, `sha256`, or `url`."
+                .to_string(),
+        )),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "Send either files, a `sha256`, or a `url`.".to_string(),
+            ))
         }
-        // Package URL into a safe `.url` / text indicator artifact for static analysis
-        // without issuing outbound SSRF fetches from the server process.
-        let clean_url: String = url
-            .chars()
-            .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
-            .collect();
-        let artifact = format!("[InternetShortcut]\nURL={clean_url}\n");
-        let sub = state
-            .engine
-            .submit_bytes(
-                artifact.into_bytes(),
-                filename,
-                params,
-                &caller.user.username,
-            )
-            .await?;
-        return ok(sub);
-    }
-
-    Err(ApiError::BadRequest(
-        "JSON submission must specify one of `sha256`, `url`, or `content`".to_string(),
-    ))
+    };
+    ok(submission)
 }

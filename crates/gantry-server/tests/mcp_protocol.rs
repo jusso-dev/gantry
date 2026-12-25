@@ -110,3 +110,34 @@ async fn people_are_offered_the_tools_that_they_may_use() {
         assert_eq!(hint("triage_alert", "destructiveHint"), Some(json!(true)));
     }
 }
+
+#[tokio::test]
+async fn an_argument_that_a_tool_does_not_have_is_an_error() {
+    let server = Server::new();
+    let who = server.person("boss", true);
+    for (tool, arguments, named) in [
+        (
+            "submit_content",
+            json!({ "content": "a", "clasification": "TLP:RED" }),
+            "`clasification`",
+        ),
+        ("search_submissions", json!({ "rows": "5" }), "`rows`"),
+        ("list_services", json!({ "all": true }), "`all`"),
+        ("list_services", json!([]), "`arguments`"),
+    ] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        let (_, reply) = ask(&server, &who, None, &call.to_string()).await;
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(named), "{text}");
+    }
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "search_submissions", "arguments": { "rows": 5, "sort": null } },
+    });
+    let (_, reply) = ask(&server, &who, None, &call.to_string()).await;
+    assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+}

@@ -3,7 +3,6 @@ use axum::http::header::{CACHE_CONTROL, COOKIE, PRAGMA, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use chrono::Utc;
 use gantry_models::ApiKeyRecord;
 use gantry_store::{hash_api_key, verify_password};
@@ -14,6 +13,7 @@ use serde_json::{json, Value};
 use crate::auth::{extract_session_cookie, CallerAuth, SESSION_COOKIE_NAME};
 use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ApiResult};
+use crate::request::Json;
 use crate::response::{ok, ApiJson};
 use crate::routes::system::{build_classification_payload, build_system_config};
 use crate::routes::transfers::caller_can_approve;
@@ -214,7 +214,7 @@ pub async fn login(
                     json!({ "mfa_required": true }),
                     "Multi-factor authentication required: enter a 6-digit TOTP code or recovery code",
                 );
-                let mut resp = (StatusCode::UNAUTHORIZED, Json(envelope)).into_response();
+                let mut resp = (StatusCode::UNAUTHORIZED, axum::Json(envelope)).into_response();
                 attach_no_store_headers(&mut resp);
                 return Ok(resp);
             }

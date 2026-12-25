@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
-use axum::extract::{Path, Query, State};
-use axum::Json;
+use axum::extract::{Path, State};
 use chrono::Utc;
 use gantry_models::{Alert, AlertEvent, AlertPriority, AlertStatus, LiveEvent, SearchResult};
 use gantry_store::AlertStatistics;
@@ -10,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 

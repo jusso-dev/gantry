@@ -3,12 +3,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use gantry_core::{
     CoreError, MdeIndicatorAction, SinkConfig, SinkKind, SinkStatus, SyslogProtocol,
 };
@@ -21,6 +20,7 @@ use serde_json::{json, Value};
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::icap::IcapStatus;
+use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::routes::transfers::caller_can_audit;
 use crate::smtp_gateway::SmtpGatewayStatus;
@@ -136,8 +136,8 @@ fn validate_mde_token_url_for_env_secret(token_url: &str) -> ApiResult<()> {
 }
 
 /// `GET /healthz` (unauthenticated liveness probe)
-pub async fn healthz() -> Json<Value> {
-    Json(json!({
+pub async fn healthz() -> axum::Json<Value> {
+    axum::Json(json!({
         "status": "ok",
         "version": API_SERVER_VERSION,
     }))
@@ -155,7 +155,7 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     if db_ok && fs_ok {
         (
             StatusCode::OK,
-            Json(json!({
+            axum::Json(json!({
                 "status": "ready",
                 "version": API_SERVER_VERSION,
                 "datastore": "ok",
@@ -166,7 +166,7 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
+            axum::Json(json!({
                 "status": "not_ready",
                 "version": API_SERVER_VERSION,
                 "datastore": if db_ok { "ok" } else { "error" },

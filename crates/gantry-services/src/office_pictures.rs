@@ -165,23 +165,25 @@ pub(crate) fn workbook_pictures(stream: &[u8]) -> Pictures {
 }
 
 /// Every drawing in an RTF document, and every picture if those can be read.
-pub(crate) fn rtf_pictures(text: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn rtf_pictures(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     const WORD: &[u8] = b"\\pict";
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(next) = text[at..].windows(WORD.len()).position(|w| w == WORD) {
         at += next + WORD.len();
         if !text.get(at).is_some_and(u8::is_ascii_alphabetic) {
-            let (picture, len) = rtf_picture(&text[at..]);
+            let (picture, len) = rtf_picture(&text[at..])?;
             found.extend(picture);
             at += len;
         }
     }
-    found
+    Ok(found)
 }
 
-/// The picture in what follows `\pict`, and how much of the text it takes up.
-fn rtf_picture(text: &[u8]) -> (Option<Vec<u8>>, usize) {
+/// The picture in what follows `\pict`, and how much of the text it takes up. It is an error if there
+/// is anything among the hexadecimal digits that does not belong there: some programs skip it, and
+/// others stop, so nobody can say what they show.
+fn rtf_picture(text: &[u8]) -> Result<(Option<Vec<u8>>, usize), String> {
     #[derive(Clone, Copy)]
     enum Kind {
         File,
@@ -240,6 +242,8 @@ fn rtf_picture(text: &[u8]) -> (Option<Vec<u8>>, usize) {
                         Some(high) => data.push(high << 4 | digit as u8),
                         None => half = Some(digit as u8),
                     }
+                } else if !byte.is_ascii_whitespace() && byte != 0 {
+                    return Err("a picture could not be read".to_string());
                 }
             }
             _ => {}
@@ -253,7 +257,7 @@ fn rtf_picture(text: &[u8]) -> (Option<Vec<u8>>, usize) {
         Kind::File => Some(data),
         Kind::Bitmap => bitmap_file(&data),
     };
-    (picture, at.min(text.len()))
+    Ok((picture, at.min(text.len())))
 }
 
 #[cfg(test)]
@@ -329,14 +333,14 @@ mod tests {
         .into_bytes();
         rtf.extend(PICTURE);
         rtf.extend(b"}}");
-        assert_eq!(rtf_pictures(&rtf), [PICTURE, PICTURE]);
+        assert_eq!(rtf_pictures(&rtf).unwrap(), [PICTURE, PICTURE]);
         for odd in [
             r"{\rtf1{\pict",
             r"{\rtf1{\pict\",
             r"{\pict\bin999999999999 a}",
             r"{\pict\bin-1 a}",
         ] {
-            rtf_pictures(odd.as_bytes());
+            let _ = rtf_pictures(odd.as_bytes());
         }
     }
 
@@ -361,7 +365,9 @@ mod tests {
         let expected = [b"a drawing".to_vec(), b"as it is".to_vec()];
         assert_eq!(stored_pictures(&stream.concat()).files, expected);
         let rtf = br"{\rtf1{\pict\emfblip 6162}{\pict\wmetafile8 6364}{\pict\macpict 65}}";
-        assert_eq!(rtf_pictures(rtf), [b"ab", b"cd"]);
+        assert_eq!(rtf_pictures(rtf).unwrap(), [b"ab", b"cd"]);
+        // What comes after this is shifted by half a byte for whoever skips it.
+        assert!(rtf_pictures(br"{\rtf1{\pict\pngblip 61x2063}}").is_err());
     }
 
     #[test]

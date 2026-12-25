@@ -69,22 +69,7 @@ fn has_executable_magic(bytes: &[u8]) -> bool {
 }
 
 fn is_executable_member(file_type: &str, member_path: &str, member_bytes: &[u8]) -> bool {
-    if file_type.starts_with("executable/")
-        || matches!(
-            file_type,
-            "shortcut/windows"
-                | "java/class"
-                | "android/dex"
-                | "code/powershell"
-                | "code/batch"
-                | "code/vbs"
-                | "code/shell"
-                | "code/javascript"
-        )
-    {
-        return true;
-    }
-    if has_executable_magic(member_bytes) {
+    if super::is_program(file_type) || has_executable_magic(member_bytes) {
         return true;
     }
     // Trim trailing dots, spaces, and control characters that Windows silently discards on extraction

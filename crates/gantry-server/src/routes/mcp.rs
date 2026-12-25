@@ -517,6 +517,41 @@ fn enforce_mcp_tool_acl(caller: &CallerAuth, tool_name: &str) -> Result<(), Stri
     }
 }
 
+/// Refuse arguments that the tool does not have, and values of another type. They would be ignored,
+/// and whoever sent a marking under a wrong name would not know that it had no effect.
+fn check_arguments(tool_name: &str, args: &Value) -> Result<(), String> {
+    let tools = mcp_tool_definitions();
+    let Some(tool) = tools.iter().find(|tool| tool["name"] == tool_name) else {
+        return Ok(());
+    };
+    let known = &tool["inputSchema"]["properties"];
+    let args = args.as_object().ok_or("`arguments` has to be an object")?;
+    for (name, value) in args.iter().filter(|(_, value)| !value.is_null()) {
+        let Some(argument) = known.get(name) else {
+            let names: Vec<_> = known
+                .as_object()
+                .into_iter()
+                .flat_map(|k| k.keys())
+                .collect();
+            return Err(format!(
+                "`{tool_name}` has no argument called `{name}`. It has: {names:?}"
+            ));
+        };
+        let fits = match argument["type"].as_str() {
+            Some("string") => value.is_string(),
+            Some("integer") => value.is_u64(),
+            Some("boolean") => value.is_boolean(),
+            Some("array") => value.is_array(),
+            _ => true,
+        };
+        if !fits {
+            let kind = argument["type"].as_str().unwrap_or_default();
+            return Err(format!("`{name}` has to be of the type {kind}"));
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_tool(
     state: &AppState,
     caller: &CallerAuth,
@@ -524,6 +559,7 @@ async fn dispatch_tool(
     args: Value,
 ) -> Result<Value, String> {
     enforce_mcp_tool_acl(caller, tool_name)?;
+    check_arguments(tool_name, &args)?;
     let user = &caller.user;
 
     match tool_name {
@@ -834,10 +870,7 @@ async fn dispatch_tool(
                 .get("sha256")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing required argument 'sha256'".to_string())?;
-            let filename = args
-                .get("filename")
-                .or_else(|| args.get("name"))
-                .and_then(Value::as_str);
+            let filename = args.get("filename").and_then(Value::as_str);
             let report = crate::routes::file::run_file_cdr(state, user, sha, filename)
                 .await
                 .map_err(|e| match e {
@@ -875,7 +908,6 @@ async fn dispatch_tool(
                 .to_ascii_lowercase();
             let filename_hint = args
                 .get("filename")
-                .or_else(|| args.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

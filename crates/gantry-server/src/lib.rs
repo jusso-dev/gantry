@@ -16,6 +16,7 @@ mod icap_names;
 mod icap_text;
 pub mod master_key;
 mod policies;
+mod request;
 pub mod response;
 pub mod routes;
 mod scanners;

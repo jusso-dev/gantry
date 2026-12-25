@@ -41,6 +41,9 @@ bytes = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_ignored = { workspace = true }
+serde_path_to_error = { workspace = true }
+url = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 clap = { workspace = true }

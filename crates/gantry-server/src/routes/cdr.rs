@@ -1,11 +1,10 @@
-use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::Engine as _;
 use chrono::Utc;
 use gantry_models::{
@@ -19,6 +18,7 @@ use serde_json::{json, Value};
 use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
+use crate::request::{check_size, read_json, Json, OtherBody, Upload};
 use crate::response::{ok, save_as, ApiJson};
 use crate::state::AppState;
 
@@ -588,18 +588,14 @@ pub async fn reset_policy(
     ok(policy_to_json(&preset))
 }
 
-#[derive(Debug, Deserialize, Default)]
-pub struct ProtectQuery {
-    #[serde(default)]
-    pub policy: Option<String>,
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-fn non_empty(opt: Option<String>) -> Option<String> {
-    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ProtectSettings {
+    policy: Option<String>,
+    policy_json: Option<String>,
+    format: Option<String>,
+    #[serde(alias = "file_password")]
+    password: Option<String>,
 }
 
 fn inject_cdr_headers(headers: &mut axum::http::HeaderMap, report: &CdrAnalysisReport) {
@@ -639,8 +635,7 @@ fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
         )));
     }
     if trimmed.starts_with('{') {
-        return serde_json::from_str::<CdrPolicyInput>(trimmed)
-            .map_err(|e| ApiError::BadRequest(format!("Invalid dynamic CDR policy JSON: {e}")));
+        return read_json(trimmed.as_bytes());
     }
     // Also tolerate base64-encoded JSON in `X-Gantry-Policy-Json` headers.
     let decoded = base64::engine::general_purpose::STANDARD
@@ -655,8 +650,7 @@ fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
             "Decoded dynamic CDR policy JSON exceeds maximum size ({MAX_DYNAMIC_POLICY_BYTES} bytes)"
         )));
     }
-    serde_json::from_slice::<CdrPolicyInput>(&decoded)
-        .map_err(|e| ApiError::BadRequest(format!("Invalid decoded dynamic CDR policy JSON: {e}")))
+    read_json(&decoded)
 }
 
 fn attach_binary_cdr_security_headers(headers: &mut axum::http::HeaderMap) {
@@ -686,26 +680,9 @@ fn attach_binary_cdr_security_headers(headers: &mut axum::http::HeaderMap) {
 pub async fn protect(
     State(state): State<AppState>,
     caller: CallerAuth,
-    Query(query): Query<ProtectQuery>,
     req: Request,
 ) -> ApiResult<Response> {
-    let content_type = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let header_filename = req
-        .headers()
-        .get("x-filename")
-        .or_else(|| req.headers().get("x-file-name"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let mut dynamic_policy_raw = req
+    let header_policy = req
         .headers()
         .get("x-gantry-policy-json")
         .and_then(|v| v.to_str().ok())
@@ -713,82 +690,23 @@ pub async fn protect(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let mut file_password = super::file_password_header(req.headers())?;
-
-    let mut policy_name = non_empty(query.policy);
-    let mut format = non_empty(query.format);
-    let mut filename = non_empty(query.name).or(header_filename);
-
-    let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("Invalid multipart CDR payload: {e}")))?;
-
-        let mut uploaded: Option<(Option<String>, Vec<u8>)> = None;
-
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::unreadable("multipart field", e))?
-        {
-            let field_name = field.name().unwrap_or("").to_string();
-            let part_filename = field.file_name().map(str::to_string);
-
-            if field_name == "bin" || field_name == "file" || part_filename.is_some() {
-                if uploaded.is_none() {
-                    let data = field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
-                    uploaded = Some((part_filename, data.to_vec()));
-                }
-            } else {
-                let text = field.text().await.unwrap_or_default();
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match field_name.as_str() {
-                    "policy" if policy_name.is_none() => policy_name = Some(trimmed.to_string()),
-                    "policy_json" if dynamic_policy_raw.is_none() => {
-                        dynamic_policy_raw = Some(trimmed.to_string());
-                    }
-                    "format" if format.is_none() => format = Some(trimmed.to_string()),
-                    "name" if filename.is_none() => filename = Some(trimmed.to_string()),
-                    "password" | "file_password" if file_password.is_none() => {
-                        file_password = super::file_password(trimmed)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Some((part_name, data)) = uploaded else {
-            return Err(ApiError::BadRequest(
-                "Multipart CDR protect request requires a `bin` or `file` part".to_string(),
-            ));
-        };
-        if filename.is_none() {
-            filename = non_empty(part_name);
-        }
-        data
-    } else {
-        let raw = Bytes::from_request(req, &state)
-            .await
-            .map_err(|e| ApiError::unreadable("CDR request body", e))?;
-        raw.to_vec()
+    let header_password = super::file_password_header(req.headers())?;
+    // A JSON body is a JSON file here.
+    let (settings, file) = Upload::<ProtectSettings>::read(req, &state, OtherBody::File)
+        .await?
+        .one_file()?;
+    let bytes = file.bytes;
+    check_size(&state, &bytes)?;
+    let filename = file.name;
+    let file_password = match header_password {
+        Some(password) => Some(password),
+        None => super::file_password(settings.password.as_deref().unwrap_or_default())?,
     };
 
-    if bytes.is_empty() {
-        return Err(ApiError::BadRequest(
-            "CDR protect payload cannot be empty".to_string(),
-        ));
-    }
-
-    let normalized_policy_name = policy_name.map(|s| s.to_ascii_lowercase());
+    let normalized_policy_name = settings.policy.map(|s| s.to_ascii_lowercase());
 
     let (mut policy, applied_source): (CdrPolicy, &'static str) =
-        if let Some(raw_dyn) = dynamic_policy_raw {
+        if let Some(raw_dyn) = header_policy.or(settings.policy_json) {
             let dyn_input = parse_dynamic_policy_json(&raw_dyn)?;
             let base = if let Some(ref base_name) = normalized_policy_name {
                 state.db().get_cdr_policy(base_name)?.ok_or_else(|| {
@@ -850,7 +768,8 @@ pub async fn protect(
             (CdrPolicy::preset_default(), "fallback")
         };
 
-    let resolved_format = format
+    let resolved_format = settings
+        .format
         .unwrap_or_else(|| "json".to_string())
         .to_ascii_lowercase();
     if !matches!(resolved_format.as_str(), "json" | "xml" | "binary") {
@@ -924,7 +843,8 @@ pub async fn protect(
                     payload,
                     message,
                 );
-                let mut resp = (StatusCode::UNPROCESSABLE_ENTITY, Json(envelope)).into_response();
+                let mut resp =
+                    (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(envelope)).into_response();
                 inject_cdr_headers(resp.headers_mut(), &report);
                 attach_binary_cdr_security_headers(resp.headers_mut());
                 return Ok(resp);

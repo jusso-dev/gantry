@@ -363,7 +363,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 '`File password (optional)`',
                 'Password input, empty',
-                'Trimmed and sent as the multipart field `password` only if non-empty. Used only in memory to unlock PDF, ZIP or 7z files. Passwords over 256 characters are ignored without an error.',
+                'Trimmed and sent as the multipart field `password` only if non-empty. Used only in memory to unlock PDF, ZIP or 7z files. One over 256 bytes is refused.',
               ],
             },
             {

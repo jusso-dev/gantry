@@ -89,7 +89,7 @@ async function provisionAssuranceUsersAndPolicies(
       require_human_approval_high_to_low: true,
       require_cdr_before_release: true,
       require_dlp_clean: true,
-      min_approvals: 1,
+      required_approvals: 1,
       max_target_classification: topClearance,
     },
   });

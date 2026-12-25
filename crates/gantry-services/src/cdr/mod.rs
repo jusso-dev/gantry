@@ -1041,21 +1041,30 @@ pub(crate) fn protect_bytes_with_budget(
         && out
             .as_deref()
             .is_some_and(|out| pdf::find_pdf_header(out).is_some());
-    if !released || (!became_pdf && suits(filename) && suits(&report.sanitized_filename)) {
+    // Characters that a reader does not see can hide a script from the checks before cleaning.
+    let is_script = |bytes: &[u8]| {
+        is_program(&gantry_identify::identify_bytes_with_name(bytes, Some(filename)).file_type)
+    };
+    let became_program = report.engine == "text-cdr"
+        && report.outcome == CdrOutcome::Sanitised
+        && out.as_deref().is_some_and(is_script)
+        && !is_script(bytes);
+    let why = if !released {
         return (report, out);
-    }
-    if became_pdf {
-        return reject_polyglot(
-            bytes,
-            file_type,
-            filename,
-            &sanitize_filename_component(filename),
-            &report.original_sha256,
-            policy,
-            started,
-            "Rejected cross-format polyglot: the cleaned content could also be read as a PDF",
-        );
-    }
+    } else if became_pdf {
+        "Rejected cross-format polyglot: the cleaned content could also be read as a PDF"
+            .to_string()
+    } else if became_program {
+        "Rejected hidden script: without its invisible characters, this text is a script"
+            .to_string()
+    } else if !suits(filename) || !suits(&report.sanitized_filename) {
+        format!(
+            "Rejected mismatched file name: the content was cleaned by {}, but a file with this name opens as something else",
+            report.engine
+        )
+    } else {
+        return (report, out);
+    };
     reject_polyglot(
         bytes,
         file_type,
@@ -1064,11 +1073,24 @@ pub(crate) fn protect_bytes_with_budget(
         &report.original_sha256,
         policy,
         started,
-        &format!(
-            "Rejected mismatched file name: the content was cleaned by {}, but a file with this name opens as something else",
-            report.engine
-        ),
+        &why,
     )
+}
+
+/// Whether files of this type run when they are opened.
+fn is_program(file_type: &str) -> bool {
+    file_type.starts_with("executable/")
+        || matches!(
+            file_type,
+            "shortcut/windows"
+                | "java/class"
+                | "android/dex"
+                | "code/powershell"
+                | "code/batch"
+                | "code/vbs"
+                | "code/shell"
+                | "code/javascript"
+        )
 }
 
 /// The report on a text file whose text was converted to UTF-8 before it was cleaned.
