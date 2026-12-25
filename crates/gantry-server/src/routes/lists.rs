@@ -95,7 +95,7 @@ fn resolve_entry_fields(
         }
     });
 
-    let hashes = input.hashes.unwrap_or_default();
+    let hashes = checked_hashes(input.hashes.unwrap_or_default())?;
     let tag = input.tag;
     let signature = input.signature;
 
@@ -244,6 +244,30 @@ fn resolve_entry_fields(
         expiry_ts: input.expiry_ts,
         sources,
     })
+}
+
+/// Hashes without spaces around them, in lower case. One that cannot be right is refused, because
+/// it would never match anything, and nobody would notice.
+fn checked_hashes(mut hashes: ListHashes) -> ApiResult<ListHashes> {
+    for (name, hash, digits) in [
+        ("sha256", &mut hashes.sha256, 64),
+        ("sha1", &mut hashes.sha1, 40),
+        ("md5", &mut hashes.md5, 32),
+    ] {
+        let Some(value) = hash.take().map(|h| h.trim().to_ascii_lowercase()) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        if value.len() != digits || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::BadRequest(format!(
+                "This is not a {name} hash: it must have {digits} hexadecimal digits"
+            )));
+        }
+        *hash = Some(value);
+    }
+    Ok(hashes)
 }
 
 fn elevate_merged_classification(

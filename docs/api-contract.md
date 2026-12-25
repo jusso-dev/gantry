@@ -1,6 +1,6 @@
 # Gantry Unified API & WebSocket Contract
 
-> **This page is a summary, not the complete contract.** It covers the most-used endpoints only. The router has 168 method and path pairs; many (Gatekeeper, DLP, SBOM, feeds, TIP/STIX, transfers, shares, MFA, SSO, audit, sink dead-letter queues and more) are not listed here. For every endpoint, its exact auth requirement, parameters and responses, see the **[API Reference](reference/API_REFERENCE.md)**. Where this page and the API Reference differ, the API Reference is correct.
+> **This page is a summary, not the complete contract.** It covers the most-used endpoints only. The router has 169 method and path pairs; many (Gatekeeper, DLP, SBOM, feeds, TIP/STIX, transfers, shares, MFA, SSO, audit, sink dead-letter queues and more) are not listed here. For every endpoint, its exact auth requirement, parameters and responses, see the **[API Reference](reference/API_REFERENCE.md)**. Where this page and the API Reference differ, the API Reference is correct.
 
 All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving raw binary downloads):
 
@@ -45,7 +45,7 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 - `GET  /api/v4/submission/tree/{sid}/` -> `{ tree: FileTreeNode[], classification, filtered, partial, supplementary }`
 - `GET  /api/v4/submission/summary/{sid}/` -> `SubmissionSummary`
 - `POST /api/v4/submission/{sid}/resubmit/` -> creates new `Submission` for same root file(s)
-- `DELETE /api/v4/submission/{sid}/` *(owner or Admin)* -> `{ success: true }`
+- `DELETE /api/v4/submission/{sid}/` *(owner or Admin)* -> deletes it with its results and files -> `{ success: true, files_deleted, files_kept }`
 
 ### Files & Results
 - `GET  /api/v4/file/info/{sha256}/` -> `File`
@@ -133,6 +133,7 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 - `GET  /api/v4/openapi.json` *(unauthenticated)* -> OpenAPI 3.1.0 specification (95 paths, 112 operations; it does not cover every router path)
 - `GET  /api/v4/system/status/` -> `{ status, version, uptime_secs, metrics, services_summary, queue_depth, storage_bytes, counts }`
 - `GET  /api/v4/system/icap/` -> live RFC 3507 ICAP gateway status and counters
+- `GET  /api/v4/system/smtp/` -> mail gateway status and counters
 - `GET  /api/v4/system/classification/` -> `ClassificationDefinition`
 - `GET  /api/v4/help/configuration/` -> system configuration & UI constants
 

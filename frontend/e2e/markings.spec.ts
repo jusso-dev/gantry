@@ -28,7 +28,8 @@ test('every page offers the markings of this deployment', async ({ page }) => {
   await page.goto('/submit');
   const onSubmit = page.locator('select').filter({ hasText: names[0] });
   await expect(onSubmit.locator('option')).toHaveText(names);
-  await expect(onSubmit).toHaveValue(definition.unrestricted);
+  // A marking that somebody forgets to choose must not make their file visible to everybody.
+  await expect(onSubmit).toHaveValue(whoami.api_response.settings.classification);
 
   await page.goto('/admin/users');
   await page.getByRole('button', { name: 'Create user' }).first().click();

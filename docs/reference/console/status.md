@@ -77,6 +77,10 @@ Header **Microsoft Defender for Endpoint (MDE)**, description `On-prem mdatp/MpC
 
 Header **Collection inventory** with `{n} collections`. One tile per key in `counts`, in server order: `submissions`, `files`, `results`, `errors`, `alerts`, `workflows`, `services`, `heuristics`, `signatures`, `badlist`, `safelist`, `users`, `sessions`, `ontologies` (`crates/gantry-store/src/datastore.rs:88-103`). Empty state: `No collection metrics reported yet.`
 
+### Mail gateway
+
+Only shown if the gateway runs (`--smtp-bind`). Its address and mail server, and since the last start: **Delivered unchanged**, **Delivered, something removed**, **Held**, and **Errors**.
+
 ### SIEM / Sentinel output sinks
 
 Header **SIEM / Sentinel output sinks**, description `Forward verdicts and alerts to Sentinel, Syslog, Elastic, or webhooks.` Right side: **Add sink** (administrators) or `Read-only · Admin required to manage sinks`.
@@ -349,6 +353,7 @@ Toasts dismiss automatically after 4.5 seconds; at most five are visible.
 
 - `GET /api/v4/system/status/` — runtime status; reduced fields for non-admins (auth: any signed-in user).
 - `GET /api/v4/system/icap/` — ICAP counters (auth: any signed-in user).
+- `GET /api/v4/system/smtp/` — mail gateway counters (auth: any signed-in user).
 - `GET /api/v4/system/mde/` — MDE three-layer status (auth: admin session, or admin API key with `E`/`C` ACL).
 - `GET /api/v4/system/sinks/` — list sinks (auth: admin).
 - `POST /api/v4/system/sinks/` — add a sink; kinds `cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators` (auth: admin).

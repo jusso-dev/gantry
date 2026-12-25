@@ -61,6 +61,35 @@ impl ApiError {
     }
 }
 
+/// Why the body of a request could not be read.
+pub(crate) trait BodyError: std::fmt::Display {
+    fn status(&self) -> StatusCode;
+}
+
+impl BodyError for axum::extract::multipart::MultipartError {
+    fn status(&self) -> StatusCode {
+        self.status()
+    }
+}
+
+impl BodyError for axum::extract::rejection::BytesRejection {
+    fn status(&self) -> StatusCode {
+        self.status()
+    }
+}
+
+impl ApiError {
+    /// `what` could not be read, because it is too large or because the request is malformed.
+    pub(crate) fn unreadable(what: &str, err: impl BodyError) -> Self {
+        let message = format!("Failed reading {what}: {err}");
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::PayloadTooLarge(message)
+        } else {
+            ApiError::BadRequest(message)
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status_code();

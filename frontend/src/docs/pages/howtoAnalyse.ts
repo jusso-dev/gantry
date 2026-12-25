@@ -215,7 +215,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Set the parameters',
-            body: 'Optionally add a `Description` and, for encrypted PDF/ZIP/7z files, a password. Choose `Classification` (default: your deployment’s unrestricted marking), `Priority` (default `Medium (1000)`), `TTL (days)` (default `30`) and `Max extraction depth` (default `5`, server range 1–10).',
+            body: 'Optionally add a `Description` and, for encrypted PDF/ZIP/7z files, a password. Choose `Classification` (default: your own default marking, which is your clearance unless somebody changed it), `TTL (days)` (default `30`) and `Max extraction depth` (default `5`, server range 1–10).',
           },
           {
             title: 'Choose the scan flags',
@@ -882,15 +882,8 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Classification`',
-                'Your deployment’s markings, lowest first; the unrestricted one is the default',
+                'Your deployment’s markings, lowest first; starts at your own default marking',
                 'Sent as `classification`. Not cleared: `Insufficient classification clearance` (403). Unknown marking: `Invalid classification: …` (400).',
-              ],
-            },
-            {
-              cells: [
-                '`Priority`',
-                '`Low (500)`, `Medium (1000)` (default), `High (1500)`, `Critical (2000)`',
-                'Sent as `priority`.',
               ],
             },
             {
@@ -933,7 +926,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Profile defaults do not apply here',
-          body: 'The page always sends every field, so your profile defaults for priority, TTL, deep scan, ignore cache and classification only affect submissions that leave them out, such as Quick scan on Overview. Under the `au-pspf-ism` preset the TLP options are accepted as aliases (for example `TLP:CLEAR` maps to `OFFICIAL`, `TLP:AMBER` to `PROTECTED`, `TLP:AMBER+STRICT` and `TLP:RED` to `SECRET`); PSPF caveats cannot be chosen on this page.',
+          body: 'The page always sends every field, so your profile defaults for TTL, deep scan and ignore cache only affect submissions that leave them out, such as Quick scan on Overview. Under the `au-pspf-ism` preset the TLP options are accepted as aliases (for example `TLP:CLEAR` maps to `OFFICIAL`, `TLP:AMBER` to `PROTECTED`, `TLP:AMBER+STRICT` and `TLP:RED` to `SECRET`); PSPF caveats cannot be chosen on this page.',
         },
       },
       {
@@ -973,7 +966,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Fill in the parameters',
-            body: 'Optionally add a `Description` and a password for encrypted files. Set classification, priority, TTL and depth, and the three checkboxes.',
+            body: 'Optionally add a `Description` and a password for encrypted files. Set classification, TTL and depth, and the three checkboxes.',
           },
           {
             title: 'Adjust services',

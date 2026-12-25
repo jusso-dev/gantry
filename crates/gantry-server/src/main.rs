@@ -434,6 +434,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         )
     };
 
+    let smtp_metrics = Arc::new(SmtpGatewayMetrics::new());
     let smtp_handle = if let Some(smtp_bind) = cfg
         .smtp_bind
         .as_deref()
@@ -481,7 +482,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("failed to bind SMTP Email Gateway on {smtp_bind}"))?;
         let mut smtp_shutdown_rx = shutdown_tx.subscribe();
-        let smtp_metrics = Arc::new(SmtpGatewayMetrics::new());
+        let smtp_metrics = smtp_metrics.clone();
         let smtp_cfg = SmtpGatewayConfig {
             upstream: smtp_upstream.map(str::to_string),
             directional_policy: cfg.smtp_policy.clone(),
@@ -545,7 +546,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let trusted_proxies = TrustedProxies::parse(cfg.trusted_proxies.as_deref().unwrap_or(""))
         .context("invalid --trusted-proxies")?;
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         engine.clone(),
         cfg.no_auth,
         cfg.static_dir.clone(),
@@ -562,6 +563,11 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy)
     .with_session_idle_minutes(cfg.session_idle_minutes)
     .with_trusted_proxies(trusted_proxies);
+    if smtp_handle.is_some() {
+        let trimmed = |value: &Option<String>| value.as_deref().map(|v| v.trim().to_string());
+        let bind = trimmed(&cfg.smtp_bind).unwrap_or_default();
+        state = state.with_smtp_gateway(bind, trimmed(&cfg.smtp_upstream), smtp_metrics);
+    }
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&cfg.bind)

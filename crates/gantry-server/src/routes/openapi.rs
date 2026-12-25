@@ -797,6 +797,17 @@ fn system_and_cdr_paths() -> Value {
                 "responses": { "200": { "description": "System status" } }
             }
         },
+        "/api/v4/system/smtp": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "Mail gateway status and counters",
+                "responses": {
+                    "200": {
+                        "description": "`enabled`, `bind`, `upstream`, `messages_total`, `messages_forwarded`, `messages_sanitised` (those of the forwarded ones that had something removed), `messages_quarantined`, and `errors_total`, wrapped in `ApiEnvelope`"
+                    }
+                }
+            }
+        },
         "/api/v4/system/icap": {
             "get": {
                 "tags": ["System & ICAP", "Enterprise CDR"],

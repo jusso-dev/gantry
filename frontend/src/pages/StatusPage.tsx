@@ -19,6 +19,7 @@ import type {
   AvHealthResponse,
   AvTestResponse,
   IcapStatus,
+  SmtpStatus,
   MdeSystemStatus,
   SinkStatus,
   SystemStatusResponse,
@@ -135,6 +136,7 @@ export function StatusPage() {
   const toast = useToast();
   const [status, setStatus] = useState<SystemStatusResponse | null>(null);
   const [icap, setIcap] = useState<IcapStatus | null>(null);
+  const [smtp, setSmtp] = useState<SmtpStatus | null>(null);
   const [mdeStatus, setMdeStatus] = useState<MdeSystemStatus | null>(null);
   const [avHealth, setAvHealth] = useState<AvHealthResponse | null>(null);
   const [testingEngineId, setTestingEngineId] = useState<string | null>(null);
@@ -203,6 +205,11 @@ export function StatusPage() {
       setIcap(res);
     } catch {
       // ICAP status endpoint may be unavailable during early startup
+    }
+    try {
+      setSmtp(await systemApi.smtp());
+    } catch {
+      // Not critical: the section is left out
     }
   }, []);
 
@@ -743,6 +750,41 @@ export function StatusPage() {
           </div>
         </div>
       </section>
+
+      {smtp?.enabled && (
+        <section className="g-surface overflow-hidden" aria-labelledby="mail-gateway">
+          <div className="g-panel-header">
+            <div>
+              <h2 id="mail-gateway" className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Mail gateway
+              </h2>
+              <p className="text-xs text-[var(--color-muted)] mt-0.5">
+                Listens on <span className="font-mono">{smtp.bind}</span> and passes mail on to{' '}
+                <span className="font-mono">{smtp.upstream}</span>. Counts are since the last start.
+              </p>
+            </div>
+          </div>
+          <dl className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
+            {[
+              ['Delivered unchanged', smtp.messages_forwarded - smtp.messages_sanitised, ''],
+              ['Delivered, something removed', smtp.messages_sanitised, 'text-[var(--color-teal)]'],
+              ['Held', smtp.messages_quarantined, 'text-[var(--verdict-suspicious)]'],
+              ['Errors', smtp.errors_total, 'text-[var(--verdict-critical)]'],
+            ].map(([label, count, tone]) => (
+              <div key={label} className="px-4 py-3">
+                <dt className="text-[11px] font-medium text-[var(--color-muted)]">{label}</dt>
+                <dd
+                  className={`mt-1 text-base font-bold tabular-nums ${
+                    Number(count) > 0 ? tone : 'text-[var(--color-ink)]'
+                  }`}
+                >
+                  {Number(count).toLocaleString()}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
 
       {/* Unified Antivirus & Threat Intelligence Engine Inventory */}
       <section className="g-surface overflow-hidden" data-testid="av-engines-panel">

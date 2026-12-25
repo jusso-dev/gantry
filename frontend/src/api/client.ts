@@ -19,6 +19,7 @@ import type {
   FileStringsResponse,
   Heuristic,
   IcapStatus,
+  SmtpStatus,
   ListEntry,
   LoginResponse,
   MdeSystemStatus,
@@ -501,6 +502,7 @@ export const cdrApi = {
 export const systemApi = {
   status: () => apiRequest<SystemStatusResponse>('/api/v4/system/status/'),
   icap: () => apiRequest<IcapStatus>('/api/v4/system/icap/'),
+  smtp: () => apiRequest<SmtpStatus>('/api/v4/system/smtp/'),
   mde: () => apiRequest<MdeSystemStatus>('/api/v4/system/mde/'),
   avHealth: () => apiRequest<AvHealthResponse>('/api/v4/av/health'),
   avTest: (engine: string) =>

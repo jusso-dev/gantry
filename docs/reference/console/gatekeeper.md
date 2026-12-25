@@ -184,7 +184,6 @@ From top to bottom:
      - Results:
        - the verdict in title case with a dot (for example `Malicious`, `Unknown`, `Blocked Tlp`);
        - `Provider: {provider}`;
-       - `Local cache` or `Live check`;
        - `[{TYPE}] {value}`;
        - `Detections` shown as `{detected_by} / {total_sources}`;
        - the optional `raw_summary.reason` text;

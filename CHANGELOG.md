@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The mail gateway shows what it does:** how many messages it delivered, changed, and held, on the status page, in `/metrics`, and at `GET /api/v4/system/smtp`.
 - **Accounts can be changed on the Users page:** name, email, clearance, roles, password, and whether they are active. The second factor of somebody who lost their device can be reset there too. Before, the page could only create and delete accounts, and making somebody an approver or auditor took the API.
 - **Syslog over TLS and Splunk sinks can be added on the status page.** Before, that took the API or environment variables. TLS is the default, and the form says that UDP and TCP are not encrypted. Deleting a sink asks first.
 - **Windows shortcuts are analysed** (`SCR-6`). Gantry shows what a `.lnk` file runs, and flags those that start a command, hide part of it, carry a program behind their end, or lead to a network share. The same goes for `.url`, `.library-ms`, `.scf`, `desktop.ini`, `.rdp`, and similar small files, some of which give a password hash away as soon as somebody opens the folder.
@@ -26,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **A file sent without a marking counted as unrestricted** when it came through ingest, a transfer, or the Submit page. Everybody could see it, and a transfer to a lower system passed for one between equals. It now gets the default marking of whoever sent it, which is their clearance unless they have another, as for other submissions through the API. If you have an integration that sends no marking, let it send one: files with a restricted marking are not looked up at outside services or reported to a SIEM.
+- A badlist or safelist entry with a hash that cannot be right, such as one with a missing digit, is refused. It never matched anything, and nothing said so.
 - Passwords need at least 8 characters, also when `GANTRY_ISM_PASSWORD_POLICY` is off. Before, an administrator could give somebody a password of one letter.
 - The copy of a file that was held for a transfer is deleted when the transfer is marked as remediated, as it is when it is rejected. It stayed on the server, for good if the transfer had no retention period.
 - New API keys can only read unless you tick more, and the Account page says in words what each permission allows.
@@ -92,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Deleting a built-in Gatekeeper profile stopped everything that used it** until the next start, for example all mail. Deleting a built-in profile, directional policy, or DLP policy through the API now brings back how it was shipped. Deleting something that does not exist gives 404 and is not recorded as a success.
+- A scan through ingest can take the 300 seconds that the caller may ask for. Requests were cut off after 120.
+- Files that are too large give 413, not 400. A misspelt profile is reported before the file is scanned. Messages that announce that they are too large are refused before they are sent.
+- The Submit page no longer offers a priority, because it had no effect.
 - **The page for approving transfers says what an approval does:** how many are needed and who has approved, whether this one releases the file, and that the urgent override releases it even if checks failed. The override is only offered to administrators, because the server refuses it from others.
 - A click next to a dialog no longer discards what was typed in it, or a new API key that is only shown once.
 - The sidebar no longer disappears while a dialog is open, and checkboxes and menus are dark in dark mode.

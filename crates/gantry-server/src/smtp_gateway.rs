@@ -188,6 +188,16 @@ where
     Ok(())
 }
 
+/// The size that a client announces with `MAIL FROM:<…> SIZE=…` (RFC 1870).
+fn announced_size(upper: &str) -> Option<u64> {
+    let (_, parameters) = upper.rsplit_once('>')?;
+    parameters
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix("SIZE="))?
+        .parse()
+        .ok()
+}
+
 fn extract_envelope_addr(arg: &str) -> String {
     let trimmed = arg.trim();
     if let (Some(lt), Some(gt)) = (trimmed.find('<'), trimmed.find('>')) {
@@ -277,10 +287,17 @@ async fn handle_smtp_session(
         } else if upper.starts_with("HELO ") || upper == "HELO" {
             w.write_all(b"250 gantry.local\r\n").await?;
         } else if upper.starts_with("MAIL FROM:") {
-            mail_from = Some(extract_envelope_addr(&trimmed[10..]));
+            mail_from = None;
             rcpt_to.clear();
             stop_asking(&mut asking).await;
-            w.write_all(b"250 2.1.0 Sender OK\r\n").await?;
+            if announced_size(&upper).is_some_and(|size| size > MAX_SMTP_MESSAGE_BYTES as u64) {
+                // Before the sender transfers all of it for nothing.
+                w.write_all(b"552 5.3.4 Message exceeds the maximum size\r\n")
+                    .await?;
+            } else {
+                mail_from = Some(extract_envelope_addr(&trimmed[10..]));
+                w.write_all(b"250 2.1.0 Sender OK\r\n").await?;
+            }
         } else if upper.starts_with("RCPT TO:") {
             let addr = extract_envelope_addr(&trimmed[8..]);
             let reply: &[u8] = if rcpt_to.len() >= MAX_SMTP_RECIPIENTS {
@@ -1410,6 +1427,19 @@ mod tests {
     }
 
     /// One person who has left must not cost everybody else the message.
+    #[tokio::test]
+    async fn a_message_that_is_too_large_is_refused_before_it_is_sent() {
+        let (addr, _dir) = gateway(None, &[]).await;
+        let steps = [
+            ("EHLO test", 250),
+            ("MAIL FROM:<a@example.org> SIZE=999999999", 552),
+            ("RCPT TO:<b@example.org>", 503),
+            ("MAIL FROM:<a@example.org> SIZE=2048 BODY=8BITMIME", 250),
+            ("QUIT", 221),
+        ];
+        converse(&addr, &steps).await;
+    }
+
     #[tokio::test]
     async fn a_refused_recipient_does_not_stop_the_others_from_getting_the_message() {
         let (upstream, delivered) = start_mock_upstream_exchange().await;

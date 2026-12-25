@@ -819,6 +819,18 @@ export interface CdrProtectResponse {
   xml_report: string;
 }
 
+export interface SmtpStatus {
+  enabled: boolean;
+  bind: string | null;
+  upstream: string | null;
+  messages_total: number;
+  /** Includes those that had something removed. */
+  messages_forwarded: number;
+  messages_sanitised: number;
+  messages_quarantined: number;
+  errors_total: number;
+}
+
 export interface IcapStatus {
   enabled: boolean;
   bind: string | null;

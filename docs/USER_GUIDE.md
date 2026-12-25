@@ -146,7 +146,6 @@ When you upload a `.zip` file, Gantry unpacks it recursively (including nested Z
 3. Fill in **Submission parameters**:
    - **Description**: Add a ticket ID, case number, or brief note so teammates know why this was scanned.
    - **Classification (TLP)**: Pick the handling level — `TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, or `TLP:RED` (or your organization's PSPF levels if configured). **Keep `TLP:RED` for strictly confidential artifacts** so external enrichment stays disabled.
-   - **Priority**: `Low (500)`, `Medium (1000)` (default), `High (1500)`, or `Critical (2000)`. The value is stored with the submission; the analysis engine does not currently use it to reorder the queue.
    - **TTL (days)**: How long Gantry retains the submission (`1–365`, default `30`).
    - **Max extraction depth**: How many layers deep Gantry unpacks nested archives and embedded objects (`1–10`, default `5`; the server raises `0` to `1`).
    - **Scan flags**:

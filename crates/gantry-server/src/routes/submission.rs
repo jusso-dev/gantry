@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use axum::extract::{Path, Query, State};
 use gantry_models::{SearchResult, Submission, SubmissionFull, SubmissionSummary};
 use serde::Deserialize;
@@ -101,11 +103,11 @@ pub async fn get_submission_tree(
     let edges = state.db().get_submission_tree_edges(&sid)?;
     // Fail closed on supplementary file classification checks: propagate datastore errors and
     // include a supplementary hash only when the file row exists and is verified accessible (F-5725b79b4a).
-    let mut supplementary = Vec::new();
+    let mut supplementary = BTreeSet::new();
     for edge in edges.iter().filter(|e| e.is_supplementary) {
         if let Some(f) = state.db().get_file(&edge.sha256)? {
             if state.ensure_accessible(&user, &f.classification).is_ok() {
-                supplementary.push(edge.sha256.clone());
+                supplementary.insert(edge.sha256.clone());
             }
         }
     }

@@ -4771,14 +4771,6 @@ impl Datastore {
 
     pub fn delete_dlp_policy(&self, name: &str) -> StoreResult<bool> {
         let trimmed = name.trim();
-        if matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "default" | "strict" | "redact"
-        ) {
-            return Err(StoreError::InvalidKey(
-                "cannot delete built-in DLP policy".to_string(),
-            ));
-        }
         let conn = self.conn()?;
         let deleted = conn.execute("DELETE FROM dlp_policies WHERE name = ?1", params![trimmed])?;
         Ok(deleted > 0)

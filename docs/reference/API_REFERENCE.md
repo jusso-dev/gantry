@@ -9,9 +9,9 @@ This is the complete reference for every network interface the Gantry server (`g
 - the two WebSocket streams under `/api/v4/ws/*`;
 - the RFC 3507 ICAP server and the SMTP email gateway, which listen on their own sockets.
 
-The code is the source of truth. Everything here was taken from the handler source at commit `50c2488` (crate version `0.1.0`). Where the code does not make a field's meaning clear, this document says so rather than guessing. Where the code, its own doc comments, the OpenAPI document or `docs/api-contract.md` disagree, see [Appendix B](#appendix-b-discrepancies-found-in-the-code-and-existing-docs).
+The code is the source of truth. Everything here was taken from the handler source (crate version `0.1.0`). File and line references are to commit `50c2488` and may have moved. Where the code does not make a field's meaning clear, this document says so rather than guessing. The [appendix](#appendix-things-that-may-surprise-you) has what may surprise you.
 
-**Coverage.** The router registers 138 paths with 168 method and path pairs. All 168 are documented below; the [endpoint index](#4-endpoint-index) lists each one with its auth requirement and section.
+**Coverage.** The router registers 139 paths with 169 method and path pairs. All 169 are documented below; the [endpoint index](#4-endpoint-index) lists each one with its auth requirement and section.
 
 ## Contents
 
@@ -30,8 +30,7 @@ The code is the source of truth. Everything here was taken from the handler sour
 13. [External service worker API](#13-external-service-worker-api)
 14. [MCP server, WebSockets and OpenAPI](#14-mcp-server-websockets-and-openapi)
 15. [ICAP server and SMTP email gateway](#15-icap-server-and-smtp-email-gateway)
-- [Appendix A: Reconciliation with `docs/api-contract.md`](#appendix-a-reconciliation-with-docsapi-contractmd)
-- [Appendix B: Discrepancies found in the code and existing docs](#appendix-b-discrepancies-found-in-the-code-and-existing-docs)
+- [Appendix: Things that may surprise you](#appendix-things-that-may-surprise-you)
 
 ---
 
@@ -235,6 +234,7 @@ Routes are registered without trailing slashes. The router is wrapped in `Normal
 | Upload routes | 100 MiB (`MAX_BODY_SIZE_BYTES`) | `POST /api/v4/submit`, `POST /api/v4/ingest`, `POST /api/v4/cdr/protect`, `POST /api/v4/gatekeeper/evaluate`, `POST /api/v4/dlp/scan`, `POST /api/v4/sbom/assess`, `POST /api/v4/feeds/import`, `POST /api/v4/transfer/submit`, `POST /api/v4/diode/ingest`, `POST /api/v4/gatekeeper/structured/validate`, `POST /api/v4/gatekeeper/structured/sanitize`, `POST /api/v4/public/share/{token}/upload`, `GET`/`PUT /api/v1/service/file/{sha256}` |
 | Login | 8 KiB | `POST /api/v4/auth/login` |
 | Request time | 15 s | paths starting `/api/v4/auth/` or `/api/v4/user/` |
+| Request time | 420 s | `/api/v4/ingest`, where the caller may give the scan up to 300 s |
 | Request time | 120 s | all other `/api/` paths |
 | Request time | none | `/api/v4/ws/*`, `/healthz`, `/readyz`, `/metrics`, static files |
 
@@ -497,6 +497,7 @@ A submission whose `max_score` reaches `GANTRY_ALERT_THRESHOLD` (default `500`) 
 | 166 | POST | `/api/v4/mcp` | User (per-tool ACL; see MCP) | MCP server |
 | 167 | GET | `/api/v4/ws/submission/{sid}` | User | WebSockets |
 | 168 | GET | `/api/v4/ws/events` | User | WebSockets |
+| 169 | GET | `/api/v4/system/smtp` | User | System |
 
 ---
 
@@ -1356,7 +1357,7 @@ The patch is merged onto server-side defaults (`submit.rs:242-407`). Unknown key
 
 | Key | Type | Who may set | Default when omitted | Validation and limits |
 |---|---|---|---|---|
-| `classification` | string | anyone | `user.settings.classification`, or the unrestricted marking if blank | Normalised; must be within the caller's clearance. |
+| `classification` | string | anyone | The caller's default marking: `user.settings.classification`, but never above their clearance. New accounts have their clearance there. If it is blank, the unrestricted marking | Normalised; must be within the caller's clearance. |
 | `description` | string | anyone | `""` (filled in by the engine, see notes) | ≤ 4096 bytes. |
 | `deep_scan` | bool | anyone | `user.settings.deep_scan` | |
 | `ignore_cache` | bool | anyone | `user.settings.ignore_cache` | |
@@ -1501,7 +1502,7 @@ curl -sS -X POST "$GANTRY/api/v4/submit" \
 | `timeout_secs` | u64 | no | 30 | Takes precedence over `timeout`. Clamped to 1..=300. |
 | `timeout` | u64 | no | 30 | |
 | `name` | string | no | — | Filename. |
-| `classification` | string | no | unrestricted marking | `user.settings.classification` is **not** used. |
+| `classification` | string | no | the caller's default marking | See [submit](#post-apiv4submit). |
 | `profile` | string | no | — | Gatekeeper profile name; lower-cased. |
 
 **Headers read**
@@ -1587,7 +1588,7 @@ The HTTP status is 200 even when Gatekeeper blocks the file.
 | 404 | `Gatekeeper profile '<name>' not found` |
 | 404 | `CDR policy '<name>' not found` |
 | 404 | `DLP policy '<name>' not found` |
-| 408 | `Request timed out` (global 120 s limit) |
+| 408 | `Request timed out` (after 420 s, whatever `timeout` is) |
 | 413 | `Multipart '<label>' field exceeds maximum allowed size (<n> bytes)` |
 | 413 | `File size <n> bytes exceeds maximum allowed 104857600 bytes` |
 | 503 | `Gantry is busy: <n> of <n> places in the queue are taken. Try again in a few seconds.` with `Retry-After: 5` |
@@ -4063,18 +4064,17 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 **Behaviour notes:** Writes audit action `gatekeeper_profile.save` with detail `{ is_builtin, channel }`.
 
 #### `DELETE /api/v4/gatekeeper/profile/{name}`
-**Auth:** `AdminUser`. No MFA check.
-**Purpose:** Deletes a profile.
+**Auth:** `AdminUser`.
+**Purpose:** Deletes a profile, or resets a built-in one.
 
 | Path param | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `name` | string | yes | — | Trimmed and lower-cased |
 
-**Response:** `api_response: { "deleted": bool, "name": "<name>" }`. Returns **200 with `deleted: false`** when the profile did not exist.
-**Errors:** `400 "cannot delete built-in 'default' Gatekeeper profile"`. This comes from the store layer and applies to `default` only. `409 "Cannot delete Gatekeeper profile '<name>': still used by connector(s): <list>"`.
+**Response:** `{ "deleted": true, "name": "<name>" }`, or 404 if there is none. A built-in one is not deleted but goes back to how it was shipped: `{ "deleted": false, "reset": true, "name": "<name>" }`.
+**Errors:** `409 "Cannot delete Gatekeeper profile '<name>': still used by connector(s): <list>"`.
 **Behaviour notes:**
-- The built-ins `zero-trust`, `email-gateway` and `kiosk` **can** be deleted. After deletion, evaluation requests that name them fail with 404.
-- Audit action `gatekeeper_profile.delete` (result `success`, detail `{ deleted }`) is written even when nothing was deleted.
+- Audit action `gatekeeper_profile.delete` or `gatekeeper_profile.reset`.
 
 #### `POST /api/v4/gatekeeper/evaluate`
 **Auth:** `AuthUser`. An API key needs `W`.
@@ -4095,7 +4095,7 @@ Returns the decision and any releasable output.
 | `profile` | string | no | stored `default`, then the preset | Lower-cased |
 | `filename` | string | no | — | Takes precedence over `name` |
 | `name` | string | no | — | Alias for the filename |
-| `classification` | string | no | unrestricted marking | Normalised. The caller must be cleared for it. |
+| `classification` | string | no | the caller's default marking | Normalised. The caller must be cleared for it. |
 | `run_scan` | bool | no | see notes | `true`/`false` only (a serde bool) |
 | `scan_threat` | bool | no | — | Alias, used if `run_scan` is absent |
 
@@ -4222,19 +4222,18 @@ curl -sS -X POST "https://gantry.example/api/v4/gatekeeper/evaluate" \
 - Writes audit action `dlp_policy.save` with detail `{ is_builtin, enabled, custom_rule_count }`.
 
 #### `DELETE /api/v4/dlp/policy/{name}`
-**Auth:** `AdminUser`. No MFA check.
-**Purpose:** Deletes a custom DLP policy.
+**Auth:** `AdminUser`.
+**Purpose:** Deletes a custom DLP policy, or resets a built-in one.
 
 | Path param | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `name` | string | yes | — | Trimmed and lower-cased |
 
-**Response:** `api_response: { "deleted": bool, "name": "<name>" }`. Returns 200 with `deleted: false` if the policy is not found.
+**Response:** `{ "deleted": true, "name": "<name>" }`, or 404 if there is none. A built-in one is not deleted but goes back to how it was shipped: `{ "deleted": false, "reset": true, "name": "<name>" }`.
 **Errors:**
-- `400 "Cannot delete built-in DLP policy '<name>'"`
 - `409 "Cannot delete DLP policy '<name>': still referenced by Gatekeeper profile(s): <list>"`
 
-**Behaviour notes:** Writes audit action `dlp_policy.delete` with detail `{ deleted }`.
+**Behaviour notes:** Writes audit action `dlp_policy.delete` or `dlp_policy.reset`.
 
 #### `POST /api/v4/dlp/scan`
 **Auth:** `AuthUser`. An API key needs `W`.
@@ -5169,7 +5168,7 @@ Preset values that differ from the serde defaults:
 #### `DELETE /api/v4/transfer/policy/{name}`
 **Auth:** `AdminUser`.
 
-**Purpose:** Deletes a custom directional policy.
+**Purpose:** Deletes a custom directional policy, or resets a built-in one.
 
 **Path parameters**
 
@@ -5177,12 +5176,12 @@ Preset values that differ from the serde defaults:
 |---|---|---|---|---|
 | `name` | string | yes | — | Trimmed and lowercased. No character validation. |
 
-**Response:** `api_response` = `{ "deleted": bool, "name": string }`. `deleted` is `false` when no row matched.
+**Response:** `{ "deleted": true, "name": "<name>" }`, or 404 if there is none. A built-in one is not deleted but goes back to how it was shipped: `{ "deleted": false, "reset": true, "name": "<name>" }`.
 
-**Errors:** 400 `"cannot delete built-in directional policy"` for the three built-in names. An override of a built-in therefore cannot be removed through this endpoint. 409 `"Cannot delete directional policy '<name>': still used by connector(s): <list>"`.
+**Errors:** 409 `"Cannot delete directional policy '<name>': still used by connector(s): <list>"`.
 
 **Behaviour notes:**
-- Audit action `directional_policy.delete`, result `success`, with details `{deleted}`.
+- Audit action `directional_policy.delete` or `directional_policy.reset`.
 - Pending transfers that reference a deleted policy can no longer be approved (403) or downloaded (403).
 
 ---
@@ -5225,7 +5224,7 @@ Empty or whitespace-only values are ignored.
 | `profile` | string | no | `default` | Gatekeeper profile, lowercased. The profile's `cdr_policy_name` and `dlp_policy_name` must also resolve. |
 | `source_domain` | string | no | policy's `source_domain` | |
 | `target_domain` | string | no | policy's `target_domain` | |
-| `classification` | string | no | unrestricted level of the marking scheme | Normalised. The caller must be cleared for it. |
+| `classification` | string | no | the caller's default marking | Normalised. The caller must be cleared for it. |
 | `target_classification` | string | no | same as `classification` | Normalised. Not clearance-checked against the caller at submit. |
 | `urgent` | bool | no | `false` | In multipart, accepts `true/1/yes/on` or `false/0/no/off`. Anything else is ignored. Forces a `manual_hold`. |
 | `urgent_justification` | string | no | — | |
@@ -5844,7 +5843,7 @@ curl -sS -o released.pdf \
 | `delete_source_after_ingest` | bool | no | `true` | |
 | `retention_days` | u32 \| null | no | `null` | Clamped to 1..=3650 when it sets `expires_at` on quarantine items. |
 | `retention_purpose` | string \| null | no | `null` | Copied to quarantine items. |
-| `last_run` | RFC 3339 \| null | no | `null` | Runtime counter. Accepted from the client on PUT (see [Appendix B](#appendix-b-discrepancies-found-in-the-code-and-existing-docs)). |
+| `last_run` | RFC 3339 \| null | no | `null` | Runtime counter. Ignored on PUT. |
 | `files_processed` | u64 | no | `0` | Runtime counter. |
 | `files_quarantined` | u64 | no | `0` | Runtime counter. |
 | `updated_at` | RFC 3339 | no | now | Overwritten with the server time on PUT. |
@@ -6710,6 +6709,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://gantry.example/readyz
 | `gantry_records_total` | gauge | `collection` = `submissions`, `files`, `results`, `errors`, `alerts`, `workflows`, `services`, `heuristics`, `signatures`, `badlist`, `safelist`, `users`, `sessions`, `ontologies` | Row counts per table |
 | `gantry_icap_requests_total` | counter | none | ICAP requests handled |
 | `gantry_icap_outcomes_total` | counter | `outcome` = `clean`, `sanitised`, `disallowed`, `error` | ICAP outcomes |
+| `gantry_smtp_messages_total` | counter | `result` = `unchanged`, `sanitised`, `quarantined`, `error` | Only if the mail gateway runs |
 | `gantry_siem_sink_events_total` | counter | `sink_id`, `kind`, `status` = `sent`, `error`, `dropped`, `withheld` | Per configured sink. Label values have `\` and `"` escaped. |
 | `gantry_mde_local_configured` | gauge | none | `1` if `GANTRY_MDE_LOCAL_CMD` is set |
 | `gantry_mde_local_healthy` | gauge | none | `1` if the local Defender health probe passed (probe result cached 30 s) |
@@ -6766,6 +6766,11 @@ curl -fsS https://gantry.example/metrics
 `stage` is one of `FILTER`, `EXTRACT`, `CORE`, `SECONDARY`, `POST`.
 
 **Errors:** Standard `AuthUser` errors. 500 `Internal server error`.
+
+#### `GET /api/v4/system/smtp`
+**Auth:** `AuthUser`.
+**Purpose:** Whether the mail gateway runs, and what became of the mail since the last start.
+**Response:** `{ enabled, bind, upstream, messages_total, messages_forwarded, messages_sanitised, messages_quarantined, errors_total }`. `messages_sanitised` counts those of the forwarded messages that had something removed.
 
 #### `GET /api/v4/system/icap`
 **Auth:** `AuthUser`.
@@ -8031,7 +8036,7 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 138 `.route(` calls with 138 unique paths and 168 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 139 `.route(` calls with 139 unique paths and 169 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
 - **HTTP-method mismatches on the 95 shared paths:** none. Every method listed in the spec matches the router.
@@ -8578,315 +8583,35 @@ The two outcomes match the module test at `smtp_gateway.rs:1020-1117`. That test
 
 ---
 
-## Appendix A: Reconciliation with `docs/api-contract.md`
+## Appendix: Things that may surprise you
 
-`docs/api-contract.md` is a 170-line summary. It was not edited. Compared with the router:
+**Fields that are accepted but do nothing.** They exist so that clients written for Assemblyline work.
+- In submission parameters: `priority`, `malicious`, `ignore_recursion_prevention`, `services.resubmit`. `groups` and `type` are stored only.
+- In user settings: `description` and `services`.
+- `userinfo_endpoint` of an OIDC provider, and `DirectoryConfig`: Gantry does not sign in or synchronise people through LDAP.
 
-### A.1 Coverage
+**Names and matching**
+- Usernames are case-sensitive when you look somebody up, but a deleted username cannot be reused in any case.
+- The search language joins terms with AND, not OR as Lucene does. Wildcards also work inside quotes. In a URL, write `+` as `%2B`: `sort=%2Bcreated`.
+- If you send both `q` and `query`, the alert list uses `q`, and all others use `query`.
+- A label with a space is found by any of its words.
 
-- The router has 168 method and path pairs on 138 paths. `docs/api-contract.md` mentions 96 of those pairs. It names no route that is missing from the router, and it has no wrong paths, apart from writing every path with a trailing slash (harmless because of `NormalizePath`).
-- **62 router paths (72 method and path pairs) are absent from `docs/api-contract.md`:**
-  - probes: `/readyz`, `/metrics`;
-  - Gatekeeper, DLP, SBOM, feeds and intel: `/api/v4/gatekeeper/profile`, `/api/v4/gatekeeper/profile/{name}`, `/api/v4/gatekeeper/evaluate`, `/api/v4/dlp/policy`, `/api/v4/dlp/policy/{name}`, `/api/v4/dlp/scan`, `/api/v4/sbom/assess`, `/api/v4/feeds/import`, `/api/v4/intel/metadefender/status`, `/api/v4/av/health`, `/api/v4/intel/ioc`;
-  - TIP and STIX: `/api/v4/intel/tip`, `/api/v4/intel/tip/{id}`, `/api/v4/intel/tip/{id}/test`, `/api/v4/intel/tip/{id}/sync`, `/api/v4/intel/tip/{id}/push/{sid}`, `/api/v4/intel/stix/submission/{sid}`, `/api/v4/intel/stix/alert/{id}`;
-  - transfers: `/api/v4/transfer/policy`, `/api/v4/transfer/policy/{name}`, `/api/v4/transfer/submit`, `/api/v4/transfer/quarantine`, `/api/v4/transfer/quarantine/{id}`, `/api/v4/transfer/quarantine/{id}/review`, `/api/v4/transfer/quarantine/{id}/download`, `/api/v4/transfer/quarantine/{id}/receipt`, `/api/v4/transfer/receipt/verify`, `/api/v4/transfer/status/{id}`, `/api/v4/transfer/report/monthly`, `/api/v4/transfer/connectors`, `/api/v4/transfer/connectors/{id}`, `/api/v4/transfer/connectors/{id}/run`;
-  - diode and structured data: `/api/v4/diode/package`, `/api/v4/diode/ingest`, `/api/v4/diode/channels`, `/api/v4/gatekeeper/structured/validate`, `/api/v4/gatekeeper/structured/sanitize`;
-  - shares: `/api/v4/shares`, `/api/v4/shares/{id}`, `/api/v4/public/share/{token}`, `/api/v4/public/share/{token}/upload`, `/api/v4/public/share/{token}/download`;
-  - identity: `/api/v4/auth/mfa/status`, `/api/v4/auth/mfa/enroll`, `/api/v4/auth/mfa/verify`, `/api/v4/auth/mfa/disable`, `/api/v4/auth/sso/providers`, `/api/v4/auth/sso/providers/{id}`, `/api/v4/auth/oidc/{id}/authorize`, `/api/v4/auth/oidc/callback`, `/api/v4/auth/sso/callback`, `/api/v4/auth/directory`, `/api/v4/user/{username}/mfa`;
-  - system: `/api/v4/system/mde`, `/api/v4/system/audit`, `/api/v4/system/audit/verify`, `/api/v4/system/audit/export`, `/api/v4/system/sinks/{id}/dlq`, `/api/v4/system/sinks/{id}/dlq/replay`;
-  - worker: `/api/v1/service/task/poll`.
-- One method is missing on a documented path: `POST /api/v4/alert/verdict/{alert_id}/{verdict}` (the contract lists only `PUT`; both are routed, `routes/mod.rs:308-311`).
-- Of those 62 paths, 26 under `/api/v4` (plus `/api/v1/service/task/poll`) are not mentioned in **any** file under `docs/` or the repository root: the Gatekeeper profile list, MetaDefender status, AV health, IOC lookup, all seven TIP/STIX routes, quarantine download and receipt, receipt verify, transfer status, monthly report, both structured-data routes, public share upload and download, MFA status, the SSO callback alias, user MFA reset, audit export, and both sink DLQ routes.
+**Answers**
+- A request that axum itself rejects, such as malformed JSON, gets a plain-text body and not the envelope. That is also so for MCP, which has no JSON-RPC parse error (`-32700`) and no batches.
+- `filtered` and `partial` in the file tree are always `false`. Files that you are not cleared for are left out without saying so, because their existence can be sensitive.
+- Threat lookups always say `cached: false`, so that nobody can tell what others looked up.
+- Service updates, connector and provider changes need `name` and `id` in the body, although those of the path count.
+- WebSockets are closed without a reason code, also when the session ended.
 
-### A.2 Missing or wrong auth notes
+**Transfers and shares**
+- Ten wrong passphrases revoke a share for good, however far apart they are.
+- `delete_source_after_ingest` does not delete files in SharePoint.
+- A share for uploads only (`write_only`) stores a `file_sha256` that you send without looking it up.
 
-`docs/api-contract.md` marks only CDR policy mutations and SIEM sinks as *(Admin)*. These are also admin-only (`AdminUser`) but not marked: `POST /api/v4/workflow`, `PUT`/`DELETE /api/v4/workflow/{id}`, `POST /api/v4/workflow/{id}/run`, `PUT /api/v4/service/{name}`, `POST /api/v4/signature`, `PUT`/`DELETE /api/v4/signature/{id}`, `PUT /api/v4/signature/change_status/{id}/{status}`, `POST /api/v4/badlist`, `PUT /api/v4/badlist/enable/{id}`, `DELETE /api/v4/badlist/{id}`, and the same three safelist routes, `GET /api/v4/user/list`, `DELETE /api/v4/user/{username}`. It also omits that:
+**Audit export**
+- To check the hashes of entries yourself, use the JSON export. The CSV export changes fields that a spreadsheet would run as a formula.
 
-- `GET`/`POST /api/v4/user/{username}` and both user-settings routes are limited to the user themself or an effective administrator (`routes/user.rs`);
-- `DELETE /api/v4/submission/{sid}` is limited to the owner or an effective administrator, while resubmit has no owner check (`routes/submission.rs:142-183`);
-- the worker API's "or Admin" means an administrator **API key** with `E`/`C`; session cookies are never accepted (`auth.rs:320-368`);
-- MCP `add_badlist` and `add_safelist` are admin-only, like `list_sinks` (`routes/mcp.rs:398-443`).
-
-### A.3 Stale counts and shapes
-
-| `docs/api-contract.md` | Code |
-|---|---|
-| Line 131: OpenAPI has "47 paths" | 95 paths and 112 operations (`routes/openapi.rs`); 43 router paths are missing from the spec ([section 14](#14-mcp-server-websockets-and-openapi)). |
-| Lines 151-156: MCP exposes "17 tools" | 23 tools; the contract omits `list_gatekeeper_profiles`, `scan_dlp`, `assess_sbom`, `enrich_ioc`, `list_directional_policies`, `list_quarantine`. It also omits the `ping` and `notifications/initialized` methods. |
-| Line 130: `/healthz` returns `{ status: "ok" }` | Also returns `version` (`routes/system.rs:137-140`). |
-| Line 139: four sink kinds | Six: also `splunk_hec` and `mde_indicators`; `target` is optional. |
-| Line 167-168: submission WebSocket fields | Omits `message` (on `error`) and `parent_sha256`, `name` (on `file_extracted`). |
-| Line 53: download `encoding=raw|zip` | Also `cart`; unknown values silently fall back to `raw`; ZIP password is `infected`. |
-| Line 101: `POST /api/v4/signature` "create/update" | Create only; 409 if the ID exists. |
-| Line 18: default admin password `gantry-admin` in local dev | No default: an unset `GANTRY_ADMIN_PASSWORD` on loopback generates a random password written to `bootstrap-admin-password.txt`; `gantry-admin` is refused on non-loopback binds (`main.rs:166-230`). |
-
-Section-level detail for each of these is in Appendix B.
-
----
-
-## Appendix B: Discrepancies found in the code and existing docs
-
-These were found while reading the handlers. Each item gives a file and line reference. They are recorded here for maintainers; the endpoint sections above describe what the code actually does. Line numbers refer to commit `50c2488`.
-
-### B.1 Submit, ingest, submissions, files and results
-
-**Compared with `docs/api-contract.md`:**
-
-- **L38 (submit):**
-  - The contract lists only `bin` and `json`. The code also accepts a `file` part, any part with a filename, a `params` part as an alias for `json`, `password`/`file_password` parts, and the `X-File-Password` header (`routes/submit.rs:426-479`).
-  - The contract and the handler comment (`submit.rs:413`) both list the JSON options as `sha256 | url | content`, but the actual precedence is `sha256` > `content` > `url` (`submit.rs:510-586`).
-- **L39 (ingest):**
-  - Undocumented inputs: query `timeout_secs`, `name`, `classification`, `profile`; body `content_base64` and `profile`; the `persist=malicious` alias; the multipart `metadata`/`json`/`params` parts; the `X-Filename`/`X-File-Name` headers (`ingest.rs:174-218, 276-283`).
-  - Undocumented response fields: the event's `classification` field (`ingress.rs:105`) and the `gatekeeper` object (`ingest.rs:229`).
-  - "JSON/raw body `{ content, ... }`" is misleading. A raw body is the file bytes and carries no options.
-  - `cdr` and `sanitized_base64` are not always present when `cdr=true`. `sanitized_base64` is left out when CDR is disallowed, unsupported or produces empty output, or when a profile blocks the file (`ingest.rs:523-558`).
-- **L40 (list):** the `q` alias, the 25-row default and the 500-row cap are undocumented (`submission.rs:31-37`).
-- **L43 (tree):** `filtered` and `partial` are hard-coded to `false` (`submission.rs:116-117`), so they never report redaction.
-- **L45 (resubmit):** there is no owner check (`submission.rs:142-164`), and `ttl` may be up to 3650 here, while `/submit` clamps it to 365 (`ingester.rs:757` compared with `submit.rs:396`).
-- **L46 (delete):** the owner-or-effective-admin rule is not documented (`submission.rs:179-183`).
-- **L51 (hex):** the 65536-byte cap on `length` and the sha256 validation are not documented (`file.rs:156-164, 202`).
-- **L52 (strings):** the response also has `scanned_bytes`, `total_size` and `truncated`; the 4 MiB scan cap and the `min_len`/`limit` clamps are not documented (`file.rs:318-331`).
-- **L53 (download):**
-  - The contract lists `encoding=raw|zip`. The code also supports `cart`, and unknown values fall back to `raw` silently (`file.rs:471, 508`).
-  - The ZIP password `infected` is not documented (`file.rs:531`).
-- **L55 (disarm):**
-  - A 422 is also returned for unsupported formats and for empty sanitised output. The empty-output case uses the "disallowed by CDR policy" message (`file.rs:812-823`).
-  - The `X-Gantry-CDR-Outcome` header is not listed.
-- **L67 (hash_search):** the response also has a `hash` field, and `sha256` falls back to the input hash when nothing resolves (`file.rs:911-918`).
-- **L65, L66, L68:** these match the code.
-
-**Other issues in the code:**
-
-- **Engine parameters that are stored but never read.**
-  - `priority`, `malicious`, `ignore_recursion_prevention` and `services.resubmit` are accepted and stored but no code in `gantry-core` or `gantry-services` reads them.
-  - `groups` and `type` are only stored (ingest sets `type` itself).
-  - `service_spec` is admin-only at the API, yet only two keys are ever honoured (`dispatcher.rs:2884-2891`).
-- **User settings not applied by `/submit`.** `UserSettings.description` and `UserSettings.services` are not applied (`submit.rs:250-265`).
-- **Ingest classification default.** Ingest defaults to the unrestricted marking, not `user.settings.classification` (`ingest.rs:464-465`).
-- **Ingest timeout above the request timeout.** Ingest allows `timeout` up to 300 s (`ingest.rs:21`), but the global middleware cuts `/api/` requests at 120 s (`lib.rs:200`), so values over about 120 return a 408.
-- **Oversized multipart file part.** It is reported as 400 `Failed reading file bytes: ...`, not 413 (`submit.rs:474-477`).
-- **`name` on a sha256 submission.** It only changes the description; the root file is named by its sha256 (`ingester.rs:571`, `submit.rs:516-525`).
-- **Inconsistent sha256 validation.** `/file/info`, `/file/result` and `/file/disarm*` do not validate the path sha256, while `/file/hex`, `/file/strings` and `/file/download` do (`file.rs:36-61, 730`).
-- **Disarm audit timing.** `file.disarm.restricted` is written with outcome `success` before the blob lookup, so it is logged even when a 404 follows (`file.rs:738-752`).
-- **Resubmit `type` not reset.** Resubmit does not reset `type` for non-admin callers, so an admin's custom type, or `INGRESS`, carries over (`ingester.rs:748-761`).
-- **Ingest with a profile.** The CDR report always shows `sanitized_size: 0` (`ingest.rs:530-533`). An unknown profile or policy is reported only after the scan has run, and possibly after it was persisted (`ingest.rs:487-503`).
-- **Tree `supplementary` duplicates.** The list is not deduplicated across edges (`submission.rs:104-111`).
-- **List visibility.** The submission list does no owner filtering; every submission the caller is cleared for is visible (`submission.rs:39-46`).
-
-### B.2 Alerts, workflows, search, services, signatures, heuristics and lists
-
-#### Compared with `docs/api-contract.md` lines 70–120
-
-- **L71 (alert list).**
-  - The code also accepts `query`, and `q` wins when both are given (`alert.rs:53-56`).
-  - The `verdict` filter matches the score-derived verdict (`safe`…`highly_malicious`), not analyst votes (`datastore.rs:2200`).
-- **L74 (add labels).** The body also accepts a single `label` string (`alert.rs:147`).
-- **L78 (verdict).**
-  - The contract lists only PUT; POST is also routed (`mod.rs:310`).
-  - `non-malicious` is accepted as well (`alert.rs:372`).
-- **L80 (batch).** The batch actions (`status`, `priority`, `label`/`add_label`/`labels`, `remove_label`, `ownership`, `verdict`) and the 200-ID limit are not documented (`alert.rs:16, 465-542`).
-- **L82 (workflow list).**
-  - The response also includes `offset` and `rows`.
-  - Only `query` is accepted, not `q` (`workflow.rs:16-25`).
-- **L84–87 (workflows).**
-  - POST, PUT, DELETE and run are admin-only (`AdminUser`, `workflow.rs:104, 180, 263, 285`), but none are marked *(Admin)*.
-  - The body is `WorkflowInput`, not `Workflow`. Server-managed fields are ignored.
-  - POST returns 409 when the ID already exists.
-- **L90 (search).**
-  - Plural index names and the `q` alias are accepted but not documented.
-  - `facets` is only filled in for `all`.
-  - `all` leaves out the `result` and `error` indexes and ignores `sort` (`datastore.rs:6759, 6782-6791`).
-- **L94–96 (services).**
-  - PUT is admin-only and not marked.
-  - The contract does not mention that non-admin GET responses are redacted (`service.rs:31-46`).
-  - Changes to `accepts`, `rejects`, `stage`, `description` and `category` of a built-in service survive a restart and an upgrade. Until one of them is changed, it follows the version of Gantry. The names of the changed ones are in `customized`.
-  - PUT also accepts `accepts`, `rejects`, `disable_cache`, `default_result_classification`, `description`, `category` and `stage` (`service.rs:175-198`).
-- **L99 (signature list).** `q` and `sort` are also accepted, and `offset`/`rows` are returned.
-- **L101 (signature POST).** It is create-only, not "create/update": it returns 409 if the ID exists (`signature.rs:216`). It is also admin-only and not marked.
-- **L102–104 (signature PUT, change_status, DELETE).** All admin-only and not marked.
-- **L106 (heuristic list).** `q` and `sort` are also accepted.
-- **L112 / L118 (list POST).**
-  - The response is `{hash, id, success}`.
-  - It is an upsert with merge semantics.
-  - It is admin-only and not marked (`lists.rs:330, 395-399`).
-- **L113–114 / L119–120 (enable, delete).** Admin-only and not marked.
-
-#### Code inconsistencies and edge cases
-
-- **Heuristic GET returns 403 instead of 404** for inaccessible items (`heuristic.rs:59`). Every other point lookup in this section returns a uniform 404.
-- **Alert `q` vs `query` precedence is the reverse** of search, signature, heuristic and lists (`alert.rs:53-56` against `search.rs:42-46`, `signature.rs:39-43`).
-- **The 409 responses still reveal that an ID exists**, even for workflows or signatures the caller cannot access (`workflow.rs:140`, `signature.rs:216`). The code comments say this prevents a classification oracle; it prevents overwriting, not existence leaks.
-- **`run_workflow` ignores `enabled`** (`workflow.rs:283-316`, `gantry-core/src/workflow.rs:224`).
-- **Workflow `labels` have no count, length or trim limits** (`workflow.rs:156, 231-233`), unlike alert labels (`alert.rs:16-18`).
-- **The single-alert verdict endpoint appends no AlertEvent** (`alert.rs:340`). Batch `verdict` appends an empty user event (`alert.rs:622-629`).
-- **`claim_ownership` overwrites any existing owner** without a check (`alert.rs:413`).
-- **Batch counts alerts as updated even when nothing changed** for `status`, `priority`, `ownership` and `verdict` (`alert.rs:591-625`).
-- **Alert writes need only `AuthUser` and write no audit log.** Only `alert.events` records the change (`alert.rs:151-639`).
-- **Add-label trims labels; remove-label does not** (`alert.rs:177` against `alert.rs:227`).
-- **The `TRIAGE` input alias** (`gantry-models/src/alert.rs:27`) does not work as a list filter value, because the filter compares against the stored `TRIAGED` (`alert.rs:68`).
-- **Labels containing spaces** are stored space-joined in `labels_text` (`datastore.rs:8043-8049`), so a token search can match part of a multi-word label.
-- **Query language departs from Lucene:**
-  - Wildcards stay active inside quoted values (`query.rs:851`).
-  - The implicit operator is AND, not OR (`query.rs:522-525`).
-  - `+` in a URL query string decodes to a space, which affects `sort=+field`.
-- **`search/all` hides query errors.** Per-index errors are swallowed (`datastore.rs:6800-6802`), so an invalid query returns 200 with zero results instead of 400.
-- **`PUT /service/{name}` does not clearance-check `default_result_classification`.** It calls `markings().normalize_classification` directly instead of `normalize_and_check_classification` (`service.rs:244-246`).
-- **`PUT /service/{name}` stores `"[REDACTED]"` literally** in `config` and `submission_params` (`service.rs:64`). `accepts` is called a regex but is never compiled (`service.rs:224-231`).
-- **Generated signature IDs include `source` without slugifying it** (`signature.rs:198-203`), so IDs can contain characters such as `/` or spaces.
-- **Signature PUT accepts empty `data`** for non-YARA types (`signature.rs:291-293`).
-- **In `lists.rs`, the `!user.is_admin` branches cannot be reached** because the handlers require `AdminUser` (`lists.rs:181, 192`).
-- **The "blank source classification inherits the entry classification" rule** (`lists.rs:219-221`) only applies to an explicit `""`. An omitted source classification is set to `"TLP:CLEAR"` by serde (`gantry-models/src/lists.rs:68`).
-- **The source name `"analyst"` is silently replaced** with the caller's username (`lists.rs:181`).
-- **Merging into an existing list entry** never updates `hashes`, `tag`, `signature` or `file`. Sources beyond 64 are dropped silently (`lists.rs:347-369`).
-- **The badlist search schema has no `sig_name` column** (`datastore.rs:775-848`) while the safelist does (`datastore.rs:898-902`). A `signature.name:` query on the badlist falls back to a JSON-path substring match.
-- **List hashes are not validated** for format or length, and are stored un-lowercased in the document (lowercased only in the indexed columns; `datastore.rs` upsert).
-
-### B.3 CDR, Gatekeeper, DLP, SBOM, feeds, intelligence, TIP and STIX
-
-**Stale or inaccurate doc comments**
-- `gatekeeper.rs:1034,1110`: the doc comments say `POST /api/v4/intel/feeds/import`, but the route is `/api/v4/feeds/import` (`routes/mod.rs:82`).
-- `gatekeeper.rs:1279`: the doc comment says `POST /api/v4/intel/ioc/lookup`, but the route is `/api/v4/intel/ioc` (`routes/mod.rs:90`).
-- `gatekeeper.rs:1704-1706`: the doc comment says the AV health check covers "local Microsoft Defender (`mdatp`)". The code probes ClamAV, MetaDefender Core and ICAP multi-AV, and returns `icap_multi_av`. There is no mdatp probe.
-- `gantry-models/src/gatekeeper.rs:317`: the documented stage statuses leave out `unsupported` and `error`, which `gantry-core/src/gatekeeper.rs:476,553` emit.
-- `tip.rs:3`: the doc comment says connectors are stored "AES-256-GCM at rest" unconditionally. The handler reports `encrypted_at_rest: state.db().is_encrypted()` (`tip.rs:207`), so encryption depends on datastore configuration.
-
-**Inconsistent responses and protections**
-- `gatekeeper.rs:407-425`: profile delete has no built-in protection at the route. The store only protects `default` (`datastore.rs:4305`). It returns 200 `deleted:false` for a missing profile, where CDR delete returns 404 (`cdr.rs:565-569`), and it writes a `success` audit entry even when nothing was deleted. Profile delete also has no reference check.
-- `gatekeeper.rs:729-769`: DLP delete also returns 200 `deleted:false` for a missing policy.
-- `gatekeeper.rs:705`: `PUT /dlp/policy/{name}` requires `name` in the body (no serde default, `dlp.rs:141`) and then overwrites it with the path. Unlike the CDR and Gatekeeper PUTs, it replaces the whole policy instead of merging.
-- `gatekeeper.rs:376-382`: Gatekeeper `PUT` does not check that `cdr_policy_name` / `dlp_policy_name` exist. Errors only show up at evaluate time (404).
-- List response shapes differ: CDR policy list returns a bare array (`cdr.rs:472-479`); Gatekeeper and DLP lists return `{items,total}` (`gatekeeper.rs:314,694`).
-- Name rules differ: CDR policy names allow `.` and have no length limit (`cdr.rs:503-511`); Gatekeeper and DLP names are 1–64 characters with no `.` (`gatekeeper.rs:80-93`).
-- `tip.rs:452,475`: STIX exports use `ensure_accessible` (403), not `ensure_accessible_or_not_found` (404). This reveals that inaccessible submissions and alerts exist.
-
-**`/cdr/protect` behaviour**
-- `cdr.rs:916-941`: with `format=binary`, an outcome of `clean` with no sanitised bytes would return 422 with the message "was disallowed by CDR policy". Whether engines ever return `clean` without bytes is (meaning not evident from code).
-- `cdr.rs:942-947`: the binary 422 response is an envelope with a non-null `api_response`, unlike the standard error envelope.
-- `cdr.rs:145-148`: archive member `original_size` / `sanitized_size` aliases are always 0.
-- `cdr.rs:833-855`: for non-admin callers, a dynamic policy is limited only for resource limits. Content switches can be loosened per request.
-
-**Intelligence endpoints**
-- `gatekeeper.rs:1591`: IOC cache hits set `cached = false`, so the `cached` field is never true from this route.
-- `gatekeeper.rs:1479-1482,1583`: the offline result reports `metadefender_configured: false` even when it is returned because of the egress-classification lift while MetaDefender is configured.
-- `tip.rs:313`: TIP sync writes badlist entries without the merge used by `/feeds/import` (`gatekeeper.rs:1048-1086`). A sync can therefore re-enable disabled entries, clear expiries, or replace provenance.
-- `tip.rs:177-178`: on update, `collection_id` and `opencti_connector_id` are not kept when omitted (secrets are). Secrets cannot be cleared through the API.
-
-**`docs/api-contract.md` lines 57–64 against the code**
-- Line 59 says the list includes "built-in … and custom". That matches, but the response is a bare array, which the contract does not show.
-- Line 61's "41 switches + `sys` limits" matches the count (10 PDF + 14 OOXML + 5 HTML/SVG + 2 image + 10 archive).
-- Line 61 does not mention that `PUT` merges partially, that built-in names can be edited, or that `on_disallowed_member` accepts lenient strings.
-- Line 62 does not mention the 409 when Gatekeeper profiles reference the policy, or that deleting a built-in returns 400 (not 403).
-- Line 64 leaves out `X-Filename` / `X-File-Name`, `X-File-Password`, the multipart `password` / `file_password` parts, base64 encoding of `X-Gantry-Policy-Json`, the 64 KiB dynamic-policy cap, the 422 on binary disallow, and the binary security headers (CSP sandbox, `no-store`, `nosniff`).
-- Line 58's `1001..9006` is the overall span. IDs are sparse (64 assigned), and the reserved ranges in `gantry-models/src/cdr.rs:6-13` go up to x019/x029.
-- None of the Gatekeeper, DLP, SBOM, feeds, IOC, AV-health, MetaDefender, TIP or STIX endpoints appear anywhere in `docs/api-contract.md`.
-
-### B.4 Transfers, quarantine and shares
-
-- **Wrong paths in doc comments.** The handler doc comments for `CreateShareRequest`, `list_shares`, `create_share` and `revoke_share` give the path as `/api/v4/transfer/share[/{id}]` (`transfers.rs:2765, 2814, 2849, 3105`). The registered routes are `/api/v4/shares` and `/api/v4/shares/{id}` (`routes/mod.rs:196–200`).
-- **Body-limit overflow returns 400, not 413.** On the 100 MiB routes, a body that exceeds the route limit surfaces as 400 because read errors are mapped to `BadRequest` (`1474–1491`, `1558–1560`, `1606–1608`, `3228–3246`, `3264–3276`).
-- **Default policy differs.** `resolve_directional_policy` defaults an empty name to `bidirectional-controlled` (`155–156`), while submit defaults to `one-way-low-to-high` (`1618–1619`). There is no practical effect, because submit never passes an empty name.
-- **Role matching differs.** `caller_has_explicit_role` (`843–845`) does not trim role strings. `gantry_models::user_has_role` (`transfer.rs:29–40`) does.
-- **Persistent passphrase counter never resets.** `failed_passphrase_attempts` is only ever incremented (`datastore.rs:5278–5312`). A successful passphrase clears only the in-memory window (`transfers.rs:1234`), so 10 lifetime failures revoke a share.
-- **Gatekeeper block yields `pending_review`.** A Gatekeeper block (`decision.allowed == false`) on submit produces `pending_review`, not `rejected`. Only content-inspection `block_recommended` produces `rejected` (`1918–1924`).
-- **Write-only shares skip file checks.** `write_only` shares store any supplied `file_sha256` without existence, clearance or release checks (`3005–3010`).
-- **Built-in overrides cannot be removed.** `PUT` accepts overrides of built-in policies, but `DELETE` refuses all built-in names (`datastore.rs:4494–4503`).
-- **Audit result on no-op delete.** `directional_policy.delete` is audited with result `success` even when `deleted` is `false` (`transfers.rs:1350–1356`).
-- **PUT body still needs `name`.** The PUT body must include `name`, because `DirectionalPolicy.name` has no serde default, even though the path value overwrites it (`transfer.rs:121`, `transfers.rs:1302`).
-
-### B.5 Connectors, MFA, SSO, directory, receipts, diode and structured data
-
-- Doc comments use the singular path `/api/v4/transfer/connector…` (`transfers.rs:3602, 3615, 3698, 3719`); the routes are `/api/v4/transfer/connectors…` (`routes/mod.rs:185-195`).
-- The `oidc_authorize` doc comment says `GET /api/v4/auth/sso/{id}/authorize` (`transfers.rs:4873`); the route is `/api/v4/auth/oidc/{id}/authorize` (`routes/mod.rs:228`).
-- The `oidc_callback` rustdoc block (`transfers.rs:4998-5005`) sits above `sanitize_oidc_audit_fragment`, so it documents the wrong item.
-- `TransferConnector` requires `id`, `name`, `watch_subdir`, `output_subdir` and `quarantine_subdir` in the body (no serde default, `transfer.rs:600-609`), even though `id` is overwritten from the path. `SsoProviderConfig` likewise requires `id`, `name`, `issuer_url` and `client_id` (`transfer.rs:750-765`).
-- `put_connector` accepts client-supplied runtime counters (`last_run`, `files_processed`, `files_quarantined`) and stores them unchanged (`transfers.rs:3620-3677`).
-- `poll_interval_secs` is clamped to a minimum of 5, but scheduled runs are at least 10 seconds apart.
-- For SharePoint, `delete_source_after_ingest` does not delete the remote item, unlike the other remote kinds.
-- `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
-- `DirectoryConfig` is stored but nothing reads it for LDAP sync. `bind_password_env` has no `GANTRY_*` namespace restriction (`transfers.rs:5553`), unlike `client_secret_env` and `secret_env`.
-- In ingest, `payload_sha256` (`stored_sha`) is the hash of `effective_bytes`. When Gatekeeper produces output bytes, the filestore key is the hash of those bytes instead (`transfers.rs:6405-6409`).
-- The ingest error text repeats itself for crypto failures: `"Diode bundle cryptographic verification failed: diode bundle cryptographic verification failed"` (`transfers.rs:6333` with `diode.rs:314`).
-- The structured guard's empty-payload error reads `"Structured payload payload cannot be empty"` (`transfers.rs:748` with `6480`).
-- `mfa_verify` in `--no-auth` mode still revokes all API keys and deletes all sessions for `admin`, but issues no replacement session (`transfers.rs:4540-4553`).
-- `oidc_callback` clears the `gantry_oidc_binding` cookie only on success (`transfers.rs:5484`). Failure paths leave it in place until `Max-Age` expires. The OIDC state is consumed before the binding check (`transfers.rs:5045`).
-
-### B.6 System, users and worker API
-
-**Comparison with `docs/api-contract.md` lines 122-148:**
-- **Line 138 (sink body).** Lists only four kinds and omits `splunk_hec` and `mde_indicators` (`system.rs:967-1130`). It also omits these body fields: `id`, `ca_cert_pem`, `tls_server_name`, `hec_token`, `sourcetype`, `source` and all MDE fields. It shows `target` as required, but it is optional (`system.rs:780-781`).
-- **Line 138 (`ndjson_path`).** Says the path is confined to `GANTRY_DATA_DIR`. The code confines it to the parent of the filestore root, and bare file names go to `{data_dir}/sinks/` (`system.rs:870-895`).
-- **Line 140 (sink test).** Documents only `{ success: true, message }`. Failures also return 200, with `success: false` (`system.rs:1183-1186`).
-- **Line 129 (`/healthz`).** Shows `{ status: "ok" }`. The response also includes `version` (`system.rs:137-140`).
-- **Line 131 (`/system/status`).** Gives only the administrator shape. Non-administrators get a reduced shape, and the administrator shape also has `sandbox_mode` and `seccomp_supported` (`system.rs:664-699`).
-- **Endpoints missing from the contract:**
-  - `/readyz`
-  - `/metrics`
-  - `/api/v4/system/mde`
-  - `/system/audit`, `/system/audit/verify` and `/system/audit/export`
-  - `/system/sinks/{id}/dlq` and `/system/sinks/{id}/dlq/replay`
-  - `DELETE /api/v4/user/{username}/mfa`
-  - `POST /api/v1/service/task/poll`
-- **Line 142 (worker auth).** Says "or Admin", but an administrator is accepted only via an API key with `E` or `C`, never a session cookie (`auth.rs:344-366`).
-- **Lines 144 and 146 (worker files).** Do not mention that downloads and uploads need an active task lease (`worker.rs:353-366, 410-417`).
-- **Lines 123 and 126 (users).** Do not say that `GET /user/{username}` and user settings are limited to the user themself or an administrator.
-- **Line 127 (user settings).** Does not say that `POST /user/settings/{username}` replaces the whole object.
-
-**Code-level issues:**
-- **`user.rs:337-342` vs `user.rs:318-319` and `359-360`.** Shares and workflows are revoked whenever credentials are revoked, including on a password change alone. The audit detail still records `shares_and_workflows_revoked: false` in that case.
-- **`worker.rs:146`.** An upload without `X-Task-Id` is charged to whichever lease `HashMap` iteration returns first, which is non-deterministic.
-- **`worker.rs:208-212, 220-225`.** A missing `service` parameter is rejected by Axum with a plain-text 400 before the enveloped `Query parameter 'service' is required` check runs. `POST /task/poll` (`mod.rs:428`) reads only the query string.
-- **`system.rs:1197`.** `GET /dlq` requires the sink to be registered in memory, so dead-letter rows for deleted sinks cannot be inspected. Replay (`sinks.rs:2549-2600`) bypasses the `enabled` and `min_score` checks.
-- **`system.rs:225-229` vs `crates/gantry-core/src/registry.rs:410-414`.** The help text for `gantry_external_queue_depth` says "Pending tasks", but the value counts in-flight tasks too.
-- **`system.rs:518-528`.** The export signature covers the CSV after formula neutralisation (`system.rs:411-421`). For fields starting with `=`, `+`, `-` or `@`, entry hashes therefore cannot be recomputed directly from CSV values. The JSON export uses the raw `ts_raw` and `detail_json_raw` and is suitable for hash verification.
-- **`datastore.rs:6287-6320`.** Export date and action filtering reads the whole `audit_log` table in Rust on every call, and `verify_audit_chain` is also run on every export.
-- **Username trimming.** `user.rs:98` trims the username for `POST`, but `GET` and `DELETE` (`user.rs:55, 457, 482`) use the raw path value. Lookups are case-sensitive, while the deleted-username tombstone check is case-insensitive (`datastore.rs:3516-3524`).
-- **`user.rs:518-539`.** Settings updates write no audit entry, and `settings.classification` is not validated against the user's clearance (also `user.rs:415-418`).
-- **`auth.rs:21`.** The doc comment says `AdminUser` requires the `E` ACL. `has_extended()` (`auth.rs:39-43`) also accepts `C`.
-
-### B.7 MCP, WebSockets and OpenAPI
-
-- **docs/api-contract.md:151-156:** the doc says MCP exposes "17 tools". The code defines and ACL-maps **23** (mcp.rs:126-394 and 398-443).
-  - The doc list omits `list_gatekeeper_profiles`, `scan_dlp`, `assess_sbom`, `enrich_ioc`, `list_directional_policies` and `list_quarantine`.
-  - The OpenAPI summary at openapi.rs:1070 correctly says 23.
-- **docs/api-contract.md:154-155:** only `list_sinks` is marked *(Admin)*. The code also requires effective admin for `add_badlist` and `add_safelist` (mcp.rs:400, 1082).
-- **docs/api-contract.md:151:** the doc lists `initialize`, `tools/list` and `tools/call`. The handler also answers `ping` and `notifications/initialized` (mcp.rs:105).
-- **Undocumented tool arguments the handler accepts:**
-  - `add_badlist` accepts `signature_name` and `classification` (mcp.rs:1120, 1182), and `add_safelist` accepts `classification`. Neither appears in its `inputSchema`.
-  - `disarm_file` and `protect_file` accept `name` as an alias for `filename` (mcp.rs:762, 801).
-- **`scan_dlp` schema (mcp.rs:346)** offers `custom` as a policy, but there is no special handling. An unknown name with no stored policy silently becomes the default preset (dlp.rs:222-227). The schema also does not express that one of `sha256` or `content` is required.
-- **`submit_content`:** its `wait` timeout silently returns the in-progress submission.
-- **`triage_alert` (mcp.rs:653-711)** appends an `AlertEvent` even when no field changed, and writes no audit-log entry. By contrast, the MCP badlist and safelist upserts do write one (mcp.rs:1250, 1313).
-- **Spec and code disagree on `McpJsonRpcRequest` (openapi.rs:1366-1374):**
-  - The spec marks `jsonrpc` required, but the code accepts it missing (mcp.rs:34-35).
-  - The spec's `method` enum omits `notifications/initialized`.
-  - The spec's `id` is untyped (`{}`), but the code rejects object, array and float ids (mcp.rs:23-30).
-- **Batch and parse errors:** there is no JSON-RPC batch support and no -32700. Malformed or array bodies produce axum's plain-text rejection instead of a JSON-RPC error object (mcp.rs:81).
-- **docs/api-contract.md:167-168:** the submission-stream field list `{ type, sid, sha256?, service?, score?, key?, submission? }` omits `message` (on `error`) and `parent_sha256` and `name` (on `file_extracted`) (events.rs:20-33).
-- **docs/api-contract.md:169-170:** the `/ws/events` types match the code (events.rs:43-49). The doc does not mention clearance filtering, heartbeat field stripping for non-admins, the 16-per-user and 128-global connection limits, or the 5 s revalidation.
-- **Inconsistent heartbeats for non-admins.** The initial heartbeat includes clearance-scoped `counts` (ws.rs:466-479), but periodic heartbeats are stripped to `timestamp` and `uptime_secs` (ws.rs:576-588). The housekeeping comment says global counts are omitted for this reason (housekeeping.rs:248-250).
-- **No close codes.** Every server close is `Message::Close(None)` (ws.rs:333, 350, 371, 376, 385, 393, 406, 453, 495, 503), so clients cannot tell an auth revocation from a normal completion.
-- **docs/api-contract.md:131:** the doc says the OpenAPI spec has "47 paths". It actually has **95 path keys and 112 operations** (openapi.rs:79-1115), against 138 router paths. The 43 router paths in the table above are missing, including both WebSocket routes.
-- **openapi.rs:5-7** describes the spec as covering the "REST v4 API". That is incomplete: the TIP/STIX intel routes, API-key management, logout, per-alert mutation routes, per-ID signature, badlist, safelist, heuristic, service and workflow routes, user management, the sink DLQ routes and `/api/v1/service/task/poll` are all absent.
-
-### B.8 ICAP and SMTP
-
-- **204 reason phrase.** `docs/ICAP_MFT_INTEROP.md:35` says `204 No Content`, but the code sends `ICAP/1.0 204 No Modifications Needed` (`icap.rs:1265`).
-- **Service paths.** `docs/ICAP_MFT_INTEROP.md:33-37` presents `/respmod` and `/reqmod` as distinct services. The code ignores the URI path completely; only the method and `?policy=` matter (`icap.rs:360-379, 1672-1694`).
-- **"Every response" headers.** `docs/ICAP_MFT_INTEROP.md:42` says every response carries `X-Gantry-CDR-Outcome`, `X-Gantry-CDR-Policy`, `X-Applied-Policy` and `X-Gantry-Result-Code`. OPTIONS and all error replies (400/404/405/408/500/503) carry none of them (`icap.rs:362-374, 1284-1297`). The 200 passthrough for empty or `null-body` requests also leaves out `X-Gantry-CDR-Engine` (`icap.rs:526-538, 557-569`).
-- **Missing policy not always a 404.** The comment at `icap.rs:579-580` says a missing explicit `?policy=` returns ICAP 404. Two paths skip that:
-  - requests with no body or an empty body return clean 204/200 without looking up the policy (`icap.rs:515-576`);
-  - RESPMOD 206/`Content-Range` responses are blocked before the lookup (`icap.rs:485-511`), so a request naming a policy that does not exist gets a 403 block, not a 404.
-- **206 status wording.** `docs/ICAP_MFT_INTEROP.md:40` says 206 responses "fail closed (`403 Forbidden`)". The ICAP status is actually `200 OK` with an **encapsulated** HTTP 403 (`icap.rs:1127-1158`).
-- **503 in TLS mode.** The 503 at the connection limit is only written in plain mode; ICAPS connections are closed with no reply (`icap.rs:258-263`). No doc mentions this.
-- **Policy name case.** Policy lookup is case-sensitive in SQL (`gantry-store/src/datastore.rs:4190`), while the `default`/`named` source label is chosen without regard to case (`icap.rs:584-588`).
-- **Unread Squid option.** `docs/ICAP_MFT_INTEROP.md:86` sets `icap_send_client_ip on`, but the server never reads `X-Client-IP`.
-- **"curl" with no curl example.** `docs/ICAP_MFT_INTEROP.md:104` says to probe "with `curl` or `openssl s_client`" but gives only an `openssl` example.
-- **`/metrics` access.** `docs/ICAP_MFT_INTEROP.md:112` does not say that `/metrics` is admin-only by default (`routes/system.rs:177-183`).
-- **Implied default port 1344.** `README.md:59,67,87,104,225` and `docs/ARCHITECTURE.md:34` describe the ICAP server as running on `:1344`. ICAP is actually off unless `GANTRY_ICAP_BIND` is set, and there is no default port (`config.rs:79-81`, `main.rs:281-288`). `README.md:184` states this correctly.
-- **SMTP attachment coverage.** The module doc (`smtp_gateway.rs:3-5`) says "every … MIME attachment" is inspected. Two gaps:
-  - Only top-level parts with `filename=` or `name=` are inspected; nested multiparts are not descended into (`:539-565`).
-  - Quoted-printable bodies are not decoded before inspection (`:424-429, 569-579`).
-- **SMTP metrics never exposed.** `SmtpGatewayMetrics` and `SmtpGatewayStatus` exist (`smtp_gateway.rs:71-114`), but nothing serves them through an API or `/metrics` (`main.rs:378`).
-- **8BITMIME not preserved.** `8BITMIME` is advertised (`smtp_gateway.rs:229`), but the multipart rebuild and the upstream relay go through `String::from_utf8_lossy` (`:541, 711, 912`). Non-UTF-8 8-bit content, and non-base64 binary attachments, can be changed.
-- **SIZE checked late.** `SIZE` is advertised (`smtp_gateway.rs:229`), but the `SIZE=` parameter on `MAIL FROM` is ignored. Oversize mail is only rejected (`552`) after the whole DATA phase has been received (`:294-309`).
-- **Hard-coded SMTP settings.** `gatekeeper_profile` (`email-gateway`) and `target_classification` (empty, meaning unrestricted) are fixed in `main.rs:387-388`, with no flag or environment variable to change them.
+**ICAP**
+- The path of the request is ignored: only the method and `?policy=` count.
+- An unknown `?policy=` gives 404 only if there is a body to check.
+- Above 100 connections, plain ICAP answers 503. ICAPS closes the connection.

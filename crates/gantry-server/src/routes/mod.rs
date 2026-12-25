@@ -391,6 +391,7 @@ pub fn api_router() -> Router<AppState> {
         // System & Help
         .route("/api/v4/system/status", get(system::system_status))
         .route("/api/v4/system/icap", get(system::system_icap))
+        .route("/api/v4/system/smtp", get(system::system_smtp))
         .route("/api/v4/system/mde", get(system::system_mde))
         .route("/api/v4/system/audit", get(system::list_audit_logs))
         .route(

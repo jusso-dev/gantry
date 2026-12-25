@@ -19,13 +19,6 @@ import { Field } from '../components/Field';
 
 type IntakeMode = 'file' | 'payload';
 
-const PRIORITY_OPTIONS = [
-  { label: 'Low (500)', value: 500 },
-  { label: 'Medium (1000)', value: 1000 },
-  { label: 'High (1500)', value: 1500 },
-  { label: 'Critical (2000)', value: 2000 },
-];
-
 export function SubmitPage() {
   const navigate = useNavigate();
   const { user } = useAuth();
@@ -46,8 +39,11 @@ export function SubmitPage() {
     () => classificationChoices(user?.classification_definition),
     [user?.classification_definition],
   );
-  const [classification, setClassification] = useState<string>(unrestricted);
-  const [priority, setPriority] = useState<number>(1000);
+  // The person's own default, as for submissions through the API.
+  const ownDefault = user?.settings?.classification ?? '';
+  const [classification, setClassification] = useState<string>(
+    classificationOptions.includes(ownDefault) ? ownDefault : unrestricted
+  );
   const [ttl, setTtl] = useState<number>(30);
   const [maxDepth, setMaxDepth] = useState<number>(5);
   const [deepScan, setDeepScan] = useState(false);
@@ -136,7 +132,6 @@ export function SubmitPage() {
           ? `Inspection of ${files.map((f) => f.name).join(', ')}`
           : `Inspection of ${payloadName.trim() || payloadText.trim().slice(0, 60)}`),
       classification,
-      priority,
       ttl,
       max_depth: maxDepth,
       deep_scan: deepScan,
@@ -396,20 +391,6 @@ export function SubmitPage() {
                     {classificationOptions.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-
-                <Field label="Priority">
-                  <select
-                    value={priority}
-                    onChange={(e) => setPriority(Number(e.target.value))}
-                    className="g-input"
-                  >
-                    {PRIORITY_OPTIONS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.label}
                       </option>
                     ))}
                   </select>

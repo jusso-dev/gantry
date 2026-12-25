@@ -14,8 +14,8 @@ use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
 const MAX_BATCH_ALERT_IDS: usize = 200;
-const MAX_LABELS_PER_REQUEST: usize = 50;
-const MAX_LABEL_LEN: usize = 128;
+pub(super) const MAX_LABELS_PER_REQUEST: usize = 50;
+pub(super) const MAX_LABEL_LEN: usize = 128;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListAlertsQuery {

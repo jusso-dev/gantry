@@ -23,6 +23,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::icap::IcapStatus;
 use crate::response::{ok, ApiJson};
 use crate::routes::transfers::caller_can_audit;
+use crate::smtp_gateway::SmtpGatewayStatus;
 use crate::state::AppState;
 
 const STORAGE_BYTES_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -306,6 +307,26 @@ pub async fn prometheus_metrics(
         "gantry_icap_upload_policy_blocks_total {}\n",
         icap.upload_blocked_count
     ));
+
+    let smtp = state.smtp_status();
+    if smtp.enabled {
+        out.push_str("# HELP gantry_smtp_messages_total Messages that the mail gateway received, by what became of them.\n");
+        out.push_str("# TYPE gantry_smtp_messages_total counter\n");
+        for (result, count) in [
+            (
+                "unchanged",
+                smtp.messages_forwarded
+                    .saturating_sub(smtp.messages_sanitised),
+            ),
+            ("sanitised", smtp.messages_sanitised),
+            ("quarantined", smtp.messages_quarantined),
+            ("error", smtp.errors_total),
+        ] {
+            out.push_str(&format!(
+                "gantry_smtp_messages_total{{result=\"{result}\"}} {count}\n"
+            ));
+        }
+    }
 
     out.push_str("# HELP gantry_siem_sink_events_total SIEM sink delivery counters.\n");
     out.push_str("# TYPE gantry_siem_sink_events_total counter\n");
@@ -794,6 +815,14 @@ pub async fn system_icap(
     AuthUser(_user): AuthUser,
 ) -> ApiResult<ApiJson<IcapStatus>> {
     ok(state.icap_status())
+}
+
+/// `GET /api/v4/system/smtp`
+pub async fn system_smtp(
+    State(state): State<AppState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<ApiJson<SmtpGatewayStatus>> {
+    ok(state.smtp_status())
 }
 
 /// `GET /api/v4/system/classification`

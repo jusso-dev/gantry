@@ -13,7 +13,7 @@ export const PAGES: DocPage[] = [
     group: 'Reference',
     title: 'API overview',
     summary:
-      'How to authenticate to the Gantry API, the conventions every endpoint follows, and the key endpoints in each group. Gantry exposes 168 method and path pairs; the full Markdown reference on GitHub documents every one.',
+      'How to authenticate to the Gantry API, the conventions every endpoint follows, and the key endpoints in each group. Gantry exposes 169 method and path pairs; the full Markdown reference on GitHub documents every one.',
     sections: [
       {
         id: 'interfaces',
@@ -1085,6 +1085,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
             },
             { cells: ['GET', '`/api/v4/system/status`', 'Server status, service summary and record counts.', 'User'] },
             { cells: ['GET', '`/api/v4/system/icap`', 'ICAP gateway status and counters.', 'User'] },
+            { cells: ['GET', '`/api/v4/system/smtp`', 'Mail gateway status and counters.', 'User'] },
             {
               cells: [
                 'GET',
@@ -1282,7 +1283,7 @@ icap://<gantry-host>:1344/reqmod?policy=default`,
         id: 'full-reference',
         heading: 'Full API reference',
         paragraphs: [
-          'This page lists the key endpoints in each group. The full Markdown reference documents all 168 method and path pairs with every parameter, response field, error message and the discrepancies found between the code and older documentation.',
+          'This page lists the key endpoints in each group. The full Markdown reference documents all 169 method and path pairs with every parameter, response field, error message and the discrepancies found between the code and older documentation.',
         ],
         table: {
           headers: ['Document', 'What it covers'],

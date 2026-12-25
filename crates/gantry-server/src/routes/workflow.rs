@@ -11,7 +11,29 @@ use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
+use crate::routes::alert::{MAX_LABELS_PER_REQUEST, MAX_LABEL_LEN};
 use crate::state::AppState;
+
+/// The labels that a workflow puts on alerts have the limits of those that people put on them.
+fn checked_labels(labels: Vec<String>) -> ApiResult<Vec<String>> {
+    if labels.len() > MAX_LABELS_PER_REQUEST {
+        return Err(ApiError::BadRequest(format!(
+            "Too many labels (maximum {MAX_LABELS_PER_REQUEST})"
+        )));
+    }
+    let mut checked: Vec<String> = Vec::new();
+    for label in labels.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        if label.len() > MAX_LABEL_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "Label exceeds maximum length of {MAX_LABEL_LEN} bytes"
+            )));
+        }
+        if !checked.iter().any(|l| l == label) {
+            checked.push(label.to_string());
+        }
+    }
+    Ok(checked)
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListWorkflowsQuery {
@@ -167,7 +189,7 @@ pub async fn create_workflow(
         creation_date: now,
         last_edit: now,
         edited_by: user.username.clone(),
-        labels: input.labels.unwrap_or_default(),
+        labels: checked_labels(input.labels.unwrap_or_default())?,
         priority,
         status,
         enabled: input.enabled.unwrap_or(true),
@@ -244,7 +266,7 @@ pub async fn update_workflow(
             state.normalize_and_check_classification(&user, input.classification.as_deref())?;
     }
     if let Some(labels) = input.labels {
-        wf.labels = labels;
+        wf.labels = checked_labels(labels)?;
     }
     if input.priority.is_some() {
         wf.priority = parse_optional_priority(input.priority.as_deref())?;

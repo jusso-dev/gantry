@@ -205,6 +205,11 @@ async fn security_headers_and_csrf(
         None
     } else if path.starts_with("/api/v4/auth/") || path.starts_with("/api/v4/user/") {
         Some(Duration::from_secs(15))
+    } else if path.starts_with("/api/v4/ingest") {
+        // The caller says how long the scan may take. The rest is for the upload and the rebuild.
+        Some(Duration::from_secs(
+            120 + routes::ingest::MAX_INGEST_TIMEOUT_SECS,
+        ))
     } else if path.starts_with("/api/") {
         Some(Duration::from_secs(120))
     } else {

@@ -220,7 +220,6 @@ interface IocReputationResult {
   total_sources: number;
   verdict: string;
   categories: string[];
-  cached: boolean;
   raw_summary?: Record<string, unknown>;
 }
 
@@ -3174,10 +3173,6 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       <span className="text-[var(--color-rule-strong)]">·</span>
                       <span className="text-[var(--color-ink-2)]">
                         Provider: <span className="font-mono">{iocResult.provider}</span>
-                      </span>
-                      <span className="text-[var(--color-rule-strong)]">·</span>
-                      <span className="text-[var(--color-muted)]">
-                        {iocResult.cached ? 'Local cache' : 'Live check'}
                       </span>
                     </div>
                     <p className="font-mono text-xs font-medium text-[var(--color-ink)] break-all">

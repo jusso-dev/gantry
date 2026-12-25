@@ -18,7 +18,7 @@ use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
 const DEFAULT_INGEST_TIMEOUT_SECS: u64 = 30;
-const MAX_INGEST_TIMEOUT_SECS: u64 = 300;
+pub(crate) const MAX_INGEST_TIMEOUT_SECS: u64 = 300;
 const MAX_INGEST_METADATA_BYTES: usize = 64 * 1024;
 const MAX_INGEST_METADATA_ENTRIES: usize = 256;
 const MAX_INGEST_METADATA_VALUE_BYTES: usize = 4 * 1024;
@@ -55,7 +55,7 @@ async fn read_bounded_multipart_text(
     while let Some(chunk) = field
         .chunk()
         .await
-        .map_err(|e| ApiError::BadRequest(format!("Failed reading {label} field: {e}")))?
+        .map_err(|e| ApiError::unreadable(&format!("{label} field"), e))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ApiError::PayloadTooLarge(format!(
@@ -263,16 +263,17 @@ pub async fn ingest(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else if field_name == "json" || field_name == "params" {
@@ -409,7 +410,7 @@ pub async fn ingest(
     } else {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading ingest body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("ingest body", e))?;
         if raw.is_empty() {
             return Err(ApiError::BadRequest(
                 "Ingest request body cannot be empty".to_string(),
@@ -424,7 +425,7 @@ pub async fn ingest(
     };
 
     let normalized_classification =
-        state.normalize_and_check_classification(&user, classification_raw.as_deref())?;
+        state.declared_classification(&user, classification_raw.as_deref())?;
 
     let final_filename = filename.unwrap_or_else(|| "ingest.bin".to_string());
     let final_timeout = timeout_secs
@@ -447,6 +448,17 @@ pub async fn ingest(
         ..Default::default()
     };
 
+    // Before the scan, so that a misspelt name does not cost one.
+    let profile = match profile_name {
+        Some(name) => {
+            let profile = policies::gatekeeper_profile(state.db(), &name)?;
+            let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+            let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+            Some((profile, cdr_policy, dlp_policy))
+        }
+        None => None,
+    };
+
     let event = state
         .engine
         .scan_ingress_for_user(bytes, opts, &user.username, Some(&user.classification))
@@ -454,78 +466,76 @@ pub async fn ingest(
 
     // Callers forward the sanitized copy, so it is withheld unless the scan finished.
     let scan = ReleaseScan::from_event(&event);
-    let (cdr, sanitized_base64, gatekeeper) = if let Some(prof_name) = profile_name {
-        // When a Gatekeeper profile is specified, it strictly governs CDR/DLP/sanitized output
-        // so standalone `cdr=true` can never override or leak blocked/unredacted bytes (F-929ba0c5f9).
-        let profile = policies::gatekeeper_profile(state.db(), &prof_name)?;
-        let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
-        let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
-        let gk_bytes = post_bytes.unwrap_or_default();
-        let fname = event.file.name.clone();
-        let score = event.scan.score;
-        let cls = normalized_classification;
-        let sandbox = state.cdr_sandbox;
-        let mut eval = evaluate_gatekeeper_with_cdr(
-            &gk_bytes,
-            &fname,
-            score,
-            &cls,
-            &profile,
-            &cdr_policy,
-            &dlp_policy,
-            move |b, ft, fnm, pol| async move {
-                crate::cdr_sandbox::protect_bytes_with_isolation(b, ft, fnm, pol, sandbox).await
-            },
-        )
-        .await;
-        scan.enforce(&mut eval.decision);
-
-        let sanitized_b64 = if eval.decision.allowed {
-            eval.output_bytes
-                .as_ref()
-                .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
-        } else {
-            None
-        };
-        let cdr_rep = if run_cdr {
-            eval.cdr_report
-                .map(|analysis| cdr_report_from_analysis(analysis, None))
-        } else {
-            None
-        };
-        (cdr_rep, sanitized_b64, Some(eval.decision))
-    } else if run_cdr {
-        if let Some(raw_bytes) = post_bytes {
-            let default_policy = policies::cdr_policy(state.db(), "default")?;
-            let ftype = event.file.file_type.clone();
+    let (cdr, sanitized_base64, gatekeeper) =
+        if let Some((profile, cdr_policy, dlp_policy)) = profile {
+            // When a Gatekeeper profile is specified, it strictly governs CDR/DLP/sanitized output
+            // so standalone `cdr=true` can never override or leak blocked/unredacted bytes (F-929ba0c5f9).
+            let gk_bytes = post_bytes.unwrap_or_default();
             let fname = event.file.name.clone();
-            let (analysis, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(
-                raw_bytes,
-                ftype,
-                fname,
-                default_policy,
-                state.cdr_sandbox,
+            let score = event.scan.score;
+            let cls = normalized_classification;
+            let sandbox = state.cdr_sandbox;
+            let mut eval = evaluate_gatekeeper_with_cdr(
+                &gk_bytes,
+                &fname,
+                score,
+                &cls,
+                &profile,
+                &cdr_policy,
+                &dlp_policy,
+                move |b, ft, fnm, pol| async move {
+                    crate::cdr_sandbox::protect_bytes_with_isolation(b, ft, fnm, pol, sandbox).await
+                },
             )
-            .await
-            .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
-            let report = cdr_report_from_analysis(analysis, sanitized_opt);
-            // Fail closed on Disallowed or Unsupported: never return raw unsanitized bytes (X-a7271c4ff6).
-            let encoded = if !report.supported
-                || report.disallowed
-                || report.sanitized_bytes.is_empty()
-                || scan.hold_reason.is_some()
-            {
-                None
+            .await;
+            scan.enforce(&mut eval.decision);
+
+            let sanitized_b64 = if eval.decision.allowed {
+                eval.output_bytes
+                    .as_ref()
+                    .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
             } else {
-                Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
+                None
             };
-            (Some(report), encoded, None)
+            let cdr_rep = if run_cdr {
+                eval.cdr_report
+                    .map(|analysis| cdr_report_from_analysis(analysis, None))
+            } else {
+                None
+            };
+            (cdr_rep, sanitized_b64, Some(eval.decision))
+        } else if run_cdr {
+            if let Some(raw_bytes) = post_bytes {
+                let default_policy = policies::cdr_policy(state.db(), "default")?;
+                let ftype = event.file.file_type.clone();
+                let fname = event.file.name.clone();
+                let (analysis, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(
+                    raw_bytes,
+                    ftype,
+                    fname,
+                    default_policy,
+                    state.cdr_sandbox,
+                )
+                .await
+                .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
+                let report = cdr_report_from_analysis(analysis, sanitized_opt);
+                // Fail closed on Disallowed or Unsupported: never return raw unsanitized bytes (X-a7271c4ff6).
+                let encoded = if !report.supported
+                    || report.disallowed
+                    || report.sanitized_bytes.is_empty()
+                    || scan.hold_reason.is_some()
+                {
+                    None
+                } else {
+                    Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
+                };
+                (Some(report), encoded, None)
+            } else {
+                (None, None, None)
+            }
         } else {
             (None, None, None)
-        }
-    } else {
-        (None, None, None)
-    };
+        };
 
     ok(IngestResponse {
         event,

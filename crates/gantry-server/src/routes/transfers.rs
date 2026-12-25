@@ -1316,21 +1316,37 @@ pub async fn delete_directional_policy(
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
+    let shipped = DirectionalPolicy::builtins()
+        .into_iter()
+        .find(|policy| policy.name == normalized);
+    if let Some(shipped) = shipped {
+        let before = state.db().get_directional_policy(&normalized)?;
+        state.db().put_directional_policy(&shipped)?;
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "directional_policy.reset",
+            &normalized,
+            "success",
+            with_changes(json!({}), before.as_ref(), &shipped),
+        );
+        return ok(json!({ "deleted": false, "reset": true, "name": normalized }));
+    }
     refuse_if_connectors_use("directional policy", &normalized, &state, |conn| {
         &conn.directional_policy_name
     })?;
-    let deleted = state.db().delete_directional_policy(&normalized)?;
+    if !state.db().delete_directional_policy(&normalized)? {
+        return Err(ApiError::NotFound(format!(
+            "Directional policy '{normalized}' not found"
+        )));
+    }
     let _ = state.db().append_audit_log(
         &admin.username,
         "directional_policy.delete",
         &normalized,
         "success",
-        json!({ "deleted": deleted }),
+        json!({}),
     );
-    ok(json!({
-        "deleted": deleted,
-        "name": normalized,
-    }))
+    ok(json!({ "deleted": true, "name": normalized }))
 }
 
 /// Refuse to delete a profile or policy that connectors still name, because they would stop.
@@ -1469,16 +1485,17 @@ pub async fn submit_transfer(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else {
@@ -1547,7 +1564,7 @@ pub async fn submit_transfer(
     } else if content_type.starts_with("application/json") {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading JSON transfer body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("JSON transfer body", e))?;
         let body: SubmitTransferJsonBody = serde_json::from_slice(&raw)?;
         if filename.is_none() {
             filename = non_empty(body.filename);
@@ -1595,7 +1612,7 @@ pub async fn submit_transfer(
     } else {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading transfer body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("transfer body", e))?;
         raw.to_vec()
     };
 
@@ -1614,8 +1631,7 @@ pub async fn submit_transfer(
         .trim()
         .to_ascii_lowercase();
 
-    let mut classification =
-        state.normalize_and_check_classification(&user, classification_raw.as_deref())?;
+    let mut classification = state.declared_classification(&user, classification_raw.as_deref())?;
     let orig_sha = sha256_hex(&bytes);
     // Council H2 + X-e792af1393 + F-6f72d4650f: If this exact artifact already exists in
     // Gantry's file registry, lift the effective source classification fail-closed (never
@@ -3255,16 +3271,17 @@ pub async fn public_share_upload(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else if matches!(field_name.as_str(), "filename" | "name") && filename.is_none() {
@@ -3285,7 +3302,7 @@ pub async fn public_share_upload(
     } else if content_type.starts_with("application/json") {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading JSON upload body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("JSON upload body", e))?;
         let body: PublicShareUploadJsonBody = serde_json::from_slice(&raw)?;
         if filename.is_none() {
             filename = non_empty(body.filename);
@@ -3294,7 +3311,7 @@ pub async fn public_share_upload(
     } else {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading upload body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("upload body", e))?;
         raw.to_vec()
     };
 
@@ -5833,7 +5850,10 @@ async fn complete_oidc_login(
                 is_active: true,
                 password_hash,
                 api_keys: BTreeMap::new(),
-                settings: gantry_models::UserSettings::default(),
+                settings: gantry_models::UserSettings {
+                    classification: normalized_clearance.clone(),
+                    ..Default::default()
+                },
                 groups: verified.groups.clone(),
                 created: now,
                 last_login: Some(now),

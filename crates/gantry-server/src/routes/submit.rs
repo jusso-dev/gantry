@@ -248,11 +248,7 @@ fn merge_submission_params(
     let is_effective_admin = caller.is_effective_admin();
 
     let mut base = SubmissionParams {
-        classification: if user.settings.classification.trim().is_empty() {
-            state.markings().unrestricted().to_string()
-        } else {
-            user.settings.classification.clone()
-        },
+        classification: state.default_classification(user),
         deep_scan: user.settings.deep_scan,
         ignore_cache: user.settings.ignore_cache,
         ignore_filtering: user.settings.ignore_filtering,
@@ -436,7 +432,7 @@ pub async fn submit(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let file_name = field.file_name().map(str::to_string);
@@ -465,7 +461,7 @@ pub async fn submit(
                 let data = field
                     .bytes()
                     .await
-                    .map_err(|e| ApiError::BadRequest(format!("Failed reading file bytes: {e}")))?;
+                    .map_err(|e| ApiError::unreadable("file bytes", e))?;
                 files.push((fname, data.to_vec()));
             }
         }

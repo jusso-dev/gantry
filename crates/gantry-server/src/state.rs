@@ -15,6 +15,7 @@ use crate::client_ip::TrustedProxies;
 use crate::enterprise_auth::{ApiRateLimiter, OidcDiscoveryCache};
 use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
+use crate::smtp_gateway::{SmtpGatewayMetrics, SmtpGatewayStatus};
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
@@ -84,6 +85,8 @@ pub struct AppState {
     /// Seconds without activity before a browser session ends. 0 sets no limit.
     pub session_idle_secs: i64,
     pub icap_metrics: Arc<IcapMetrics>,
+    /// Address, mail server, and counters of the mail gateway, if it runs.
+    smtp_gateway: Option<(String, Option<String>, Arc<SmtpGatewayMetrics>)>,
     pub icap_config: IcapRuntimeConfig,
     pub cors_origins: Vec<String>,
     pub trusted_proxies: Arc<TrustedProxies>,
@@ -140,6 +143,7 @@ impl AppState {
             session_duration_secs: DEFAULT_SESSION_DURATION_SECS,
             session_idle_secs: i64::from(DEFAULT_SESSION_IDLE_MINUTES) * 60,
             icap_metrics: Arc::new(IcapMetrics::new()),
+            smtp_gateway: None,
             icap_config: IcapRuntimeConfig::default(),
             cors_origins: Vec::new(),
             trusted_proxies: Arc::default(),
@@ -260,6 +264,26 @@ impl AppState {
         self.icap_config = icap_config;
         self.icap_metrics = icap_metrics;
         self
+    }
+
+    /// The mail gateway runs here, listening on `bind` and passing mail on to `upstream`.
+    pub fn with_smtp_gateway(
+        mut self,
+        bind: String,
+        upstream: Option<String>,
+        metrics: Arc<SmtpGatewayMetrics>,
+    ) -> Self {
+        self.smtp_gateway = Some((bind, upstream, metrics));
+        self
+    }
+
+    pub fn smtp_status(&self) -> SmtpGatewayStatus {
+        match &self.smtp_gateway {
+            Some((bind, upstream, metrics)) => {
+                metrics.snapshot(true, Some(bind.clone()), upstream.clone())
+            }
+            None => SmtpGatewayMetrics::new().snapshot(false, None, None),
+        }
     }
 
     pub fn icap_status(&self) -> IcapStatus {
@@ -402,6 +426,31 @@ impl AppState {
                     "The file was not handed over, because that could not be recorded in the audit log. Ask an administrator to check the server's disk and log".to_string(),
                 )
             })
+    }
+
+    /// The marking of what `user` submits without saying which: the default in their settings, but
+    /// never more than they are cleared for.
+    pub fn default_classification(&self, user: &User) -> String {
+        let own = user.settings.classification.trim();
+        if own.is_empty() {
+            return self.markings().unrestricted().to_string();
+        }
+        match self.normalize_and_check_classification(user, Some(own)) {
+            Ok(own) => own,
+            Err(_) => user.classification.clone(),
+        }
+    }
+
+    /// The marking that `user` gives to something they submit, or else their default one.
+    pub fn declared_classification(
+        &self,
+        user: &User,
+        raw: Option<&str>,
+    ) -> Result<String, ApiError> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(self.default_classification(user)),
+            marking => self.normalize_and_check_classification(user, marking),
+        }
     }
 
     /// Normalize a classification string (falling back to unrestricted when empty),

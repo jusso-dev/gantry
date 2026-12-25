@@ -373,19 +373,37 @@ pub async fn delete_profile(
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
+    // The mail gateway and others name built-in profiles, so these only go back to how they were
+    // shipped.
+    if let Some(shipped) = builtin_profile_preset(&normalized) {
+        let before = state.db().get_gatekeeper_profile(&normalized)?;
+        state.db().put_gatekeeper_profile(&shipped)?;
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "gatekeeper_profile.reset",
+            &normalized,
+            "success",
+            with_changes(json!({}), before.as_ref(), &shipped),
+        );
+        return ok(json!({ "deleted": false, "reset": true, "name": normalized }));
+    }
     refuse_if_connectors_use("Gatekeeper profile", &normalized, &state, |conn| {
         &conn.profile_name
     })?;
-    let deleted = state.db().delete_gatekeeper_profile(&normalized)?;
+    if !state.db().delete_gatekeeper_profile(&normalized)? {
+        return Err(ApiError::NotFound(format!(
+            "Gatekeeper profile '{normalized}' not found"
+        )));
+    }
     let _ = state.db().append_audit_log(
         &admin.username,
         "gatekeeper_profile.delete",
         &normalized,
         "success",
-        json!({ "deleted": deleted }),
+        json!({}),
     );
     ok(json!({
-        "deleted": deleted,
+        "deleted": true,
         "name": normalized,
     }))
 }
@@ -420,16 +438,17 @@ pub async fn evaluate(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else {
@@ -466,7 +485,7 @@ pub async fn evaluate(
     } else if content_type.starts_with("application/json") {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading JSON request body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("JSON request body", e))?;
         let body: EvaluateJsonBody = serde_json::from_slice(&raw)?;
         if profile_name.is_none() {
             profile_name = non_empty(body.profile);
@@ -482,9 +501,9 @@ pub async fn evaluate(
         }
         decode_json_bytes(body.content, body.content_base64, "gatekeeper evaluate")?
     } else {
-        let raw = Bytes::from_request(req, &state).await.map_err(|e| {
-            ApiError::BadRequest(format!("Failed reading gatekeeper request body: {e}"))
-        })?;
+        let raw = Bytes::from_request(req, &state)
+            .await
+            .map_err(|e| ApiError::unreadable("gatekeeper request body", e))?;
         raw.to_vec()
     };
 
@@ -504,8 +523,7 @@ pub async fn evaluate(
     let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
     let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
 
-    let classification =
-        state.normalize_and_check_classification(&user, classification_raw.as_deref())?;
+    let classification = state.declared_classification(&user, classification_raw.as_deref())?;
 
     // Fail closed when payload > 10 MiB and run_scan is omitted so attackers cannot pad files
     // past the inline limit to silently skip malware scanning (X-73c94dd098 / F-929ba0c5f9).
@@ -703,9 +721,16 @@ pub async fn delete_dlp_policy(
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
     if is_builtin(&BUILTIN_DLP_POLICY_NAMES, &normalized) {
-        return Err(ApiError::BadRequest(format!(
-            "Cannot delete built-in DLP policy '{normalized}'"
-        )));
+        // Only changes to it are stored, so this brings back how it was shipped.
+        state.db().delete_dlp_policy(&normalized)?;
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "dlp_policy.reset",
+            &normalized,
+            "success",
+            json!({}),
+        );
+        return ok(json!({ "deleted": false, "reset": true, "name": normalized }));
     }
 
     // Prevent deleting a custom DLP policy still referenced by any Gatekeeper profile (X-b721ebec49).
@@ -723,16 +748,20 @@ pub async fn delete_dlp_policy(
         )));
     }
 
-    let deleted = state.db().delete_dlp_policy(&normalized)?;
+    if !state.db().delete_dlp_policy(&normalized)? {
+        return Err(ApiError::NotFound(format!(
+            "DLP policy '{normalized}' not found"
+        )));
+    }
     let _ = state.db().append_audit_log(
         &admin.username,
         "dlp_policy.delete",
         &normalized,
         "success",
-        json!({ "deleted": deleted }),
+        json!({}),
     );
     ok(json!({
-        "deleted": deleted,
+        "deleted": true,
         "name": normalized,
     }))
 }
@@ -764,16 +793,17 @@ pub async fn scan_dlp(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else {
@@ -805,7 +835,7 @@ pub async fn scan_dlp(
     } else if content_type.starts_with("application/json") {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading JSON DLP body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("JSON DLP body", e))?;
         let body: DlpScanJsonBody = serde_json::from_slice(&raw)?;
         if policy_name.is_none() {
             policy_name = non_empty(body.policy);
@@ -820,7 +850,7 @@ pub async fn scan_dlp(
     } else {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading DLP request body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("DLP request body", e))?;
         raw.to_vec()
     };
 
@@ -919,16 +949,17 @@ pub async fn assess_sbom(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else {
@@ -955,7 +986,7 @@ pub async fn assess_sbom(
     } else if content_type.starts_with("application/json") {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading JSON SBOM body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("JSON SBOM body", e))?;
         let body: SbomJsonBody = serde_json::from_slice(&raw)?;
         if filename.is_none() {
             filename = non_empty(body.filename);
@@ -964,7 +995,7 @@ pub async fn assess_sbom(
     } else {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading SBOM request body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("SBOM request body", e))?;
         raw.to_vec()
     };
 

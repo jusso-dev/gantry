@@ -733,16 +733,17 @@ pub async fn protect(
         while let Some(field) = multipart
             .next_field()
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading multipart field: {e}")))?
+            .map_err(|e| ApiError::unreadable("multipart field", e))?
         {
             let field_name = field.name().unwrap_or("").to_string();
             let part_filename = field.file_name().map(str::to_string);
 
             if field_name == "bin" || field_name == "file" || part_filename.is_some() {
                 if uploaded.is_none() {
-                    let data = field.bytes().await.map_err(|e| {
-                        ApiError::BadRequest(format!("Failed reading multipart file bytes: {e}"))
-                    })?;
+                    let data = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::unreadable("multipart file bytes", e))?;
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else {
@@ -778,7 +779,7 @@ pub async fn protect(
     } else {
         let raw = Bytes::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("Failed reading CDR request body: {e}")))?;
+            .map_err(|e| ApiError::unreadable("CDR request body", e))?;
         raw.to_vec()
     };
 

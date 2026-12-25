@@ -162,7 +162,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Enter the value and click Check reputation',
-            body: 'The server checks, in order: the local badlist, the local intel cache, enabled OpenCTI/MISP connectors, then MetaDefender Cloud if configured (30 lookups per minute per user). The result shows the verdict, provider, `Local cache` or `Live check`, detections and categories.',
+            body: 'The server checks, in order: the local badlist, the local intel cache, enabled OpenCTI/MISP connectors, then MetaDefender Cloud if configured (30 lookups per minute per user). The result shows the verdict, provider, detections and categories.',
           },
           {
             title: 'Understand restricted classifications',
