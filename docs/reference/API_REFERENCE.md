@@ -5043,8 +5043,8 @@ Source: `crates/gantry-server/src/routes/transfers.rs`, with models in `crates/g
 | `enforce_content_marking_match` | bool | `true` | Hold when an embedded marking exceeds the declared or target classification. |
 | `dirty_words` | string[] | `[]` | Redacted (emptied) for non-effective-admin callers on list. |
 | `blocked_caveats` | string[] | `[]` | For example `AUSTEO`, `AGAO`, `REL TO`. Redacted for non-admins on list. |
-| `mip_label_map` | object (string → string) | `{}` | Maps MIP label GUID or name to a PSPF/TLP level. |
-| `rms_encrypted_policy` | string | `"hold"` | The doc comment says `"hold"` or `"block"`. The value is not validated on PUT. |
+| `mip_label_map` | object (string → string) | `{}` | Maps the ID or name of a Purview label to a marking. A marking that does not exist is a 400. |
+| `rms_encrypted_policy` | string | `"hold"` | `"hold"` or `"block"`; anything else is a 400. |
 | `decryption_passwords` | string[] | `[]` | Passwords tried on encrypted ZIP/PDF files. Redacted for non-admins on list. |
 | `structured_schema_name` | string \| null | `null` | Not supported. A non-empty value is rejected with 400. |
 | `updated_at` | RFC 3339 datetime | now | Set by the server on PUT. |

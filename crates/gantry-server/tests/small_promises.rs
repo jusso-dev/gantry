@@ -241,3 +241,34 @@ async fn the_mail_gateway_shows_what_it_does() {
         false
     );
 }
+
+/// A policy that cannot do what it says is refused, and small mistakes are tidied up.
+#[tokio::test]
+async fn a_transfer_policy_is_checked_when_it_is_saved() {
+    let server = Server::new();
+    let boss = server.person("boss", true);
+    let path = "/api/v4/transfer/policy/ours";
+    let base = json!({
+        "name": "ours",
+        "mip_label_map": { "Board only": "tlp:amber" },
+        "dirty_words": ["Project Wattle", " ", "Project Wattle"],
+        "decryption_passwords": ["", " with spaces "],
+    });
+    let (status, reply) = server.call(&boss, "put", path, &base).await;
+    assert_eq!(status, 200, "{reply}");
+    let saved = self::reply(&reply);
+    assert_eq!(saved["mip_label_map"]["Board only"], "TLP:AMBER");
+    assert_eq!(saved["dirty_words"], json!(["Project Wattle"]));
+    assert_eq!(saved["decryption_passwords"], json!([" with spaces "]));
+    for (field, wrong) in [
+        ("mip_label_map", json!({ "Board only": "AMBRE" })),
+        ("mip_label_map", json!({ " ": "TLP:RED" })),
+        ("rms_encrypted_policy", json!("blokc")),
+        ("max_target_classification", json!("AMBRE")),
+    ] {
+        let mut policy = base.clone();
+        policy[field] = wrong;
+        let (status, reply) = server.call(&boss, "put", path, &policy).await;
+        assert_eq!(status, 400, "{field}: {reply}");
+    }
+}

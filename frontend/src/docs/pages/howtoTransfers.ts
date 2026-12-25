@@ -606,8 +606,8 @@ export const PAGES: DocPage[] = [
         ],
         callout: {
           tone: 'info',
-          title: 'Policies are read-only here',
-          body: 'There is no create, edit or delete for directional policies in the console. Administrators use `PUT` / `DELETE /api/v4/transfer/policy/{name}`.',
+          title: 'Changing policies',
+          body: 'Administrators make a policy with New policy, change one with Edit, and put a built-in one back with Reset. The form has the directions, approvals, checks, words and caveats that hold a file, Purview labels, and passwords for locked files. Changes also count for transfers that are waiting for approval.',
         },
       },
       {
@@ -942,7 +942,7 @@ export const PAGES: DocPage[] = [
             { cells: ['POST', '`/api/v4/transfer/quarantine/{id}/review`', 'Approver or admin', 'Decision buttons'] },
             { cells: ['GET', '`/api/v4/transfer/quarantine/{id}/download`', 'Submitter, approver, auditor or admin', 'Download'] },
             { cells: ['GET', '`/api/v4/transfer/policy`', 'Signed in', 'Policy cards and selects'] },
-            { cells: ['PUT, DELETE', '`/api/v4/transfer/policy/{name}`', 'Admin', 'Not in the console'] },
+            { cells: ['PUT, DELETE', '`/api/v4/transfer/policy/{name}`', 'Admin', 'New policy, Edit, Reset, Delete'] },
             { cells: ['POST', '`/api/v4/transfer/submit`', 'Signed in', 'Submit transfer'] },
             { cells: ['GET', '`/api/v4/gatekeeper/profile`', 'Signed in', 'Profile selects'] },
             { cells: ['GET, POST', '`/api/v4/shares`', 'Signed in', 'Share list, Create share'] },
@@ -959,7 +959,7 @@ export const PAGES: DocPage[] = [
           ],
         },
         paragraphs: [
-          'Diode bundle packaging and ingest, structured-payload validation, signed release receipts, transfer status lookup, the monthly report, directional policy editing and domain/route/rule management have no controls on this page.',
+          'Diode bundle packaging and ingest, structured-payload validation, signed release receipts, transfer status lookup, the monthly report and domain/route/rule management have no controls on this page.',
         ],
       },
     ],

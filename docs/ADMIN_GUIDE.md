@@ -402,7 +402,7 @@ Open **Sanitize & transfer → Transfers** (`/transfers`). The workspace has fou
 
 ### 1. Directional Transfer Policies (**Policies & submit** tab)
 
-Directional policies prevent unintended **high-to-low** data spills across security domains (`GET /api/v4/transfer/policy`, `PUT /api/v4/transfer/policy/{name}`).
+Directional policies prevent unintended **high-to-low** data spills across security domains. Change them under **Transfers → Policies & submit**, or with `PUT /api/v4/transfer/policy/{name}`.
 
 **Built-in policies:**
 

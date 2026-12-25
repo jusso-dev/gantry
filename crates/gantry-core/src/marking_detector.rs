@@ -2189,6 +2189,8 @@ fn parse_mip_labels(
             .iter()
             .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
             .map(|(_, v)| v.clone())
+            // A label that is mapped to something that is no marking is not mapped, so it is held.
+            .filter(|v| level_rank_for_engine(v, markings).is_some())
     };
     let mut out = Vec::new();
     for Copies { mut first, names } in by_guid.into_values() {
@@ -2616,6 +2618,37 @@ mod tests {
             "MSIP_Label_{LABEL}_Enabled={enabled}; MSIP_Label_{LABEL}_SiteId=x; \
              MSIP_Label_{LABEL}_Name={name}; MSIP_Label_{LABEL}_Method=Privileged"
         )
+    }
+
+    /// Nobody would notice that such a label protects nothing.
+    #[test]
+    fn a_label_with_a_mistyped_marking_is_held() {
+        let markings = ClassificationEngine::new(au_pspf_ism_config()).unwrap();
+        let text = format!(
+            "MSIP_Label_{LABEL}_Enabled=true; MSIP_Label_{LABEL}_Name=Board only; \
+             MSIP_Label_{LABEL}_Method=Privileged"
+        );
+        for (marking, target, is_held) in [
+            ("PROTECTED", "PROTECTED", false),
+            ("PROTECTED", "OFFICIAL", true),
+            ("PROTECED", "OFFICIAL", true),
+            ("", "PROTECTED", true),
+        ] {
+            let mut policy = DirectionalPolicy::preset_one_way_low_to_high();
+            policy
+                .mip_label_map
+                .insert(LABEL.to_string(), marking.to_string());
+            let report = inspect_file_markings_and_keywords(
+                text.as_bytes(),
+                "a.txt",
+                "TOP SECRET",
+                target,
+                &policy,
+                &markings,
+            );
+            let reasons = &report.hold_reasons;
+            assert_eq!(!reasons.is_empty(), is_held, "{marking}: {reasons:?}");
+        }
     }
 
     #[test]

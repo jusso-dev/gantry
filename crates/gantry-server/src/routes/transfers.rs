@@ -1207,6 +1207,13 @@ pub async fn list_directional_policies(
     caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
     let mut items = merged_directional_policies(&state)?;
+    for policy in &mut items {
+        // The policies that come with Gantry have it in another scheme than the one in use.
+        let limit = &mut policy.max_target_classification;
+        if let Ok(shown) = state.markings().normalize_classification(limit, true) {
+            *limit = shown;
+        }
+    }
     if !caller.is_effective_admin() {
         for p in &mut items {
             p.decryption_passwords.clear();
@@ -1254,6 +1261,34 @@ pub async fn put_directional_policy(
             .markings()
             .normalize_classification(&policy.max_target_classification, true)
             .map_err(|e| ApiError::BadRequest(format!("Invalid max_target_classification: {e}")))?;
+    }
+    for (label, marking) in &mut policy.mip_label_map {
+        if label.trim().is_empty() {
+            return Err(ApiError::BadRequest(
+                "A sensitivity label in 'mip_label_map' has no name".to_string(),
+            ));
+        }
+        *marking = state
+            .markings()
+            .normalize_classification(marking, true)
+            .map_err(|e| {
+                ApiError::BadRequest(format!("The marking for the label '{label}' is wrong: {e}"))
+            })?;
+    }
+    policy.rms_encrypted_policy = policy.rms_encrypted_policy.trim().to_ascii_lowercase();
+    if !matches!(policy.rms_encrypted_policy.as_str(), "hold" | "block") {
+        return Err(ApiError::BadRequest(
+            "'rms_encrypted_policy' has to be 'hold' or 'block'".to_string(),
+        ));
+    }
+    for list in [
+        &mut policy.dirty_words,
+        &mut policy.blocked_caveats,
+        &mut policy.decryption_passwords,
+    ] {
+        list.retain(|entry| !entry.trim().is_empty());
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|entry| seen.insert(entry.clone()));
     }
     // No schema registry exists, so a named schema could never be checked. Refuse the setting
     // rather than accept a control that does nothing.

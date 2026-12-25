@@ -30,7 +30,18 @@ import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
 import { CheckField, Field } from '../components/Field';
 import { SecretInput } from '../components/SecretInput';
+import { TransferPolicyDialog } from '../components/TransferPolicyDialog';
 import { useConfirm } from '../hooks/useConfirm';
+import {
+  asBoolean,
+  asNullableString,
+  asNumber,
+  asRecord,
+  asString,
+  asStringArray,
+} from '../lib/records';
+import { readTransferPolicy } from '../lib/transferPolicy';
+import type { TransferPolicy } from '../lib/transferPolicy';
 
 // ============================================================================
 // Local Types (Self-contained, strict TypeScript, zero `any`)
@@ -90,23 +101,6 @@ interface TransferQuarantineItem {
   reviewed_at: string | null;
   review_justification: string | null;
   urgent_override: boolean;
-}
-
-interface DirectionalPolicy {
-  name: string;
-  description: string;
-  is_builtin: boolean;
-  source_domain: string;
-  target_domain: string;
-  allow_low_to_high: boolean;
-  allow_high_to_low: boolean;
-  allow_lateral: boolean;
-  require_human_approval_high_to_low: boolean;
-  require_human_approval_low_to_high: boolean;
-  require_cdr_before_release: boolean;
-  require_dlp_clean: boolean;
-  allow_urgent_override: boolean;
-  max_target_classification: string;
 }
 
 interface TransferStageOutcome {
@@ -363,33 +357,6 @@ function makeEmptyOidcDraft(): OidcProviderConfig {
 // Pure Helpers & Resilient Response Normalizers
 // ============================================================================
 
-function asRecord(val: unknown): Record<string, unknown> {
-  return val && typeof val === 'object' && !Array.isArray(val)
-    ? (val as Record<string, unknown>)
-    : {};
-}
-
-function asString(val: unknown, fallback = ''): string {
-  return typeof val === 'string' ? val : fallback;
-}
-
-function asNullableString(val: unknown): string | null {
-  return typeof val === 'string' && val.trim().length > 0 ? val : null;
-}
-
-function asNumber(val: unknown, fallback = 0): number {
-  return typeof val === 'number' && !Number.isNaN(val) ? val : fallback;
-}
-
-function asBoolean(val: unknown, fallback = false): boolean {
-  return typeof val === 'boolean' ? val : fallback;
-}
-
-function asStringArray(val: unknown): string[] {
-  if (!Array.isArray(val)) return [];
-  return val.map((item) => String(item)).filter((item) => item.length > 0);
-}
-
 function extractRawList(raw: unknown): unknown[] {
   if (Array.isArray(raw)) return raw;
   const obj = asRecord(raw);
@@ -463,26 +430,6 @@ function normalizeQuarantineItem(raw: unknown): TransferQuarantineItem {
     reviewed_at: latestApproval?.decided_at ?? asNullableString(o.reviewed_at),
     review_justification: latestApproval?.justification ?? asNullableString(o.review_justification),
     urgent_override: latestApproval?.urgent_override ?? asBoolean(o.urgent_override, false),
-  };
-}
-
-function normalizeDirectionalPolicy(raw: unknown): DirectionalPolicy {
-  const o = asRecord(raw);
-  return {
-    name: asString(o.name, 'unnamed-policy'),
-    description: asString(o.description, ''),
-    is_builtin: asBoolean(o.is_builtin, false),
-    source_domain: asString(o.source_domain, ''),
-    target_domain: asString(o.target_domain, ''),
-    allow_low_to_high: asBoolean(o.allow_low_to_high, false),
-    allow_high_to_low: asBoolean(o.allow_high_to_low, false),
-    allow_lateral: asBoolean(o.allow_lateral, false),
-    require_human_approval_high_to_low: asBoolean(o.require_human_approval_high_to_low, false),
-    require_human_approval_low_to_high: asBoolean(o.require_human_approval_low_to_high, false),
-    require_cdr_before_release: asBoolean(o.require_cdr_before_release, false),
-    require_dlp_clean: asBoolean(o.require_dlp_clean, false),
-    allow_urgent_override: asBoolean(o.allow_urgent_override, false),
-    max_target_classification: asString(o.max_target_classification, ''),
   };
 }
 
@@ -1746,6 +1693,7 @@ function QuarantineQueueTab({
 // ============================================================================
 
 function DirectionalTransferTab({
+  isAdmin,
   policies,
   loadingPolicies,
   gatekeeperProfiles,
@@ -1755,7 +1703,8 @@ function DirectionalTransferTab({
   onTransferSubmitted,
   onOpenQuarantineItem,
 }: {
-  policies: DirectionalPolicy[];
+  isAdmin: boolean;
+  policies: TransferPolicy[];
   loadingPolicies: boolean;
   gatekeeperProfiles: GatekeeperProfileOption[];
   classificationOptions: string[];
@@ -1815,7 +1764,46 @@ function DirectionalTransferTab({
     }
   }, [gatekeeperProfiles, gatekeeperProfile]);
 
-  const applyPolicyPreset = (policy: DirectionalPolicy) => {
+  const { confirm, confirmDialog } = useConfirm();
+  const [editing, setEditing] = useState<TransferPolicy | 'new' | null>(null);
+
+  const removePolicy = async (policy: TransferPolicy) => {
+    const isSure = await confirm(
+      policy.is_builtin
+        ? {
+            title: 'Reset this policy?',
+            confirmLabel: 'Reset policy',
+            message: (
+              <>
+                All changes that were made to <strong>{policy.name}</strong> are lost, and the settings that
+                came with Gantry apply again, also to transfers that are waiting for approval.
+              </>
+            ),
+          }
+        : {
+            title: 'Delete this policy?',
+            confirmLabel: 'Delete policy',
+            message: (
+              <>
+                Transfers under <strong>{policy.name}</strong> that are waiting can no longer be approved, and
+                released ones can no longer be downloaded.
+              </>
+            ),
+          }
+    );
+    if (!isSure) return;
+    try {
+      await apiRequest<unknown>(`/api/v4/transfer/policy/${encodeURIComponent(policy.name)}`, {
+        method: 'DELETE',
+      });
+      toast.success(`${policy.is_builtin ? 'Reset' : 'Deleted'} ${policy.name}`);
+      await onRefreshPolicies();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'The policy could not be changed');
+    }
+  };
+
+  const applyPolicyPreset = (policy: TransferPolicy) => {
     setPolicyName(policy.name);
     if (policy.source_domain) setSourceDomain(policy.source_domain);
     if (policy.target_domain) setTargetDomain(policy.target_domain);
@@ -1914,24 +1902,47 @@ function DirectionalTransferTab({
 
   return (
     <div className="space-y-5">
+      {confirmDialog}
+      {editing && (
+        <TransferPolicyDialog
+          policy={editing === 'new' ? null : editing}
+          policies={policies}
+          markings={classificationOptions}
+          onClose={() => setEditing(null)}
+          onSaved={() => void onRefreshPolicies()}
+        />
+      )}
+
       {/* Directional Policies Grid */}
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header">
           <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
             Directional policies
           </h2>
-          <button
-            type="button"
-            onClick={() => void onRefreshPolicies()}
-            disabled={loadingPolicies}
-            className="g-btn-secondary h-8 px-2.5 text-xs"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingPolicies ? 'animate-spin' : ''}`}
-              strokeWidth={1.75}
-            />
-            Refresh
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void onRefreshPolicies()}
+              disabled={loadingPolicies}
+              className="g-btn-secondary h-8 px-2.5 text-xs"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingPolicies ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+              />
+              Refresh
+            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setEditing('new')}
+                className="g-btn-primary h-8 px-2.5 text-xs"
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                New policy
+              </button>
+            )}
+          </div>
         </div>
 
         {loadingPolicies && policies.length === 0 ? (
@@ -1961,6 +1972,7 @@ function DirectionalTransferTab({
               const controls: string[] = [];
               if (policy.require_human_approval_high_to_low) controls.push('High→Low approval');
               if (policy.require_human_approval_low_to_high) controls.push('Low→High approval');
+              if (policy.required_approvals > 1) controls.push(`${policy.required_approvals} approvers`);
               if (policy.require_cdr_before_release) controls.push('Deep CDR');
               if (policy.require_dlp_clean) controls.push('Proactive DLP');
               if (!policy.allow_high_to_low) controls.push('Blocks High→Low');
@@ -2009,13 +2021,35 @@ function DirectionalTransferTab({
                     <span className="text-[11px] font-mono text-[var(--color-muted)]">
                       Max target: {policy.max_target_classification || 'Unbounded'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => applyPolicyPreset(policy)}
-                      className="g-btn-secondary h-7 px-2.5 text-[11px]"
-                    >
-                      {isSelected ? 'Selected' : 'Use policy'}
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isAdmin && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void removePolicy(policy)}
+                            aria-label={`${policy.is_builtin ? 'Reset' : 'Delete'} ${policy.name}`}
+                            className="g-btn-ghost h-7 px-2 text-[11px]"
+                          >
+                            {policy.is_builtin ? 'Reset' : 'Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditing(policy)}
+                            aria-label={`Edit ${policy.name}`}
+                            className="g-btn-secondary h-7 px-2.5 text-[11px]"
+                          >
+                            Edit
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => applyPolicyPreset(policy)}
+                        className="g-btn-secondary h-7 px-2.5 text-[11px]"
+                      >
+                        {isSelected ? 'Selected' : 'Use policy'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -2115,6 +2149,7 @@ function DirectionalTransferTab({
                   </div>
                   <input
                     type="text"
+                    aria-label="Filename"
                     value={pasteFilename}
                     onChange={(e) => setPasteFilename(e.target.value)}
                     placeholder="Filename (e.g. briefing.txt)"
@@ -2122,6 +2157,7 @@ function DirectionalTransferTab({
                   />
                   <textarea
                     rows={4}
+                    aria-label="Text to transfer"
                     value={pasteContent}
                     onChange={(e) => setPasteContent(e.target.value)}
                     placeholder="Paste document text payload…"
@@ -3102,7 +3138,7 @@ function IdentityAndConnectorsTab({
   defaultClassification,
 }: {
   isAdmin: boolean;
-  policies: DirectionalPolicy[];
+  policies: TransferPolicy[];
   gatekeeperProfiles: GatekeeperProfileOption[];
   classificationOptions: string[];
   defaultClassification: string;
@@ -4661,7 +4697,7 @@ export function TransfersPage() {
   /** How many of the newest transfers are shown, whatever their status. */
   const newestShown = useRef(100);
 
-  const [policies, setPolicies] = useState<DirectionalPolicy[]>([]);
+  const [policies, setPolicies] = useState<TransferPolicy[]>([]);
   const [loadingPolicies, setLoadingPolicies] = useState(false);
 
   const [shares, setShares] = useState<ExternalShare[]>([]);
@@ -4718,7 +4754,7 @@ export function TransfersPage() {
     setLoadingPolicies(true);
     try {
       const raw = await apiRequest<unknown>('/api/v4/transfer/policy');
-      setPolicies(extractRawList(raw).map(normalizeDirectionalPolicy));
+      setPolicies(extractRawList(raw).map(readTransferPolicy));
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed loading directional policies');
@@ -4899,6 +4935,7 @@ export function TransfersPage() {
         )}
         {activeTab === 'directional' && (
           <DirectionalTransferTab
+            isAdmin={isAdmin}
             policies={policies}
             loadingPolicies={loadingPolicies}
             gatekeeperProfiles={gatekeeperProfiles}

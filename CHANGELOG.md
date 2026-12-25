@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Transfer policies can be made and changed in the console:** directions, approvals, words and caveats that hold a file, Purview labels, and passwords for locked files. Before, that took the API.
 - **`GANTRY_OUTBOUND_PROXY`: reach the internet through a web proxy.** VirusTotal, Defender, Sentinel, online vulnerability lookups, and everything else outside could not be used where servers have no direct way out. `GANTRY_OUTBOUND_PROXY_EXCEPT` lists what to connect to directly.
 - **`GANTRY_EXTRA_CA_FILE`: trust your own certificate authority.** Gantry only trusted public ones, so a SIEM, sign-in server, MISP, or webhook with a certificate from the organisation's own authority could not be used.
 - **The master key can be changed.** `gantry --change-master-key <FILE>` encrypts all stored files and secrets again with another key, also those from before encryption was turned on. It can be interrupted and goes on where it stopped. Gantry has to be stopped for it, and a running one is noticed.
@@ -35,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **A Purview label that was mapped to a mistyped marking protected nothing:** a file with it was neither treated as marked nor held. It is held now, and such an entry is refused when a transfer policy is saved.
 - **API keys that were entered on the Services page, and passwords for locked files in transfer policies, were stored unencrypted** even with encryption at rest on. They are encrypted now; those that are there already, at the next start. Older backups still have them in the clear, so consider replacing the keys.
 - A mistyped switch such as `GANTRY_CLAMAV_FAIL_CLOSED=ture` stops Gantry at start-up. It left the protection off without a word.
 - **A file sent without a marking counted as unrestricted** when it came through ingest, a transfer, or the Submit page. Everybody could see it, and a transfer to a lower system passed for one between equals. It now gets the default marking of whoever sent it, which is their clearance unless they have another, as for other submissions through the API. If you have an integration that sends no marking, let it send one: files with a restricted marking are not looked up at outside services or reported to a SIEM.

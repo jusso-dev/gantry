@@ -93,7 +93,19 @@ Selection: clicking a row (or pressing Enter/Space on it) selects it. If nothing
    - Left (7/12): **Submit transfer** form, subtitle "Evaluates directional policy and Gatekeeper rules with optional idempotency key."
    - Right (5/12): **Transfer outcome** panel.
 
-The page does not offer create, edit or delete for directional policies. Those exist only as admin API calls (`PUT`/`DELETE /api/v4/transfer/policy/{name}`).
+Administrators see **New policy** in the header, and **Edit** and **Reset** (built-in) or **Delete** (others) on each card.
+
+| Part of the form | Settings (field of the API) |
+| :--- | :--- |
+| Name and description | Name (only when it is made; it starts as a copy of another policy), description, **From** and **To**, which the transfer form suggests |
+| **Which way files may go** | Higher, lower, same classification (`allow_low_to_high`, `allow_high_to_low`, `allow_lateral`), and the highest classification of the destination (`max_target_classification`) |
+| **Approval** | Whether files that go down or up need approval, how many people have to approve (`required_approvals`, 1 to 10), and whether administrators may release files that failed a check (`allow_urgent_override`) |
+| **What has to be true of a file** | It was cleaned (`require_cdr_before_release`), has no sensitive data (`require_dlp_clean`), and is not marked too high (`enforce_content_marking_match`) |
+| **What holds a file for review** | Words and phrases (`dirty_words`), caveats (`blocked_caveats`), and files that Purview encrypted (`rms_encrypted_policy`) |
+| **Purview sensitivity labels** | Which marking a label stands for, by name or ID (`mip_label_map`) |
+| **Locked files** | Passwords to try (`decryption_passwords`); shown only after **Show and change** |
+
+Changes also count for transfers that are waiting for approval. The built-in `one-way-low-to-high` cannot be opened for the other direction.
 
 ### External shares tab
 
@@ -495,7 +507,7 @@ Editing through this form can drop fields the form does not show; see known issu
 
 ### Not on this page
 
-Diode bundle packaging/ingest, structured-payload validation, signed release receipts, transfer status lookup, the monthly transfer report, directional policy editing, and domain/route/rule management are not exposed in this page's UI. Some have API endpoints (listed below) but no controls here. Audit log export is not part of this page.
+Diode bundle packaging/ingest, structured-payload validation, signed release receipts, transfer status lookup, the monthly transfer report, and domain/route/rule management are not exposed in this page's UI. Some have API endpoints (listed below) but no controls here. Audit log export is not part of this page.
 
 ## States and errors
 
@@ -546,7 +558,7 @@ Diode bundle packaging/ingest, structured-payload validation, signed release rec
 | POST | `/api/v4/transfer/quarantine/{id}/review` | Approver or admin | Approve / Mark remediated / Reject |
 | GET | `/api/v4/transfer/quarantine/{id}/download` | Submitter, approver, auditor or admin | Download, Download released file |
 | GET | `/api/v4/transfer/policy` | Signed in | Directional policies, selects |
-| PUT/DELETE | `/api/v4/transfer/policy/{name}` | Admin | Not in UI |
+| PUT/DELETE | `/api/v4/transfer/policy/{name}` | Admin | **New policy**, **Edit**, **Reset**, **Delete** |
 | POST | `/api/v4/transfer/submit` | Signed in | Submit transfer |
 | GET | `/api/v4/gatekeeper/profile` | Signed in | Profile selects |
 | GET, POST | `/api/v4/shares` | Signed in | Share list, Create share |
