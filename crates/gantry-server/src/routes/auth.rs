@@ -47,6 +47,7 @@ pub async fn whoami(
 ) -> ApiResult<ApiJson<Value>> {
     let second_factor_missing = caller_can_approve(&caller) && !state.has_second_factor(&caller)?;
     let user = caller.user;
+    let single_sign_on = state.db().has_oidc_identity(&user.username)?;
     let classification_definition = build_classification_payload(&state);
     let system_config = build_system_config(&state);
 
@@ -65,6 +66,8 @@ pub async fn whoami(
         "session_idle_secs": state.session_idle_secs,
         "password_change_due": caller.password_change_due,
         "second_factor_missing": second_factor_missing,
+        "single_sign_on": single_sign_on,
+        "ism_password_policy": state.ism_password_policy,
     }))
 }
 

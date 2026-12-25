@@ -5465,7 +5465,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 - **On a final decision** (not a partial quorum):
   - the confined raw copy (`quarantine_file_rel`) is deleted
   - if `callback_url` is set, a callback `{event:"transfer.reviewed", transfer_id, status, released, direction, updated_at}` is sent, whatever the direction
-- **On `rejected` or `remediated`:** all external shares bound to this item are revoked.
+- **On `rejected` or `remediated`:** all external shares bound to this item are revoked, and the next clean-up deletes the held copy.
 - **Notification** (`transfer.released`, `transfer.held` or `transfer.rejected`) goes to the submitter's email and `GANTRY_NOTIFY_WEBHOOK_URL`, but not to `callback_url`.
 
 ```bash

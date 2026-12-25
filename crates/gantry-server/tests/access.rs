@@ -402,6 +402,12 @@ async fn a_password_from_somebody_else_must_be_replaced_first() {
     let server = Server::new();
     let boss = server.person("boss", true);
     let account = "/api/v4/user/sam@example.test";
+    let too_short = json!({ "password": "1234567" });
+    let (status, reply) = server.call(&boss, "post", account, &too_short).await;
+    assert!(
+        status == 400 && reply.contains("at least 8 characters"),
+        "{reply}"
+    );
     let new_user =
         json!({ "password": "from-the-boss", "is_admin": true, "must_change_password": true });
     let (status, reply) = server.call(&boss, "post", account, &new_user).await;

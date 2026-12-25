@@ -5337,7 +5337,7 @@ impl Datastore {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT data FROM transfer_quarantine
-             WHERE status IN ('expired', 'rejected') AND cleaned_up = 0
+             WHERE status IN ('expired', 'rejected', 'remediated') AND cleaned_up = 0
              ORDER BY updated_at LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
@@ -7951,7 +7951,7 @@ impl Datastore {
             let mut stmt = tx.prepare(
                 "SELECT json_extract(data, '$.sha256'), json_extract(data, '$.clean_sha256')
                  FROM transfer_quarantine
-                 WHERE status IN ('rejected', 'expired')
+                 WHERE status IN ('rejected', 'remediated', 'expired')
                     OR (expires_at IS NOT NULL AND expires_at <= ?1)",
             )?;
             let rows = stmt.query_map(params![&now_s], |r| {
@@ -8370,7 +8370,7 @@ fn is_blob_handed_over_on_conn(
         "SELECT (
             EXISTS (
                 SELECT 1 FROM transfer_quarantine
-                WHERE status NOT IN ('rejected', 'expired')
+                WHERE status NOT IN ('rejected', 'remediated', 'expired')
                   AND (expires_at IS NULL OR expires_at > ?2)
                   AND (
                       LOWER(COALESCE(json_extract(data, '$.sha256'), '')) = ?1

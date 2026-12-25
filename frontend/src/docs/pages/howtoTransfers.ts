@@ -156,7 +156,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Record the decision',
-            body: 'Approve & release, Mark remediated or Reject. Approve asks first and says which file goes where; then it shows `Transfer "<file>" approved and released.`; Reject sets `Rejected`; Mark remediated sets `Remediated` without releasing the payload. Reject and remediate also revoke any external shares bound to that transfer. Every decision is written to the audit log.',
+            body: 'Approve & release, Mark remediated or Reject. Each asks first, and approving says which file goes where. Then it shows `Transfer "<file>" approved and released.`; Reject sets `Rejected`; Mark remediated sets `Remediated` without releasing the payload. Reject and remediate also revoke any external shares bound to that transfer. Every decision is written to the audit log.',
           },
           {
             title: 'If approval is refused',
@@ -185,11 +185,11 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'urgent-override',
-        heading: 'Urgent / out-of-hours override (administrators)',
+        heading: 'Urgent override (administrators)',
         callout: {
           tone: 'warn',
           title: 'The checkbox is shown to non-admin approvers, but fails for them',
-          body: 'Any review with Urgent / out-of-hours override ticked by a non-admin fails with `403 "Only an administrator with extended (E) privileges may use urgent_override"`.',
+          body: 'The console only offers it to administrators. Through the API, a review with it by anybody else fails with `403 "Only an administrator with extended (E) privileges may use urgent_override"`.',
         },
         steps: [
           {
@@ -198,7 +198,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Tick the override and approve',
-            body: 'Enter a justification, tick Urgent / out-of-hours override and click Approve & release. The override passes directional and hazard checks, but never allows a high-to-low release under a policy that forbids it, and never an RMS-protected file. The decision is logged with `urgent_override: true` and later shows "Urgent / out-of-hours override logged".',
+            body: 'Enter a justification, tick Urgent override and click Approve & release. The override passes directional and hazard checks, but never allows a high-to-low release under a policy that forbids it, and never an RMS-protected file. The decision is logged with `urgent_override: true` and later shows "Urgent / out-of-hours override logged".',
           },
         ],
       },
@@ -533,13 +533,13 @@ export const PAGES: DocPage[] = [
           'Filename and transfer ID (`tx-…`).',
           'Details: `Submitter`, `Direction` (raw value), `Domains`, `Classification` (`source → target`), `Policy / profile`, `SHA-256` (first 16 characters; full hash on hover), `Retention purpose`, `Retention expiry` (or `—`).',
           'Hold reasons: reason codes, then the details as bullets. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
-          'For `pending_review` items: Separation of Duties and authorisation notices, Audit justification, Urgent / out-of-hours override and the three decision buttons.',
+          'For `pending_review` items: Separation of Duties and authorisation notices, Audit justification, Urgent override and the three decision buttons.',
           'For other statuses: a Recorded decision block (`Reviewer: <name>`, time, "Urgent / out-of-hours override logged" when used, and the justification or "No justification recorded."), taken from the last approval entry. Approved items also get Download released file.',
         ],
         callout: {
           tone: 'info',
-          title: 'Only approving asks first',
-          body: 'Approve & release asks first, because a released file cannot be called back. Mark remediated and Reject act at once.',
+          title: 'Every decision asks first',
+          body: 'A released file cannot be called back, and the held copy of a rejected or remediated transfer is deleted.',
         },
       },
       {
@@ -573,7 +573,7 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                'Urgent / out-of-hours override',
+                'Urgent override',
                 'Unchecked; cleared on item change. Hint: "Flags the audit log for post-release security officer review."',
                 'Sent as `urgent_override`. Admin only on the server; non-admins get 403 for any action with it ticked.',
               ],
@@ -940,7 +940,7 @@ export const PAGES: DocPage[] = [
           body: 'These are defects in the current code, documented so you are not surprised by them.',
         },
         bullets: [
-          'The Urgent / out-of-hours override checkbox is offered to non-admin approvers, but any review with it ticked fails with 403.',
+          'The Urgent override checkbox is only shown to administrators.',
           'A partial-quorum approval shows "approved and released" although the item stays `pending_review` until enough distinct approvers approve. The page does not show the approval count.',
           'The Callback URL placeholder uses a `.internal` host, which the server always rejects.',
           'See the Folders & identity page for TOTP, watched-folder and identity-provider issues.',

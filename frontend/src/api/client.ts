@@ -165,6 +165,7 @@ export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Pro
 
 export const authApi = {
   whoami: () => apiRequest<WhoAmIResponse>('/api/v4/user/whoami/'),
+  mfaStatus: () => apiRequest<{ enabled: boolean }>('/api/v4/auth/mfa/status'),
   login: (
     user: string,
     password: string,

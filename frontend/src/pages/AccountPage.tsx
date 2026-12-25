@@ -9,16 +9,29 @@ import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { ConfirmModal, Modal } from '../components/Modal';
-import { Field } from '../components/Field';
+import { CheckField, Field } from '../components/Field';
+import { useConfirm } from '../hooks/useConfirm';
+import { passwordRule, rolesInWords } from '../lib/roles';
+
+const KEY_PERMISSIONS = [
+  { perm: 'R', label: 'Read', hint: 'Look things up. Enough for an agent that only searches.' },
+  { perm: 'W', label: 'Write', hint: 'Submit files and change alerts and transfers that are open to you.' },
+  {
+    perm: 'E',
+    label: 'Full access',
+    hint: 'Everything that you can do, including administration. Includes the other two.',
+  },
+];
 
 export function AccountPage() {
   const { user } = useAuth();
   const { theme, setTheme } = useTheme();
   const toast = useToast();
+  const { confirm, confirmDialog } = useConfirm();
 
   const [profile, setProfile] = useState<User | null>(null);
   const [keyName, setKeyName] = useState('');
-  const [acl, setAcl] = useState<string[]>(['R', 'W']);
+  const [acl, setAcl] = useState<string[]>(['R']);
   const [creating, setCreating] = useState(false);
   const [generatedKey, setGeneratedKey] = useState<{ name: string; apikey: string } | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<string | null>(null);
@@ -29,6 +42,14 @@ export function AccountPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
+
+  const [hasSecondFactor, setHasSecondFactor] = useState<boolean | null>(null);
+  useEffect(() => {
+    authApi
+      .mfaStatus()
+      .then((status) => setHasSecondFactor(status.enabled))
+      .catch(() => {});
+  }, []);
 
   const loadProfile = useCallback(async () => {
     if (!user?.username) return;
@@ -55,7 +76,7 @@ export function AccountPage() {
       return;
     }
     if (acl.length === 0) {
-      toast.error('Select at least one permission (R, W, E).');
+      toast.error('Choose what the key may do.');
       return;
     }
     if (profile?.api_keys && Object.prototype.hasOwnProperty.call(profile.api_keys, keyName.trim())) {
@@ -108,6 +129,14 @@ export function AccountPage() {
       toast.error('New password must be at least 8 characters.');
       return;
     }
+    const isSure = await confirm({
+      title: 'Change your password?',
+      confirmLabel: 'Change password',
+      variant: 'primary',
+      message:
+        'You are signed out on your other devices. All of your API keys are deleted, your share links stop working, and workflows that you made are turned off. This cannot be undone.',
+    });
+    if (!isSure) return;
     setChangingPassword(true);
     try {
       await userApi.save(user.username, {
@@ -132,6 +161,7 @@ export function AccountPage() {
 
   return (
     <div className="space-y-5 max-w-4xl">
+      {confirmDialog}
       <div>
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
           Account & API keys
@@ -166,20 +196,25 @@ export function AccountPage() {
               </dd>
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
-              <dt className="text-[var(--color-muted)]">Roles</dt>
-              <dd className="text-[var(--color-ink-2)]">
-                {(user?.roles ?? ['user']).join(', ')}
-              </dd>
+              <dt className="text-[var(--color-muted)]">Role</dt>
+              <dd className="text-[var(--color-ink)]">{rolesInWords(user)}</dd>
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
               <dt className="text-[var(--color-muted)]">Two-factor authentication</dt>
               <dd>
-                <Link
-                  to="/transfers?tab=identity"
-                  className="font-medium text-[var(--color-ink)] underline underline-offset-2"
-                >
-                  Set up or change
-                </Link>
+                {user?.single_sign_on ? (
+                  <span className="text-[var(--color-ink)]">Up to your identity provider</span>
+                ) : (
+                  <>
+                    {hasSecondFactor !== null && (hasSecondFactor ? 'On' : 'Off')}{' '}
+                    <Link
+                      to="/transfers?tab=identity"
+                      className="ml-1.5 font-medium text-[var(--color-ink)] underline underline-offset-2"
+                    >
+                      {hasSecondFactor ? 'Change' : 'Set up'}
+                    </Link>
+                  </>
+                )}
               </dd>
             </div>
           </dl>
@@ -241,8 +276,8 @@ export function AccountPage() {
 
         <form onSubmit={(e) => void handleChangePassword(e)} className="p-4 space-y-3.5">
           <p className="text-xs text-[var(--color-muted)] leading-relaxed">
-            Rotate your operator password below. Updating your password immediately revokes all
-            other active console sessions on other devices.
+            A new password signs you out on your other devices, deletes all of your API keys, stops your
+            share links, and turns off workflows that you made.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -279,8 +314,7 @@ export function AccountPage() {
                 disabled={Boolean(user?.no_auth) || changingPassword}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
-                className="g-input text-xs"
+                                className="g-input text-xs"
               />
             </div>
 
@@ -306,7 +340,7 @@ export function AccountPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <span className="text-[11px] text-[var(--color-muted)]">
-              Other active sessions are revoked automatically upon password change.
+              {passwordRule(user?.ism_password_policy)}
             </span>
             <button
               type="submit"
@@ -339,8 +373,8 @@ export function AccountPage() {
             <code className="font-mono text-[var(--color-ink-2)]">Authorization: Bearer &lt;key&gt;</code>.
           </p>
 
-          <form onSubmit={handleCreateKey} className="flex flex-wrap items-end gap-3">
-            <Field label="Key Name" className="flex-1 min-w-[200px]">
+          <form onSubmit={handleCreateKey} className="space-y-3.5">
+            <Field label="Key Name" className="max-w-sm">
               <input
                 type="text"
                 value={keyName}
@@ -349,34 +383,22 @@ export function AccountPage() {
                 className="g-input text-xs"
               />
             </Field>
-            <div>
-              <div className="text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                ACL Permissions
-              </div>
-              <div className="flex items-center gap-1.5">
-                {(['R', 'W', 'E'] as const).map((perm) => {
-                  const active = acl.includes(perm);
-                  return (
-                    <label
-                      key={perm}
-                      className={`inline-flex items-center justify-center h-9 w-9 rounded-[var(--radius-sm)] border text-xs font-semibold cursor-pointer select-none transition-colors duration-[140ms] ${
-                        active
-                          ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]'
-                          : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={active}
-                        onChange={() => toggleAcl(perm)}
-                        className="sr-only"
-                      />
-                      {perm}
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
+                What the key may do
+              </legend>
+              {KEY_PERMISSIONS.filter(({ perm }) => perm !== 'E' || user?.is_admin).map(
+                ({ perm, label, hint }) => (
+                  <CheckField
+                    key={perm}
+                    label={label}
+                    hint={hint}
+                    checked={acl.includes(perm)}
+                    onChange={() => toggleAcl(perm)}
+                  />
+                )
+              )}
+            </fieldset>
             <button type="submit" disabled={creating} className="g-btn-primary">
               <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
               {creating ? 'Generating…' : 'Generate key'}
@@ -389,7 +411,7 @@ export function AccountPage() {
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium">Key name</th>
-                <th className="px-4 py-2 font-medium">ACL</th>
+                <th className="px-4 py-2 font-medium">Permissions</th>
                 <th className="px-4 py-2 font-medium text-right">Revoke</th>
               </tr>
             </thead>
@@ -406,7 +428,7 @@ export function AccountPage() {
                           key={p}
                           className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-semibold text-[10px]"
                         >
-                          {p}
+                          {KEY_PERMISSIONS.find(({ perm }) => perm === p)?.label ?? p}
                         </span>
                       ))}
                     </div>
@@ -440,6 +462,7 @@ export function AccountPage() {
         open={generatedKey !== null}
         onClose={() => setGeneratedKey(null)}
         title="API Key Created — Copy Now"
+        hasUnsaved="always"
         subtitle={generatedKey?.name}
         footer={
           <button

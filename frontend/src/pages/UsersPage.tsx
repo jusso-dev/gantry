@@ -3,17 +3,12 @@ import { Pencil, Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
 import { userApi } from '../api/client';
 import type { User } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
+import { TRANSFER_ROLES, hasRole, rolesInWords } from '../lib/roles';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { AccountDialog } from '../components/AccountDialog';
 import { ConfirmModal } from '../components/Modal';
-
-/** The other roles are labels that nothing checks. */
-const ROLES_WITH_RIGHTS = ['approver', 'auditor'];
-
-const hasRole = (user: User, role: string) =>
-  (user.roles ?? []).some((r) => r.trim().toLowerCase() === role);
 
 export function UsersPage() {
   const { user: currentUser } = useAuth();
@@ -74,7 +69,9 @@ export function UsersPage() {
             Users
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Manage operator accounts, roles, and clearance levels.
+            {currentUser?.second_factor_missing
+              ? 'Sign in with a second factor to change accounts.'
+              : 'Manage operator accounts, roles, and clearance levels.'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -88,6 +85,7 @@ export function UsersPage() {
           </button>
           <button
             type="button"
+            disabled={currentUser?.second_factor_missing}
             onClick={() => setEditing({ account: null })}
             className="g-btn-primary"
           >
@@ -132,7 +130,7 @@ export function UsersPage() {
                           admin
                         </span>
                       )}
-                      {ROLES_WITH_RIGHTS.filter((role) => hasRole(u, role)).map((role) => (
+                      {TRANSFER_ROLES.filter(({ role }) => hasRole(u.roles, role)).map(({ role }) => (
                         <span
                           key={role}
                           className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
@@ -140,7 +138,7 @@ export function UsersPage() {
                           {role}
                         </span>
                       ))}
-                      {!u.is_admin && !ROLES_WITH_RIGHTS.some((role) => hasRole(u, role)) && (
+                      {rolesInWords(u) === 'Analyst' && (
                         <span className="text-[var(--color-muted)]">Analyst</span>
                       )}
                     </div>
@@ -174,6 +172,7 @@ export function UsersPage() {
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                     <button
                       type="button"
+                      disabled={currentUser?.second_factor_missing}
                       onClick={() => setEditing({ account: u })}
                       className="g-btn-ghost h-7! w-7! p-0!"
                       title="Edit user"
@@ -183,7 +182,7 @@ export function UsersPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={u.username === currentUser?.username}
+                      disabled={u.username === currentUser?.username || currentUser?.second_factor_missing}
                       onClick={() => requestDelete(u.username)}
                       className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
                       title="Delete user"

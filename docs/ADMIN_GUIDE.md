@@ -185,7 +185,7 @@ Gantry splits identity administration across three screens:
 ### 1. Creating Operator Accounts & Clearance Levels
 
 1. Navigate to **System → Users** (`/admin/users`) and click **Create user**.
-2. Fill in **Username**, **Full Name**, **Email**, **Initial Password**, and **Max Classification** (sets the ceiling of submissions, files, and transfers the user can view).
+2. Fill in **Username**, **Full Name**, **Email**, **Initial Password**, and **Clearance** (sets the ceiling of submissions, files, and transfers the user can view).
 3. Under **Roles**, tick **Approver** or **Auditor** for those who need it. Leave **Administrator** unticked for everybody else.
 
 To change an account later, click the pencil on its row. There you can also deactivate it, set a new password, and reset the second factor of somebody who lost their device.

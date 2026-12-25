@@ -95,6 +95,10 @@ export interface WhoAmIResponse {
   password_change_due?: boolean;
   /** They may administer or review, but the server wants a second factor for that. */
   second_factor_missing?: boolean;
+  /** Whether they sign in through an identity provider. */
+  single_sign_on?: boolean;
+  /** Whether the server enforces the strict password rule (`GANTRY_ISM_PASSWORD_POLICY`). */
+  ism_password_policy?: boolean;
 }
 
 export interface SsoProviderSummary {

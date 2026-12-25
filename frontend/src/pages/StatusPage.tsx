@@ -155,7 +155,7 @@ export function StatusPage() {
   const [addBusy, setAddBusy] = useState(false);
   const [sinkKind, setSinkKind] = useState<UiSinkKind>('cef_syslog');
   const [sinkName, setSinkName] = useState('');
-  const [syslogHost, setSyslogHost] = useState('127.0.0.1');
+  const [syslogHost, setSyslogHost] = useState('');
   const [syslogPort, setSyslogPort] = useState(6514);
   const [syslogProto, setSyslogProto] = useState<SyslogProtocol>('tls');
   const [syslogCa, setSyslogCa] = useState('');
@@ -269,7 +269,7 @@ export function StatusPage() {
   const resetAddForm = () => {
     setSinkKind('cef_syslog');
     setSinkName('');
-    setSyslogHost('127.0.0.1');
+    setSyslogHost('');
     setSyslogPort(6514);
     setSyslogProto('tls');
     setSyslogCa('');
@@ -1532,6 +1532,40 @@ export function StatusPage() {
             />
           </Field>
 
+          <Field
+            label="Minimum Score Threshold"
+            hint="0 = all scans · 100 = suspicious and above · 500 = malicious and above"
+          >
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              value={sinkMinScore}
+              onChange={(e) => setSinkMinScore(Math.max(0, Number(e.target.value) || 0))}
+              className="g-input w-28! tabular-nums"
+            />
+          </Field>
+
+          {sinkKind !== 'mde_indicators' && (
+            <div className="space-y-0.5">
+              <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sinkAuditEvents}
+                  onChange={(e) => setSinkAuditEvents(e.target.checked)}
+                  aria-describedby="sink-audit-help"
+                  className="accent-[var(--color-accent)]"
+                />
+                <span>Also send the audit log</span>
+              </label>
+              <p id="sink-audit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
+                Sends every entry, whatever the minimum score, including sign-ins, changes to settings,
+                and transfer reviews. Account names and the addresses that people sign in from are sent.
+                File names are not. To change this later, delete the sink and add it again.
+              </p>
+            </div>
+          )}
+
           {/* Kind-Specific Target Fields */}
           {sinkKind === 'cef_syslog' ? (
             <div className="grid grid-cols-12 gap-2.5">
@@ -1604,6 +1638,8 @@ export function StatusPage() {
                 <p className="col-span-12 text-[11px] text-[var(--verdict-suspicious)]">
                   {syslogProto.toUpperCase()} syslog is not encrypted. Anyone on the network path can read
                   file names, verdicts, and account names.
+                  {syslogProto === 'udp' &&
+                    ' UDP also does not say whether an event arrived: lost ones still count as sent.'}
                 </p>
               )}
             </div>
@@ -1746,39 +1782,6 @@ export function StatusPage() {
           )}
 
           {/* Minimum Score */}
-          <Field
-            label="Minimum Score Threshold"
-            hint="0 = all scans · 100 = suspicious and above · 500 = malicious and above"
-          >
-            <input
-              type="number"
-              min={0}
-              max={10000}
-              value={sinkMinScore}
-              onChange={(e) => setSinkMinScore(Math.max(0, Number(e.target.value) || 0))}
-              className="g-input w-28! tabular-nums"
-            />
-          </Field>
-
-          {sinkKind !== 'mde_indicators' && (
-            <div className="space-y-0.5">
-              <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={sinkAuditEvents}
-                  onChange={(e) => setSinkAuditEvents(e.target.checked)}
-                  aria-describedby="sink-audit-help"
-                  className="accent-[var(--color-accent)]"
-                />
-                <span>Also send the audit log</span>
-              </label>
-              <p id="sink-audit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
-                Sends every entry, whatever the minimum score, including sign-ins, changes to settings,
-                and transfer reviews. Account names and the addresses that people sign in from are sent.
-                File names are not. To change this later, delete the sink and add it again.
-              </p>
-            </div>
-          )}
         </form>
       </Modal>
 

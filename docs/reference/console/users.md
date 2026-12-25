@@ -35,9 +35,9 @@ Rows are in username order (`ORDER BY username ASC`, `crates/gantry-store/src/da
 | **Last login** | Relative time of the last login, or `Never`. |
 | **Actions** | Edit (pencil, aria-label `Edit {username}`) and Delete (bin icon, aria-label `Delete {username}`; disabled on your own row). |
 
-### Create Operator Account dialog
+### Create user dialog
 
-Title **Create Operator Account**. Footer: **Cancel** and **Create user** (`Creating…` while saving). Closing the dialog by **Cancel**, X, backdrop or Escape clears every field.
+Title **Create user**. Footer: **Cancel** and **Create user** (`Creating…` while saving). Once something is entered, a click outside does nothing, and Escape and X ask before they discard it. **Cancel** discards it at once.
 
 ### Edit dialog
 
@@ -54,19 +54,19 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Refresh** | Button | — | Failure: toast with server message or `Failed to load users`. | `GET /api/v4/user/list/` |
-| **Create user** | Button | — | — | Opens the Create Operator Account dialog with defaults. |
+| **Create user** | Button | — | — | Opens the Create user dialog with defaults. |
 | Delete (bin icon) | Icon button | Disabled on your own row | If triggered for yourself: toast `You cannot delete your own account.` (client guard, `UsersPage.tsx:99-105`). | Opens the delete confirmation. |
 
-### Create Operator Account fields
+### Create user fields
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Username** | Text | Empty; placeholder `jdoe` | Required (trimmed): toast `Username and password are required.` Server: max 256 bytes (`Username exceeds maximum allowed length of 256 bytes`). A username that was previously deleted cannot be reused: `Username '{name}' was previously deleted and cannot be reused`. An existing username is rejected: 409 `User '{name}' already exists`. | URL path segment and `username` in the body. |
 | **Full Name** | Text | Empty; placeholder `Jane Doe` | None. Blank uses the username. | `name` |
 | **Email** | Email input | Empty; placeholder `analyst@example.org` | The dialog is not a form, so the browser does not validate the email format; the server stores any string. Blank is stored as no email. | `email` |
-| **Initial Password** | Password | Empty | Required: toast `Username and password are required.` Server: max 1024 bytes. When the server runs with `GANTRY_ISM_PASSWORD_POLICY=true`, passwords must be at least 14 characters, or at least 10 characters with 3 of 4 character classes; errors: `ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)` or `ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)`. Without that setting there is no minimum length. | `password` (hashed with Argon2id on the server) |
+| **Initial Password** | Password | Empty | Required: toast `Username and password are required.` Server: max 1024 bytes. When the server runs with `GANTRY_ISM_PASSWORD_POLICY=true`, passwords must be at least 14 characters, or at least 10 characters with 3 of 4 character classes; errors: `ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)` or `ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)`. Without that setting at least 8 characters: `The password must have at least 8 characters`. | `password` (hashed with Argon2id on the server) |
 | **Ask for a new password at first sign-in** | Checkbox | Checked | — | `must_change_password`. The account can do nothing but choose a new password until it has. |
-| **Max Classification** | Select | The deployment's markings, lowest first. Default is the unrestricted one. | Server normalises the value against the active classification preset; invalid values return the markings error as a 400. Caveats and groups cannot be chosen here; set those through the API. | `classification` — the user's clearance ceiling; items above it are hidden or refused. |
+| **Clearance** | Select | The deployment's markings, lowest first. Default is the unrestricted one. | Server normalises the value against the active classification preset; invalid values return the markings error as a 400. Caveats and groups cannot be chosen here; set those through the API. | `classification` — the user's clearance ceiling; items above it are hidden or refused. |
 | **Administrator** | Checkbox | Unchecked | — | `is_admin`, and the label `administration` in `roles`. |
 | **Approver**, **Auditor** | Checkboxes | Unchecked | — | `approver` and `auditor` in `roles`. |
 | **Cancel** | Button | — | — | Closes and clears the dialog. |
@@ -78,13 +78,13 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 
 | Control | Values / default | Effect |
 | --- | --- | --- |
-| **Full Name**, **Email**, **Max Classification**, **Administrator**, **Approver**, **Auditor** | What the account has now | As in the create dialog. Roles that the dialog does not show are kept. A clearance with caveats or groups is offered as it is. |
+| **Full Name**, **Email**, **Clearance**, **Administrator**, **Approver**, **Auditor** | What the account has now | As in the create dialog. Roles that the dialog does not show are kept. A clearance with caveats or groups is offered as it is. |
 | **New Password (optional)** | Empty: they keep their password | `password`. Not shown for people who use single sign-on. |
 | **Ask for a new password at the next sign-in** | Checked; appears with a new password | `must_change_password` |
 | **Two-factor authentication** | `on` or `not set up` | **Reset** asks first, then calls `DELETE /api/v4/user/{username}/mfa`: for somebody who lost their device. It signs them out everywhere and deletes their API keys. |
 | **Account is active** | What it is now | `is_active`. Somebody whose account is not active cannot sign in; the server answers `Invalid username or password` and does not say why. |
 
-If a change takes access away or sets a password, the dialog says that saving signs the user out everywhere, deletes their API keys, revokes their share links, and turns off their workflows. The last active administrator cannot be demoted or deactivated: `This is the only active administrator; promote another user first`.
+If a change takes access away or sets a password, **Save** asks first (**Save and sign {username} out?**), because it signs the user out everywhere, deletes their API keys, revokes their share links, and turns off their workflows. The last active administrator cannot be demoted or deactivated: `This is the only active administrator; promote another user first`.
 
 For people who use single sign-on, the group mappings of the provider, if there are any, set roles and clearance again at each sign-in.
 
@@ -103,7 +103,7 @@ For people who use single sign-on, the group mappings of the provider, if there 
 2. Select **Create user**.
 3. Enter a new **Username**, **Full Name** and **Email**.
 4. Enter **Initial Password**. Give it to the user through a secure channel; they can change it on the **Account** page.
-5. Choose **Max Classification**.
+5. Choose **Clearance**.
 6. Tick **Approver** or **Auditor** if they need it.
 7. Select **Create user**.
    - Success: toast `Created user {username}`; the new row shows `Active`, the clearance badge, and `Never` as the last login.

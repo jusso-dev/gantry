@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
 
 const FOCUSABLE =
@@ -29,8 +29,11 @@ function useDialog(open: boolean, onClose: () => void) {
     const dialog = ref.current;
     if (!open || !dialog) return;
     const before = document.activeElement;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    // On the root, not on the body: `overflow-x: clip` there would turn the body into a scroll box of
+    // its own, and the sidebar would scroll away.
+    const root = document.documentElement;
+    const overflow = root.style.overflow;
+    root.style.overflow = 'hidden';
     openDialogs.push(dialog);
     const first =
       dialog.querySelector<HTMLElement>('[data-first-focus]') ??
@@ -65,7 +68,7 @@ function useDialog(open: boolean, onClose: () => void) {
     return () => {
       window.removeEventListener('keydown', onKey);
       openDialogs.splice(openDialogs.indexOf(dialog), 1);
-      document.body.style.overflow = overflow;
+      root.style.overflow = overflow;
       if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
     };
   }, [open]);
@@ -78,6 +81,7 @@ export function Modal({
   title,
   subtitle,
   maxWidth = 'max-w-xl',
+  hasUnsaved = 'typed',
   children,
   footer,
 }: {
@@ -86,20 +90,42 @@ export function Modal({
   title: string;
   subtitle?: string;
   maxWidth?: string;
+  /**
+   * Whether closing loses something. Then a click outside does nothing, and Escape and the X ask
+   * first. By default that is once somebody has typed or chosen something in the dialog.
+   */
+  hasUnsaved?: 'typed' | 'always' | 'never';
   children: React.ReactNode;
   footer?: React.ReactNode;
 }) {
   const titleId = useId();
-  const dialogRef = useDialog(open, onClose);
+  const hasTyped = useRef(false);
+  const [isAsking, setIsAsking] = useState(false);
+  const wouldLose = () =>
+    hasUnsaved === 'always' || (hasUnsaved === 'typed' && hasTyped.current);
+  const close = () => (wouldLose() ? setIsAsking(true) : onClose());
+  const dialogRef = useDialog(open, close);
+
+  useEffect(() => {
+    hasTyped.current = false;
+    setIsAsking(false);
+  }, [open]);
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center p-4"
+      onInput={() => {
+        hasTyped.current = true;
+      }}
+    >
       <div
         className="fixed inset-0"
         style={{ backgroundColor: 'rgba(10, 9, 8, 0.72)' }}
-        onClick={onClose}
+        onClick={() => {
+          if (!wouldLose()) onClose();
+        }}
         aria-hidden="true"
       />
       <div
@@ -121,7 +147,7 @@ export function Modal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={close}
             className="rounded-[var(--radius-sm)] p-1 text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer shrink-0"
             aria-label="Close modal"
           >
@@ -135,6 +161,17 @@ export function Modal({
           </div>
         )}
       </div>
+      {isAsking && (
+        <ConfirmModal
+          open
+          onClose={() => setIsAsking(false)}
+          onConfirm={onClose}
+          title="Close without saving?"
+          message="What you entered here is lost."
+          confirmLabel="Discard"
+          cancelLabel="Keep editing"
+        />
+      )}
     </div>
   );
 }
@@ -166,6 +203,7 @@ export function ConfirmModal({
       onClose={busy ? () => {} : onClose}
       title={title}
       maxWidth="max-w-md"
+      hasUnsaved="never"
       footer={
         <>
           <button

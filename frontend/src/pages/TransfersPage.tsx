@@ -28,7 +28,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
-import { Field } from '../components/Field';
+import { CheckField, Field } from '../components/Field';
 import { SecretInput } from '../components/SecretInput';
 import { useConfirm } from '../hooks/useConfirm';
 
@@ -85,6 +85,7 @@ interface TransferQuarantineItem {
   expires_at: string | null;
   created_at: string | null;
   approvals: ApprovalDecisionRecord[];
+  required_approvals: number;
   reviewed_by: string | null;
   reviewed_at: string | null;
   review_justification: string | null;
@@ -452,6 +453,7 @@ function normalizeQuarantineItem(raw: unknown): TransferQuarantineItem {
     expires_at: asNullableString(o.expires_at),
     created_at: asNullableString(o.created_at),
     approvals,
+    required_approvals: Math.max(1, asNumber(o.required_approvals, 1)),
     reviewed_by: latestApproval?.reviewer ?? asNullableString(o.reviewed_by),
     reviewed_at: latestApproval?.decided_at ?? asNullableString(o.reviewed_at),
     review_justification: latestApproval?.justification ?? asNullableString(o.review_justification),
@@ -1104,23 +1106,56 @@ function QuarantineQueueTab({
       return;
     }
 
-    if (
-      action === 'approve' &&
-      !(await confirm({
-        title: 'Approve this transfer?',
-        confirmLabel: 'Approve',
+    const approvers = new Set(
+      item.approvals.filter((a) => a.action === 'approve').map((a) => a.reviewer.toLowerCase())
+    );
+    const number = approvers.size + 1;
+    const releases = number >= item.required_approvals;
+    const file = <strong className="break-all">{item.filename}</strong>;
+    const questions: Record<QuarantineReviewAction, Parameters<typeof confirm>[0]> = {
+      approve: {
+        title: releases ? 'Release this file?' : 'Record your approval?',
+        confirmLabel: releases ? 'Approve and release' : 'Record approval',
         variant: 'primary',
         message: (
+          <div className="space-y-2">
+            <p>
+              {file} goes from {item.source_domain} ({item.classification}) to {item.target_domain} (
+              {item.target_classification}).{' '}
+              {releases
+                ? 'Once it is released, it cannot be called back.'
+                : `This is approval ${number} of ${item.required_approvals}, so it is not released yet.`}
+            </p>
+            {urgentOverride && (
+              <p className="font-medium text-[var(--verdict-critical)]">
+                You are overriding the safety checks. The file can be released even if some of them failed.
+              </p>
+            )}
+          </div>
+        ),
+      },
+      remediate: {
+        title: 'Mark this transfer as remediated?',
+        confirmLabel: 'Mark remediated',
+        message: (
           <>
-            <strong className="break-all">{item.filename}</strong> goes from {item.source_domain} (
-            {item.classification}) to {item.target_domain} ({item.target_classification}). Once it is
-            released, it cannot be called back.
+            {file} is not released, and the copy that is held here is deleted. This cannot be undone.{' '}
+            {item.submitter} has to submit the corrected file as a new transfer.
           </>
         ),
-      }))
-    ) {
-      return;
-    }
+      },
+      reject: {
+        title: 'Reject this transfer?',
+        confirmLabel: 'Reject transfer',
+        message: (
+          <>
+            {file} is not released, and the copy that is held here is deleted. This cannot be undone.{' '}
+            {item.submitter} would have to submit it again.
+          </>
+        ),
+      },
+    };
+    if (!(await confirm(questions[action]))) return;
 
     setSubmittingAction(action);
     try {
@@ -1138,7 +1173,9 @@ function QuarantineQueueTab({
 
       const actionLabel =
         action === 'approve'
-          ? 'approved and released'
+          ? normalizeQuarantineItem(reviewed).status === 'approved_released'
+            ? 'approved and released'
+            : `approved (${number} of ${item.required_approvals}). It is released once all have approved`
           : action === 'remediate'
             ? 'marked remediated'
             : 'rejected';
@@ -1579,24 +1616,25 @@ function QuarantineQueueTab({
                     />
                   </div>
 
-                  {/* Urgent / Out-of-Hours Override */}
-                  <label className="flex items-start gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
-                    <input
-                      type="checkbox"
+                  {selectedItem.required_approvals > 1 && (
+                    <p className="text-xs text-[var(--color-ink-2)]">
+                      Needs {selectedItem.required_approvals} approvals from different people.{' '}
+                      {selectedItem.approvals.length > 0
+                        ? `So far: ${selectedItem.approvals.map((a) => a.reviewer).join(', ')}.`
+                        : 'None so far.'}
+                    </p>
+                  )}
+
+                  {/* Only an administrator may use it: the server refuses it from others. */}
+                  {user?.is_admin && (
+                    <CheckField
+                      label="Urgent override"
+                      hint="Releases the file even if checks failed, if the policy allows that. The audit log is flagged for a security officer."
                       checked={urgentOverride}
-                      onChange={(e) => setUrgentOverride(e.target.checked)}
-                      disabled={!hasApproverRole || isSelfSubmitter}
-                      className="mt-0.5 rounded border-[var(--color-rule-strong)] accent-[var(--color-accent)]"
+                      disabled={isSelfSubmitter}
+                      onChange={setUrgentOverride}
                     />
-                    <span>
-                      <span className="font-medium text-[var(--color-ink)]">
-                        Urgent / out-of-hours override
-                      </span>
-                      <span className="block text-[11px] text-[var(--color-muted)]">
-                        Flags the audit log for post-release security officer review.
-                      </span>
-                    </span>
-                  </label>
+                  )}
 
                   {/* Review Decision Buttons */}
                   <div className="flex flex-wrap items-center gap-2 pt-1">

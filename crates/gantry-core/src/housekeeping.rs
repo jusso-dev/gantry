@@ -163,8 +163,8 @@ pub async fn run_housekeeping_once(storage: &Storage) {
     }
 }
 
-/// Remove the files and share links of every expired or rejected item. One that fails is tried again
-/// next time.
+/// Remove the files and share links of every item that will not be released any more. One that fails
+/// is tried again next time.
 fn clean_up_quarantine(storage: &Storage) -> StoreResult<()> {
     const BATCH: usize = 200;
     /// Leaves the rest for next time, so that a long backlog does not hold up everything else.

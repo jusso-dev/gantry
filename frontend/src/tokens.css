@@ -3,6 +3,7 @@
  */
 
 :root {
+  color-scheme: light;
   /* Light Mode (Default — warm stone paper, unified neutral rail) */
   --color-paper: oklch(97.4% 0.004 80);
   --color-paper-2: oklch(99.6% 0.002 80);
@@ -96,6 +97,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   /* Dark Mode — warm matte graphite (zero navy/cyan tint) */
   --color-paper: oklch(14.5% 0.004 75);
   --color-paper-2: oklch(18.2% 0.005 75);

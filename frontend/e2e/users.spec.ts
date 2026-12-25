@@ -30,7 +30,7 @@ test('an administrator makes somebody an approver, and later closes the account'
   await row.getByRole('button', { name: `Edit ${name}` }).click();
   await dialog.getByLabel('Approver').check();
   await dialog.getByLabel('Full Name').fill('Robin Reviewer');
-  await expect(dialog.getByRole('status')).toHaveCount(0);
+  // Giving somebody more access signs nobody out, so nothing is asked.
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(row).toContainText('Robin Reviewer');
   await expect(row.getByText('approver', { exact: true })).toBeVisible();
@@ -40,8 +40,10 @@ test('an administrator makes somebody an approver, and later closes the account'
 
   await row.getByRole('button', { name: `Edit ${name}` }).click();
   await dialog.getByLabel('Account is active').uncheck();
-  await expect(dialog.getByRole('status')).toContainText('out everywhere');
   await dialog.getByRole('button', { name: 'Save' }).click();
+  const question = page.getByRole('dialog', { name: `Save and sign ${name} out?` });
+  await expect(question).toContainText('API keys are deleted');
+  await question.getByRole('button', { name: 'Save and sign out' }).click();
   await expect(row).toContainText('Disabled');
 
   await page.request.post('/api/v4/auth/logout');
@@ -76,4 +78,45 @@ test('the keyboard stays in a dialog, and returns to where it was', async ({ pag
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(opener).toBeFocused();
+});
+
+test('a stray click or key does not lose what was typed', async ({ page }) => {
+  await signIn(page, ADMIN_USER, ADMIN_PASS);
+  await expect(page).not.toHaveURL(/\/login$/);
+  await page.goto('/admin/users');
+  await page.getByRole('button', { name: 'Create user' }).click();
+  const form = page.getByRole('dialog', { name: 'Create user' });
+  // Nothing typed yet: a click outside closes it.
+  await page.mouse.click(5, 5);
+  await expect(form).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Create user' }).click();
+  await form.getByLabel('Username').fill('sam');
+  await page.mouse.click(5, 5);
+  await expect(form.getByLabel('Username')).toHaveValue('sam');
+  await page.keyboard.press('Escape');
+  const question = page.getByRole('dialog', { name: 'Close without saving?' });
+  await question.getByRole('button', { name: 'Keep editing' }).click();
+  await expect(form.getByLabel('Username')).toHaveValue('sam');
+  await page.keyboard.press('Escape');
+  await question.getByRole('button', { name: 'Discard' }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('the page stays where it is behind a dialog', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await signIn(page, ADMIN_USER, ADMIN_PASS);
+  await expect(page).not.toHaveURL(/\/login$/);
+  await page.goto('/status');
+  const opener = page.getByRole('button', { name: 'Add sink' }).first();
+  await opener.scrollIntoViewIfNeeded();
+  const nav = page.getByRole('navigation').first();
+  const before = { scroll: await page.evaluate(() => window.scrollY), nav: await nav.boundingBox() };
+  expect(before.scroll).toBeGreaterThan(0);
+  await opener.click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.mouse.move(10, 250);
+  await page.mouse.wheel(0, 600);
+  expect(await page.evaluate(() => window.scrollY)).toBe(before.scroll);
+  expect(await nav.boundingBox()).toEqual(before.nav);
 });

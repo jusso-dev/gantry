@@ -333,10 +333,10 @@ Gantry enforces **directional policies** depending on where a file is coming fro
    - **Policy / profile**, **SHA-256**, **Retention purpose**, and **Retention expiry**
    - **Hold reasons** (why Gantry stopped the transfer)
 5. Type a clear **Audit justification** (required) documenting your verification, declassification authority, or reason for rejection.
-6. *(Optional, administrators only)* Tick **Urgent / out-of-hours override** only when performing an emergency release outside normal approval windows — this flags the audit log for post-release security officer review. The box is also shown to non-admin approvers, but any review with it ticked by a non-admin fails with `403`.
+6. *(Optional, administrators only)* Tick **Urgent override** only when performing an emergency release outside normal approval windows — this flags the audit log for post-release security officer review. The box is also shown to non-admin approvers, but any review with it ticked by a non-admin fails with `403`.
 7. Choose your decision:
    - **Approve & release** — Authorises release. Once approved, the **Download released file** (or **Download**) button becomes available. If the policy needs more than one approver, the item stays in **Pending review** until enough different approvers have approved, even though the success message says it was released.
-   - **Mark remediated** — Marks the hold as resolved out-of-band without releasing the held payload.
+   - **Mark remediated** — Marks the hold as resolved in another way, without releasing the file. As with a rejected transfer, the held copy is then deleted.
    - **Reject** — Permanently denies the transfer.
 
 ### 6.3 Creating & using External Shares / Dropboxes (**External shares** tab & `/share/:token`)

@@ -423,11 +423,21 @@ export function Layout() {
                   <strong className="font-semibold text-[var(--color-ink)]">
                     You did not sign in with a second factor.
                   </strong>{' '}
-                  This server needs one to review transfers and to change settings. Set up{' '}
-                  <Link to="/transfers?tab=identity" className="font-medium underline">
-                    two-factor authentication
-                  </Link>
-                  , then sign out and sign in again.
+                  This server needs one to review transfers and to change settings.{' '}
+                  {user.single_sign_on ? (
+                    <>
+                      Your identity provider did not say that it asked you for one. Ask an administrator to
+                      check the provider’s settings, then sign out and sign in again.
+                    </>
+                  ) : (
+                    <>
+                      Set up{' '}
+                      <Link to="/transfers?tab=identity" className="font-medium underline">
+                        two-factor authentication
+                      </Link>
+                      , then sign out and sign in again.
+                    </>
+                  )}
                 </p>
               </div>
             )}

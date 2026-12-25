@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- Passwords need at least 8 characters, also when `GANTRY_ISM_PASSWORD_POLICY` is off. Before, an administrator could give somebody a password of one letter.
+- The copy of a file that was held for a transfer is deleted when the transfer is marked as remediated, as it is when it is rejected. It stayed on the server, for good if the transfer had no retention period.
+- New API keys can only read unless you tick more, and the Account page says in words what each permission allows.
 - **`GANTRY_REQUIRE_MFA` covers every change that only administrators may make,** not only the review of transfers. The help text always said so. With it on, the password of an administrator is no longer enough to loosen a policy, add an account, switch off a scanner, or create an API key with their access. The console says so to those who signed in without a second factor. Set up the second factor of your administrators before you upgrade.
 - **Deleting a submission left its files on the server.** The file, everything that was unpacked from it, and all results could still be opened and downloaded, although the console said "permanently delete". They are now deleted too, unless another submission, a transfer, or an external share uses them, and the database keeps no remains of them. If a submission raised an alert, its files stay until an administrator deletes it, so that somebody who sent malware cannot remove it. The Admin Guide has steps for a file that was uploaded to the wrong system.
 - **Read-only API keys work with MCP.** An agent that only looks things up needed a key with which it could also submit files and change alerts.
@@ -89,6 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The page for approving transfers says what an approval does:** how many are needed and who has approved, whether this one releases the file, and that the urgent override releases it even if checks failed. The override is only offered to administrators, because the server refuses it from others.
+- A click next to a dialog no longer discards what was typed in it, or a new API key that is only shown once.
+- The sidebar no longer disappears while a dialog is open, and checkboxes and menus are dark in dark mode.
 - **The console can be used without a mouse and with a screen reader.** Submissions and alerts could only be opened with a mouse, and about 110 fields had no name that a screen reader could read out. All pages now pass the automatic checks for WCAG 2.2 AA in light and dark mode, and a browser test keeps it that way.
 - **Deleting, revoking, and resetting ask first.** That is so for shares, connectors, sign-in providers, Gatekeeper profiles, and CDR policies. Approving a transfer asks too, and says which file goes where. So do leaving a policy with unsaved changes, and taking over an alert that somebody else is working on. A new Gatekeeper profile no longer replaces one of the same name.
 - **`npm run typecheck` checked nothing,** and neither did the step in CI.

@@ -1862,6 +1862,7 @@ export function PoliciesPage() {
       <Modal
         open={catalogueOpen}
         onClose={() => setCatalogueOpen(false)}
+        hasUnsaved="never"
         title="CDR Item ID Catalogue"
         subtitle="Permanent numeric item identifiers emitted in XML/JSON CDR reports for SIEM correlation and alerting"
         maxWidth="max-w-4xl"

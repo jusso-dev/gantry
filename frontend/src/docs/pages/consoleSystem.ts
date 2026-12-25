@@ -1164,7 +1164,7 @@ export const PAGES: DocPage[] = [
         id: 'add-sink-common',
         heading: 'Add sink dialog: common fields',
         paragraphs: [
-          'Title Add SIEM / Telemetry Output Sink. Footer: Cancel and Create sink (Saving… while busy). Closing the dialog by any means resets every field. All sinks are created enabled.',
+          'Title Add SIEM / Telemetry Output Sink. Footer: Cancel and Create sink (Saving… while busy). Once something is entered, a click outside does nothing, and Esc and X ask before they discard it. All sinks are created enabled.',
         ],
         table: {
           headers: ['Field', 'Values / default', 'Validation and effect'],
@@ -1585,9 +1585,9 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'create-dialog',
-        heading: 'Create Operator Account dialog',
+        heading: 'Create user dialog',
         paragraphs: [
-          'Footer: Cancel and Create user (Creating… while saving). Closing the dialog by Cancel, X, the backdrop or Esc clears every field.',
+          'Footer: Cancel and Create user (Creating… while saving). Once something is entered, a click outside does nothing, and Esc and X ask before they discard it.',
         ],
         table: {
           headers: ['Field', 'Values / default', 'Validation and effect'],
@@ -1611,12 +1611,12 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Initial Password',
                 'Empty',
-                'Required. Max 1024 bytes. With `GANTRY_ISM_PASSWORD_POLICY=true`, needs at least 14 characters, or at least 10 with 3 of 4 character classes (messages begin `ISM-0421 password policy requires …`). Without that setting there is no minimum length. Hashed with Argon2id.',
+                'Required. Max 1024 bytes. With `GANTRY_ISM_PASSWORD_POLICY=true`, needs at least 14 characters, or at least 10 with 3 of 4 character classes (messages begin `ISM-0421 password policy requires …`). Without that setting at least 8 characters. Hashed with Argon2id.',
               ],
             },
             {
               cells: [
-                'Max Classification',
+                'Clearance',
                 'Your deployment’s markings, lowest first; the unrestricted one is the default',
                 'The user’s clearance ceiling; items above it are hidden or refused. Caveats and groups cannot be chosen here.',
               ],
@@ -1651,7 +1651,7 @@ export const PAGES: DocPage[] = [
         heading: 'Edit dialog',
         paragraphs: [
           'Click the pencil on a row. The dialog has the fields of the create dialog, and those below. For your own account it only has the name and email, so that nobody takes away their own access by accident.',
-          'If a change takes access away or sets a password, the dialog says that saving signs the user out everywhere, deletes their API keys, revokes their share links and turns off their workflows. The last active administrator cannot be demoted or deactivated.',
+          'If a change takes access away or sets a password, Save asks first, because it signs the user out everywhere, deletes their API keys, revokes their share links and turns off their workflows. The last active administrator cannot be demoted or deactivated.',
           'For people who use single sign-on, the group mappings of the provider, if there are any, set roles and clearance again at each sign-in.',
         ],
         table: {
@@ -1684,7 +1684,7 @@ export const PAGES: DocPage[] = [
                 'Calls `GET /api/v4/user/list/`. Failure: toast with the server message or `Failed to load users`.',
               ],
             },
-            { cells: ['Create user', '—', 'Opens the Create Operator Account dialog with defaults.'] },
+            { cells: ['Create user', '—', 'Opens the Create user dialog with defaults.'] },
             {
               cells: [
                 'Delete (bin icon)',
@@ -1705,7 +1705,7 @@ export const PAGES: DocPage[] = [
             actionLabel: 'Open Users',
             actionTo: '/admin/users',
           },
-          { title: 'Open the Create user dialog', body: 'Click Create user. The Create Operator Account dialog opens.' },
+          { title: 'Open the Create user dialog', body: 'Click Create user. The dialog opens.' },
           {
             title: 'Enter the account details',
             body: 'Enter Username (check it is not already in the table), Full Name and Email.',
@@ -1714,7 +1714,7 @@ export const PAGES: DocPage[] = [
             title: 'Set the initial password',
             body: 'Enter Initial Password and give it to the user through a secure channel. They can change it on Account.',
           },
-          { title: 'Choose Max Classification', body: 'Set the highest marking the user may see.' },
+          { title: 'Choose the clearance', body: 'Set the highest marking the user may see.' },
           {
             title: 'Decide on administrator rights',
             body: 'Tick Approver or Auditor for somebody who works with transfers, or Administrator. An analyst needs none of them.',
@@ -1821,7 +1821,7 @@ export const PAGES: DocPage[] = [
           'Operator profile: Username, Display Name (falls back to the username; not editable here), Clearance (classification badge) and Roles (comma-separated; `user` if none).',
           'Console theme: "Switch between the light stone and dark graphite themes." with Dark Console and Light Mode buttons.',
           'Change password: a Local no-auth mode tag in no-auth mode, three fields, the note "Other active sessions are revoked automatically upon password change." and Update password.',
-          'API keys: `<n> active`, a note on how to send keys, the generator (Key Name, ACL Permissions, Generate key) and a table with Key name, ACL and Revoke.',
+          'API keys: `<n> active`, a note on how to send keys, the generator (Key Name, What the key may do, Generate key) and a table with Key name, Permissions and Revoke.',
           'Dialogs: API Key Created — Copy Now, and Revoke API Key.',
         ],
       },
@@ -1855,7 +1855,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'New Password',
-                'Placeholder `Minimum 8 characters`',
+                'The rule is shown below the fields',
                 'Under 8 characters: "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, also needs 14 or more characters, or 10 or more with 3 of 4 character classes (`ISM-0421 password policy requires …`).',
               ],
             },
@@ -1899,9 +1899,9 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                'ACL Permissions',
-                'Toggles `R`, `W`, `E`; `R` and `W` on',
-                'None selected: "Select at least one permission (R, W, E)." `E` as a non-administrator: `Administrator privileges with extended (\'E\') ACL are required to mint E/C API keys`.',
+                'What the key may do',
+                'Read (`R`), Write (`W`), Full access (`E`); Read is ticked',
+                'None selected: "Choose what the key may do." Full access is only offered to administrators. `E` as a non-administrator: `Administrator privileges with extended (\'E\') ACL are required to mint E/C API keys`.',
               ],
             },
             {
@@ -1972,8 +1972,8 @@ export const PAGES: DocPage[] = [
             body: 'Use a name that is not already in the table; a name in use is refused and the existing key is left alone.',
           },
           {
-            title: 'Set ACL Permissions',
-            body: '`R` for read-only, `R` + `W` to submit and triage, and add `E` for administrator endpoints (administrators only).',
+            title: 'Choose what the key may do',
+            body: 'Read for a key that only looks things up, Write too if it submits files or triages alerts, or Full access for administration (administrators only).',
           },
           {
             title: 'Click Generate key',

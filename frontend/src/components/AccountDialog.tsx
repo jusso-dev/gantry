@@ -4,26 +4,12 @@ import type { User } from '../api/types';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices } from '../lib/classification';
 import { useAuth } from '../context/AuthContext';
+import { ADMIN_ROLE, TRANSFER_ROLES, hasRole, passwordRule } from '../lib/roles';
 import { CheckField, Field } from './Field';
+import { SecretInput } from './SecretInput';
 import { ConfirmModal, Modal } from './Modal';
 
 const BASE_ROLES = ['submission_create', 'submission_view'];
-const ADMIN_ROLE = 'administration';
-const ROLES = [
-  {
-    role: 'approver',
-    label: 'Approver',
-    hint: 'Approves or rejects transfers that somebody else submitted.',
-  },
-  {
-    role: 'auditor',
-    label: 'Auditor',
-    hint: 'Sees all transfers. With the highest clearance, also the audit log. Cannot approve.',
-  },
-];
-
-const has = (roles: string[], role: string) =>
-  roles.some((r) => r.trim().toLowerCase() === role);
 
 /** Create an account, or change that of `account`. */
 export function AccountDialog({
@@ -53,7 +39,7 @@ export function AccountDialog({
   const [roles, setRoles] = useState<string[]>(account?.roles ?? BASE_ROLES);
   const [isActive, setIsActive] = useState(account?.is_active ?? true);
   const [saving, setSaving] = useState(false);
-  const [askReset, setAskReset] = useState(false);
+  const [asking, setAsking] = useState<'reset' | 'save' | null>(null);
   const [mfaEnabled, setMfaEnabled] = useState(account?.mfa_enabled ?? false);
 
   // Clearances with caveats or groups cannot be chosen here, but must not be lost either.
@@ -63,18 +49,26 @@ export function AccountDialog({
     (password !== '' ||
       !isActive ||
       (account.is_admin && !isAdmin) ||
-      ROLES.some(({ role }) => has(account.roles, role) && !has(roles, role)) ||
+      TRANSFER_ROLES.some(
+        ({ role }) => hasRole(account.roles, role) && !hasRole(roles, role)
+      ) ||
       (clearance !== account.classification &&
         (!options.includes(account.classification) ||
           options.indexOf(clearance) < options.indexOf(account.classification))));
 
-  const save = async (event: React.FormEvent) => {
+  const submit = (event: React.FormEvent) => {
     event.preventDefault();
-    const target = account?.username ?? username.trim();
-    if (!target || (!account && !password)) {
+    if (!account && (!username.trim() || !password)) {
       toast.error('Username and password are required.');
-      return;
+    } else if (signsOut) {
+      setAsking('save');
+    } else {
+      void save();
     }
+  };
+
+  const save = async () => {
+    const target = account?.username ?? username.trim();
     const others = roles.filter((role) => role !== ADMIN_ROLE);
     setSaving(true);
     try {
@@ -100,6 +94,7 @@ export function AccountDialog({
       toast.error(err instanceof Error ? err.message : 'Failed to save the user');
     } finally {
       setSaving(false);
+      setAsking(null);
     }
   };
 
@@ -115,16 +110,16 @@ export function AccountDialog({
       toast.error(err instanceof Error ? err.message : 'Failed to reset the second factor');
     } finally {
       setSaving(false);
-      setAskReset(false);
+      setAsking(null);
     }
   };
 
   return (
     <>
       <Modal
-        open={!askReset}
+        open
         onClose={onClose}
-        title={account ? `Edit ${account.username}` : 'Create Operator Account'}
+        title={account ? `Edit ${account.username}` : 'Create user'}
         footer={
           <>
             <button type="button" onClick={onClose} className="g-btn-secondary">
@@ -136,7 +131,7 @@ export function AccountDialog({
           </>
         }
       >
-        <form id="account-form" onSubmit={(e) => void save(e)} className="space-y-4">
+        <form id="account-form" onSubmit={submit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {!account && (
               <Field label="Username">
@@ -188,7 +183,7 @@ export function AccountDialog({
           ) : (
             <>
               <Field
-                label="Max Classification"
+                label="Clearance"
                 hint="They cannot see anything that has a higher marking."
               >
                 <select
@@ -206,18 +201,22 @@ export function AccountDialog({
 
               <fieldset className="space-y-2">
                 <legend className="text-xs font-medium text-[var(--color-ink-2)] mb-1.5">Roles</legend>
+                <p className="text-[11px] text-[var(--color-muted)]">
+                  Without any of these, they are an analyst: they can submit files and see what their
+                  clearance allows.
+                </p>
                 <CheckField
                   label="Administrator"
                   hint="Can change every setting and account, and review transfers."
                   checked={isAdmin}
                   onChange={setIsAdmin}
                 />
-                {ROLES.map(({ role, label, hint }) => (
+                {TRANSFER_ROLES.map(({ role, label, hint }) => (
                   <CheckField
                     key={role}
                     label={label}
                     hint={hint}
-                    checked={has(roles, role)}
+                    checked={hasRole(roles, role)}
                     onChange={(checked) =>
                       setRoles(
                         checked
@@ -233,15 +232,17 @@ export function AccountDialog({
                 <div className="space-y-2">
                   <Field
                     label={account ? 'New Password (optional)' : 'Initial Password'}
-                    hint={account ? 'Leave this empty to keep the password they have.' : undefined}
+                    hint={
+                      (account ? 'Leave this empty to keep the password they have. ' : '') +
+                      passwordRule(me?.ism_password_policy)
+                    }
                   >
-                    <input
-                      type="password"
+                    <SecretInput
+                      name="password"
                       required={!account}
                       autoComplete="new-password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="g-input"
                     />
                   </Field>
                   {(!account || password !== '') && (
@@ -265,7 +266,7 @@ export function AccountDialog({
                     {mfaEnabled && (
                       <button
                         type="button"
-                        onClick={() => setAskReset(true)}
+                        onClick={() => setAsking('reset')}
                         className="g-btn-secondary h-7! px-2.5! text-[11px]!"
                       >
                         Reset
@@ -281,23 +282,29 @@ export function AccountDialog({
                 </>
               )}
 
-              {signsOut && (
-                <p
-                  role="status"
-                  className="rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] px-3 py-2 text-[11px] text-[var(--color-ink-2)]"
-                >
-                  Saving signs {account?.username} out everywhere, deletes their API keys, revokes their
-                  share links, and turns off workflows that they made.
-                </p>
-              )}
             </>
           )}
         </form>
       </Modal>
 
       <ConfirmModal
-        open={askReset}
-        onClose={() => setAskReset(false)}
+        open={asking === 'save'}
+        onClose={() => setAsking(null)}
+        onConfirm={save}
+        busy={saving}
+        title={`Save and sign ${account?.username} out?`}
+        confirmLabel="Save and sign out"
+        message={
+          <>
+            They are signed out everywhere, their API keys are deleted, their share links stop working, and
+            workflows that they made are turned off. This cannot be undone.
+          </>
+        }
+      />
+
+      <ConfirmModal
+        open={asking === 'reset'}
+        onClose={() => setAsking(null)}
         onConfirm={resetSecondFactor}
         busy={saving}
         title="Reset the second factor?"

@@ -76,7 +76,7 @@ The **Review decision** panel shows, for the selected item:
 - Filename and transfer ID (`tx-…`).
 - A two-column details list: `Submitter`, `Direction` (raw value, for example `high_to_low`), `Domains`, `Classification` (`source → target`), `Policy / profile`, `SHA-256` (first 16 characters, full hash on hover), `Retention purpose` (or `—`), `Retention expiry` (absolute timestamp or `—`).
 - **Hold reasons** (when any): reason codes on one line, then the reason details as a bullet list. For non-admin submitters the backend replaces any dirty-word detail with "File matched one or more restricted policy keywords (details restricted to administrators)".
-- For `pending_review` items: SoD and authorisation notices (see [States and errors](#states-and-errors)), **Audit justification**, **Urgent / out-of-hours override**, and the three decision buttons.
+- For `pending_review` items: SoD and authorisation notices (see [States and errors](#states-and-errors)), **Audit justification**, **Urgent override**, and the three decision buttons.
 - For every other status: a **Recorded decision** block (`Reviewer: <name>`, decision timestamp, "Urgent / out-of-hours override logged" when applicable, and the justification or "No justification recorded."). The reviewer, time and justification shown are from the last entry in the item's `approvals` list. Approved items also get a full-width **Download released file** button.
 
 Selection: clicking a row (or pressing Enter/Space on it) selects it. If nothing is selected, or the selected ID is not in the loaded list, the panel shows the first item in the current filtered list.
@@ -141,13 +141,13 @@ All API calls go through `apiRequest` (same-origin cookies, `X-XSRF-TOKEN` heade
 | Queue row | Clickable row | — | — | Selects the item for the Review decision panel |
 | **Download** (row) | Button | Only on `approved_released` rows | — | `GET /api/v4/transfer/quarantine/{id}/download`; saves as the transfer's filename |
 | **Audit justification** \* | Textarea (3 rows), placeholder "Document manual inspection verification, declassification authority, or rejection rationale…" | Empty; cleared when you select a different item | Required. UI: "Provide an audit justification before recording a review decision." Backend: `400 "Review justification must not be empty"`. Disabled when you lack the approver role or are the submitter/sponsor. | Sent as `justification` (trimmed) |
-| **Urgent / out-of-hours override** | Checkbox; hint "Flags the audit log for post-release security officer review." | Unchecked; cleared on item change | Disabled when you lack the approver role or are the submitter/sponsor. Backend: non-admins get `403 "Only an administrator with extended (E) privileges may use urgent_override"` for any action; on approve, `403 "Policy '<name>' does not permit urgent_override"` if the policy forbids it. | Sent as `urgent_override` |
+| **Urgent override** | Checkbox; only shown to administrators; says that it releases the file even if checks failed | Unchecked; cleared on item change | Disabled when you lack the approver role or are the submitter/sponsor. Backend: non-admins get `403 "Only an administrator with extended (E) privileges may use urgent_override"` for any action; on approve, `403 "Policy '<name>' does not permit urgent_override"` if the policy forbids it. | Sent as `urgent_override` |
 | **Approve & release** | Primary button | — | Enabled only when the item is `pending_review`, you are admin or have the `approver` role, and you are neither submitter nor sponsor | `POST /api/v4/transfer/quarantine/{id}/review` body `{"action":"approve","justification":…,"urgent_override":…}` |
 | **Mark remediated** | Secondary button | — | Same as above | Same endpoint, `"action":"remediate"` → status `remediated` |
 | **Reject** | Danger button | — | Same as above | Same endpoint, `"action":"reject"` → status `rejected` |
 | **Download released file** | Primary button | Only for `approved_released` items | — | `GET /api/v4/transfer/quarantine/{id}/download` |
 
-**Approve & release** asks first (**Approve this transfer?**) and says which file goes where. The other decisions do not.
+Every decision asks first. **Approve & release** says which file goes where, and whether this releases it or more approvals are needed. **Reject** and **Mark remediated** say that the held copy is deleted.
 
 ### Policies & submit tab
 
@@ -402,7 +402,7 @@ The page does not show how many approvals have been collected or are still neede
 ### 9. Use the urgent override (administrators)
 
 1. As an admin (session login, or API key with `E`), select a `Pending review` item whose policy has `allow_urgent_override` on (`bidirectional-controlled`, `external-exchange`; not `one-way-low-to-high`).
-2. Enter a justification, tick **Urgent / out-of-hours override**, and click **Approve & release**.
+2. Enter a justification, tick **Urgent override**, and click **Approve & release**.
 3. The override allows approval past directional and hazard checks (but never a high-to-low release under a policy that forbids high-to-low, and never an RMS-protected file). The decision is logged with `urgent_override: true` and the panel later shows "Urgent / out-of-hours override logged".
 
 Non-admin approvers can tick the box, but every review then fails with `403 "Only an administrator with extended (E) privileges may use urgent_override"`.

@@ -21,8 +21,8 @@ Title **Account & API keys**, subtitle "Profile, clearance, theme preference, an
 3. **API keys** panel:
    - header with `<n> active`;
    - a note on how to use keys (`X-User` + `X-Apikey`, or `Authorization: Bearer <key>`);
-   - the generator: **Key Name**, **ACL Permissions** (`R`, `W`, `E`), **Generate key**;
-   - a table with columns **Key name**, **ACL**, **Revoke**.
+   - the generator: **Key Name**, **What the key may do**, **Generate key**;
+   - a table with columns **Key name**, **Permissions**, **Revoke**.
 4. Dialogs: **API Key Created — Copy Now** and **Revoke API Key**.
 
 The profile panel reads from the session (`whoami`). The API key table reads from `GET /api/v4/user/<username>/`.
@@ -52,7 +52,7 @@ The active button is highlighted. The choice is saved in the browser's `localSto
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Current Password** | password | Placeholder `Enter current password` | Any field blank: toast "Complete all password fields." Wrong password: `Current password is incorrect`. Too many attempts: `Too many password verification attempts; please wait before retrying`. | Sent as `current_password`. |
-| **New Password** | password | Placeholder `Minimum 8 characters` | Shorter than 8 characters: toast "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, the server also requires either 14 or more characters, or 10 or more with 3 of the 4 character classes. Its messages begin `ISM-0421 password policy requires …`. | Sent as `password`. |
+| **New Password** | password | The rule that applies is shown below the fields | Shorter than 8 characters: toast "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, the server also requires either 14 or more characters, or 10 or more with 3 of the 4 character classes. Its messages begin `ISM-0421 password policy requires …`. | Sent as `password`. |
 | **Confirm New Password** | password | Placeholder `Re-enter new password` | Different from the new password: toast "New password and confirmation do not match." | Checked in the browser only. |
 | **Update password** | submit | Shows **Updating…** while saving | Other server errors as a toast, or `Failed to update password`. Concurrent change: `Account credentials changed concurrently; please re-authenticate and retry`. | `POST /api/v4/user/<username>/` with `{ current_password, password }`. |
 
@@ -71,7 +71,7 @@ The success toast says "Password updated. Your other sessions and all of your AP
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Key Name** | text | Empty. Placeholder `e.g. mcp_agent_key` | Blank: toast "Enter an API key name." Name already in the table: toast "An API key named "<name>" already exists. Revoke it first or choose another name." Server: name in use, 409 `An API key named '<name>' already exists; delete it first or choose another name`; over 128 bytes or containing control characters, `API key name must be at most 128 bytes without control characters`. | Sent as `name` (trimmed). |
-| **ACL Permissions** | three toggles: `R`, `W`, `E` | `R` and `W` on | None selected: toast "Select at least one permission (R, W, E)." `E` as a non-admin: `Administrator privileges with extended ('E') ACL are required to mint E/C API keys`. | Sent as `acl`. |
+| **What the key may do** | checkboxes: **Read** (`R`), **Write** (`W`), **Full access** (`E`; administrators only) | **Read** on | None selected: toast "Choose what the key may do." `E` as a non-admin: `Administrator privileges with extended ('E') ACL are required to mint E/C API keys`. | Sent as `acl`. |
 | **Generate key** | submit | Shows **Generating…** while running | Server errors as a toast, or `Failed to create API key` | `POST /api/v4/auth/apikey/` |
 | **Revoke** | button per row | — | — | Opens the revoke dialog. |
 
@@ -111,7 +111,7 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 ### Create an API key
 
 1. In **API keys**, enter a **Key Name** that is not already in the table (a name in use is refused).
-2. Set **ACL Permissions**: `R` for read-only, `R` + `W` to submit and triage, and add `E` for admin endpoints (administrators only).
+2. Tick **Read** for a key that only looks things up, **Write** too if it submits files or triages alerts, or **Full access** for administration (administrators only).
 3. Click **Generate key**.
    - Success: toast `API key "<name>" generated`, and the **API Key Created — Copy Now** dialog opens.
    - Not an admin and `E` selected: toast `Administrator privileges with extended ('E') ACL are required to mint E/C API keys`.
