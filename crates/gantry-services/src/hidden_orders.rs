@@ -132,7 +132,6 @@ fn rewritten_page(source: &str, extent: Extent) -> Option<String> {
     for element in html_hidden_text(source) {
         let between = &source[at..element.place.start];
         at = element.place.end;
-        let is_page = matches!(element.name.as_str(), "html" | "body");
         for (place, text, is_hidden) in [
             (0..0, between, false),
             (element.place, element.text.as_str(), true),
@@ -143,10 +142,6 @@ fn rewritten_page(source: &str, extent: Extent) -> Option<String> {
                 text: shown.unwrap_or_else(|| text.to_string()) + "\n",
                 is_hidden,
             });
-        }
-        // Nothing would be left.
-        if is_page && !unwanted(&pieces[pieces.len() - 1..], extent).is_empty() {
-            return None;
         }
     }
     let page = without(source, &unwanted(&pieces, extent));

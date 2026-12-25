@@ -1,0 +1,44 @@
+%PDF-1.7
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 200]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>/Annots[6 0 R]>>
+endobj
+4 0 obj
+<</Length 93>>
+stream
+BT /F 14 Tf 20 170 Td (SEENa) Tj ET
+BT /F 14 Tf 20 130 Td (HIDEa under a black marker) Tj ET
+
+endstream
+endobj
+5 0 obj
+<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>
+endobj
+6 0 obj
+<</Type/Annot/Subtype/Highlight/Rect[10 120 230 150]/QuadPoints[10 150 230 150 10 120 230 120]/C[0 0 0]/F 4/AP<</N 7 0 R>> >>
+endobj
+7 0 obj
+<</Type/XObject/Subtype/Form/BBox[10 120 230 150]/Resources<</Font<</F 5 0 R/Z <</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats>> >>/ExtGState<</M<</BM/Multiply>> >> >>/Length 33>>
+stream
+/M gs 0 0 0 rg 10 120 220 30 re f
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000054 00000 n 
+0000000105 00000 n 
+0000000230 00000 n 
+0000000371 00000 n 
+0000000459 00000 n 
+0000000600 00000 n 
+trailer<</Size 8/Root 1 0 R>>
+startxref
+847
+%%EOF

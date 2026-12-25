@@ -1425,6 +1425,8 @@ pub struct MimePart {
     pub name: String,
     pub bytes: Vec<u8>,
     pub kind: MimePartKind,
+    /// The same for parts that say the same in different ways, of which a program shows one.
+    pub(crate) alternative: Option<usize>,
     charset: Option<String>,
     is_encoded: bool,
 }
@@ -1528,8 +1530,14 @@ impl MimeWalker {
                 .filter(|b| !b.is_empty())
                 .ok_or("MIME multipart Content-Type missing boundary parameter")?;
             let (_preamble, parts) = split_multipart_body(body, boundary)?;
+            let first = self.parts.len();
             for part in parts {
                 self.walk(part, depth + 1)?;
+            }
+            if content_type == "multipart/alternative" {
+                for part in &mut self.parts[first..] {
+                    part.alternative.get_or_insert(first);
+                }
             }
             return Ok(());
         }
@@ -1590,6 +1598,7 @@ impl MimeWalker {
             self.parts.push(MimePart {
                 name,
                 kind,
+                alternative: None,
                 charset: get_param(&ct_params, "charset").map(str::to_string),
                 is_encoded: matches!(encoding.as_str(), "base64" | "quoted-printable"),
                 bytes,

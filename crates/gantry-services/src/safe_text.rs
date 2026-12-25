@@ -3,6 +3,7 @@
 //! An assistant reads everything that a file holds, also what the file hides from people. So this puts
 //! the text together from what is shown, says what it left out, and says when it cannot be sure.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use gantry_identify::{identify_bytes_with_name, open_zip_validated};
@@ -12,12 +13,13 @@ use quick_xml::{Reader, XmlVersion};
 use serde::Serialize;
 
 use crate::cdr::{decode_encoded_words, extract_mime_parts, MimePart, MimePartKind};
-use crate::hidden_text::{as_text, html_hidden_text, rtf_pieces, zip_styles, MAX_UNPACKED};
+use crate::hidden_text::{as_text, rtf_pieces, zip_styles, MAX_UNPACKED};
+use crate::page_text::{page_text, Fate};
 use crate::pdf_text::{pdf_seen_text, pdf_shown_text};
 use crate::picture_text::{is_picture, read_pdf_pictures, read_picture, PictureText};
 use crate::sheet_text::{read_workbook, relations, Workbook, Zip};
 use crate::text_looks::{value_of, Styles, Surroundings};
-use crate::visible_text::{is_invisible, visible_html_text};
+use crate::visible_text::is_invisible;
 use crate::xml_text::decode_xml_part;
 
 /// Files in mails, and mails in them.
@@ -126,11 +128,20 @@ impl SafeText {
             return self.read_zip(file, &kind);
         }
         if file.starts_with(b"\xD0\xCF\x11\xE0") {
-            return Err(
-                "Files of old Office versions do not say well enough what they hide. Save the \
-                 document as a .docx, .xlsx, or .pptx file"
+            let has = |name: &str| {
+                let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                file.windows(name.len()).any(|part| part == name)
+            };
+            return Err(match () {
+                () if has("EncryptedPackage") => "The file has a password".to_string(),
+                () if has("__properties_version1.0") => {
+                    "Gantry cannot read text in mails that Outlook saved. Save the mail as an .eml file"
+                        .to_string()
+                }
+                () => "Files of old Office versions do not say well enough what they hide. Save the \
+                       document as a .docx, .xlsx, or .pptx file"
                     .to_string(),
-            );
+            });
         }
         if is_picture(file, name) {
             if !crate::picture_text::is_enabled() {
@@ -183,6 +194,13 @@ impl SafeText {
             self.not_read.push(why.to_string());
         }
         let inline = pdf_shown_text(&doc, MAX_UNPACKED).inline_pictures;
+        let is_right_to_left =
+            |c: char| matches!(c, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FEFC}');
+        if self.text.chars().any(is_right_to_left) {
+            let why =
+                "Whether Arabic and Hebrew words are in the right order, which a PDF does not say";
+            self.not_read.push(why.to_string());
+        }
         if let Some(pictures) = read_pdf_pictures(&doc, &inline) {
             if crate::picture_text::is_enabled() {
                 self.picture("Text in pictures:", pictures);
@@ -211,21 +229,42 @@ impl SafeText {
     }
 
     fn read_page(&mut self, source: &str) {
-        let mut page = String::with_capacity(source.len());
-        let mut at = 0;
-        for element in html_hidden_text(source) {
-            page.push_str(&source[at..element.place.start]);
-            at = element.place.end;
-            let what = if element.name.is_empty() {
-                "comments"
-            } else {
-                HIDDEN
-            };
-            self.leave_out(what, &element.text);
+        let page = page_text(source);
+        let mut shown = String::new();
+        for span in page.spans {
+            match span.fate {
+                // Spaces before a new line or cell are not shown.
+                Fate::Shown if span.place.is_empty() && !span.text.trim().is_empty() => {
+                    shown.push_str(&span.text);
+                }
+                Fate::Shown if span.place.is_empty() => {
+                    while shown.ends_with(' ') {
+                        shown.pop();
+                    }
+                    shown.push_str(&span.text);
+                }
+                Fate::Shown => {
+                    let is_start = shown.is_empty() || shown.ends_with(['\n', '\t', ' ']);
+                    shown.push_str(if is_start {
+                        span.text.trim_start_matches(' ')
+                    } else {
+                        &span.text
+                    });
+                }
+                Fate::Hidden => self.leave_out(HIDDEN, &span.text),
+                Fate::Comment => self.leave_out("comments", &span.text),
+            }
         }
-        page.push_str(&source[at..]);
-        let text = visible_html_text(&page, true).unwrap_or(page);
-        self.part("", &text);
+        if page.is_unsure {
+            let why =
+                "Whether the layout of the page hides some of the text, which Gantry cannot tell";
+            self.not_read.push(why.to_string());
+        }
+        if page.has_added_text {
+            self.not_read
+                .push("Text that the style sheet of the page adds".to_string());
+        }
+        self.part("", &shown);
     }
 
     fn read_mail(&mut self, file: &[u8], nesting: usize) -> Result<(), String> {
@@ -238,13 +277,16 @@ impl SafeText {
             let name = part.name.to_ascii_lowercase();
             part.kind == MimePartKind::Text && (name.ends_with(".html") || name.ends_with(".htm"))
         };
-        // A mail program shows the page, and not the plain text that comes with it.
-        let has_page = parts.iter().any(is_page);
+        // Of two ways to say the same, a mail program shows the page.
+        let has_page = |part: &MimePart| {
+            let mut others = parts.iter().filter(|other| is_page(other));
+            part.alternative.is_some() && others.any(|other| other.alternative == part.alternative)
+        };
         for part in &parts {
             match part.kind {
                 MimePartKind::Text => match part.text() {
                     Ok(page) if is_page(part) => self.read_page(&page),
-                    Ok(text) if has_page => {
+                    Ok(text) if has_page(part) => {
                         self.leave_out("the plain text that comes with the page", &text);
                     }
                     Ok(text) => self.part("", &text),
@@ -282,6 +324,11 @@ impl SafeText {
         };
         if let Some(document) = part_of(&mut zip, "word/document.xml", &mut left) {
             self.show("", &document, &styles);
+            let relations = part_of(&mut zip, "word/_rels/document.xml.rels", &mut left);
+            let relations = relations
+                .map(|xml| relations_of(&xml, ""))
+                .unwrap_or_default();
+            let used = pages_with(&document, &relations);
             let mut others: Vec<String> = names(&zip, "word/", ".xml");
             others.retain(|n| {
                 ["header", "footer", "footnotes", "endnotes"]
@@ -290,6 +337,12 @@ impl SafeText {
             });
             for name in others {
                 let part = part_of(&mut zip, &name, &mut left);
+                let short = name.trim_start_matches("word/");
+                if (name.contains("header") || name.contains("footer")) && !used.contains(short) {
+                    let part = shown_in(&part.unwrap_or_default(), &styles, true);
+                    self.leave_out("headers and footers that no page has", &part.shown);
+                    continue;
+                }
                 let title = match () {
                     () if name.contains("header") => "At the top of the page:",
                     () if name.contains("footer") => "At the bottom of the page:",
@@ -300,42 +353,93 @@ impl SafeText {
             let comments = part_of(&mut zip, "word/comments.xml", &mut left);
             self.leave_out(
                 "comments",
-                &shown_in(&comments.unwrap_or_default(), &styles).shown,
+                &shown_in(&comments.unwrap_or_default(), &styles, true).shown,
             );
-            if has(&zip, "word/media/") {
-                self.not_read.push(NO_PICTURES.to_string());
+            for name in names(&zip, "word/diagrams/data", ".xml") {
+                let diagram = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                self.show("In a diagram:", &diagram, &styles);
+            }
+            for (is_there, what) in [
+                (has(&zip, "word/media/"), NO_PICTURES),
+                (has(&zip, "word/charts/"), CHARTS),
+                (
+                    document.contains("<w:altChunk"),
+                    "Parts of the document that are other files",
+                ),
+                (
+                    document.contains("<w:numPr") || styles.has_numbers,
+                    "Numbers of lists and clauses",
+                ),
+                (
+                    has_far_boxes(&document),
+                    "Whether all boxes are on the page",
+                ),
+            ] {
+                if is_there {
+                    self.not_read.push(what.to_string());
+                }
             }
             return Ok(());
         }
         if let Some(show) = part_of(&mut zip, "ppt/presentation.xml", &mut left) {
             let relations = part_of(&mut zip, "ppt/_rels/presentation.xml.rels", &mut left);
-            let relations = relations.map(|xml| relations_of(&xml)).unwrap_or_default();
+            let relations = relations
+                .map(|xml| relations_of(&xml, "ppt/"))
+                .unwrap_or_default();
+            let mut styles = styles;
+            styles.slide = size_of_slides(&show);
+            let mut behind: Vec<String> = Vec::new();
             let mut number = 0;
             let mut unlisted = names(&zip, "ppt/slides/", ".xml");
             for id in slides_of(&show) {
                 number += 1;
-                let path = relations.get(&id).map(|target| format!("ppt/{target}"));
+                let path = relations.get(&id).cloned();
                 unlisted.retain(|name| Some(name) != path.as_ref());
+                // What a slide has from its layout, and that from its master.
+                let layouts = self.behind(&mut zip, path.as_deref(), "slideLayouts/", &mut left);
+                let master = self.behind(&mut zip, layouts.as_deref(), "slideMasters/", &mut left);
+                styles.ground = None;
+                for name in [&layouts, &master].into_iter().flatten() {
+                    let part = part_of(&mut zip, name, &mut left).unwrap_or_default();
+                    styles.ground = styles.ground.or_else(|| ground_of(&part));
+                    if !behind.contains(name) {
+                        behind.push(name.clone());
+                    }
+                }
                 let slide = path.and_then(|path| part_of(&mut zip, &path, &mut left));
                 let Some(slide) = slide else {
                     self.not_read.push(format!("Slide {number}"));
                     continue;
                 };
                 if is_hidden_slide(&slide) {
-                    self.leave_out("hidden slides", &shown_in(&slide, &styles).shown);
+                    self.leave_out("hidden slides", &shown_in(&slide, &styles, true).shown);
                 } else {
                     self.show(&format!("Slide {number}:"), &slide, &styles);
                 }
             }
+            for name in behind {
+                let part = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                self.show("On several slides:", &without_placeholders(&part), &styles);
+            }
+            for name in names(&zip, "ppt/diagrams/data", ".xml") {
+                let diagram = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                self.show("In a diagram:", &diagram, &styles);
+            }
+            if has(&zip, "ppt/charts/") {
+                self.not_read.push(CHARTS.to_string());
+            }
             for name in unlisted {
                 let slide = part_of(&mut zip, &name, &mut left).unwrap_or_default();
-                let found = shown_in(&slide, &styles);
+                let found = shown_in(&slide, &styles, true);
                 let text = found.shown + " " + &found.hidden;
                 self.leave_out("slides that the presentation does not show", &text);
             }
             for name in names(&zip, "ppt/notesSlides/", ".xml") {
                 let notes = part_of(&mut zip, &name, &mut left).unwrap_or_default();
-                self.leave_out("notes of the speaker", &shown_in(&notes, &styles).shown);
+                self.leave_out(
+                    "notes of the speaker",
+                    &shown_in(&notes, &styles, true).shown,
+                );
             }
             if has(&zip, "ppt/media/") {
                 self.not_read.push(NO_PICTURES.to_string());
@@ -344,13 +448,17 @@ impl SafeText {
         }
         if let Some(workbook) = read_workbook(&mut zip, left) {
             self.read_sheets(&workbook);
+            if workbook.has_conditions {
+                let why = "Whether a condition makes some letters white";
+                self.not_read.push(why.to_string());
+            }
             for name in names(&zip, "xl/drawings/", ".xml") {
                 let drawing = part_of(&mut zip, &name, &mut left).unwrap_or_default();
                 self.show("In shapes:", &drawing, &styles);
             }
             for name in names(&zip, "xl/comments", ".xml") {
                 let comments = part_of(&mut zip, &name, &mut left).unwrap_or_default();
-                self.leave_out("comments", &shown_in(&comments, &styles).shown);
+                self.leave_out("comments", &shown_in(&comments, &styles, true).shown);
             }
             if has(&zip, "xl/charts/") || has(&zip, "xl/media/") {
                 self.not_read
@@ -360,6 +468,12 @@ impl SafeText {
         }
         if let Some(content) = part_of(&mut zip, "content.xml", &mut left) {
             self.show("", &content, &styles);
+            if let Some(pages) = part_of(&mut zip, "styles.xml", &mut left) {
+                let masters = pages
+                    .find("<office:master-styles")
+                    .map_or("", |at| &pages[at..]);
+                self.show("At the top and bottom of the page:", masters, &styles);
+            }
             if kind.contains("spreadsheet") || kind.contains("calc") || kind.contains("ods") {
                 let why = "Whether sheets or columns are hidden, which can be in the text";
                 self.not_read.push(why.to_string());
@@ -375,8 +489,30 @@ impl SafeText {
         })
     }
 
+    /// The part of this kind that another one builds on.
+    fn behind(
+        &self,
+        zip: &mut Zip,
+        name: Option<&str>,
+        kind: &str,
+        left: &mut u64,
+    ) -> Option<String> {
+        let (folder, name) = name?.rsplit_once('/')?;
+        let relations = part_of(zip, &format!("{folder}/_rels/{name}.rels"), left)?;
+        let all = relations_of(&relations, "");
+        let target = all.into_values().find(|target| target.contains(kind))?;
+        Some(format!(
+            "ppt/{}",
+            target.trim_start_matches("../").trim_start_matches("ppt/")
+        ))
+    }
+
     fn show(&mut self, title: &str, xml: &str, styles: &Styles) {
-        let found = shown_in(xml, styles);
+        let found = shown_in(
+            xml,
+            styles,
+            !(xml.contains("<office:") || xml.contains("<text:")),
+        );
         self.part(title, &found.shown);
         self.leave_out(HIDDEN, &found.hidden);
         self.leave_out("deleted text of tracked changes", &found.deleted);
@@ -403,6 +539,7 @@ impl SafeText {
             }
             if !sheet.is_hidden {
                 self.part(&format!("Sheet {}:", sheet.name), &text);
+                self.part("On each printed page:", &sheet.on_pages);
             }
         }
         if workbook.is_cut {
@@ -414,6 +551,7 @@ impl SafeText {
 
 const HIDDEN: &str = "hidden, white, or tiny text";
 const NO_PICTURES: &str = "Text in pictures";
+const CHARTS: &str = "Text and numbers in charts";
 
 fn is_page(text: &str) -> bool {
     let start: String = text.trim_start().chars().take(200).collect();
@@ -460,12 +598,102 @@ fn names(zip: &Zip, start: &str, end: &str) -> Vec<String> {
     names
 }
 
-fn relations_of(xml: &str) -> std::collections::HashMap<String, String> {
+/// The parts that a part names, by their IDs. `folder` is where it is itself.
+fn relations_of(xml: &str, folder: &str) -> HashMap<String, String> {
     let mut all = relations(xml);
     for target in all.values_mut() {
-        *target = target.trim_start_matches("/ppt/").to_string();
+        *target = match target.strip_prefix('/') {
+            Some(path) => path.to_string(),
+            None => format!("{folder}{target}"),
+        };
     }
     all
+}
+
+/// The headers and footers that some page of a Word document has.
+fn pages_with(document: &str, relations: &HashMap<String, String>) -> HashSet<String> {
+    let mut used = HashSet::new();
+    let (mut firsts, mut has_first) = (Vec::new(), false);
+    crate::sheet_text::each_element(document, |e| match e.local_name().as_ref() {
+        "headerReference" | "footerReference" => {
+            let name = value_of(e, "id").and_then(|id| relations.get(&id).cloned());
+            // One for the first page only counts if the section says that its first page is special.
+            match value_of(e, "type").as_deref() {
+                Some("first") => firsts.extend(name),
+                _ => used.extend(name),
+            }
+        }
+        "titlePg" => has_first |= !matches!(value_of(e, "val").as_deref(), Some("0" | "false")),
+        _ => {}
+    });
+    if has_first {
+        used.extend(firsts);
+    }
+    used
+}
+
+/// Whether some box is so far from where it belongs that it may be next to the page.
+fn has_far_boxes(document: &str) -> bool {
+    const FAR: f64 = 7_500_000.0;
+    let places = document
+        .split("posOffset>")
+        .skip(1)
+        .filter_map(|rest| rest.split('<').next());
+    places
+        .filter_map(|place| place.parse::<f64>().ok())
+        .any(|place| !(-1_000_000.0..FAR).contains(&place))
+}
+
+fn size_of_slides(show: &str) -> Option<(f32, f32)> {
+    let mut size = None;
+    crate::sheet_text::each_element(show, |e| {
+        if e.local_name().as_ref() == "sldSz" {
+            let number = |name| value_of(e, name).and_then(|n| n.parse::<f32>().ok());
+            size = number("cx").zip(number("cy"));
+        }
+    });
+    size
+}
+
+/// How light the background is that a layout or a master paints.
+fn ground_of(xml: &str) -> Option<f32> {
+    let start = xml.find("<p:bg>")?;
+    let end = xml[start..].find("</p:bg>")? + start;
+    let mut ground = None;
+    crate::sheet_text::each_element(&xml[start..end], |e| {
+        let value = value_of(e, "val").unwrap_or_default();
+        match e.local_name().as_ref() {
+            "srgbClr" => {
+                let light = crate::qr_codes::lightness(&value);
+                ground = ground.or(light.map(|light| f32::from(light) / 255.0));
+            }
+            "schemeClr" => {
+                let is_light = matches!(value.as_str(), "bg1" | "lt1" | "bg2" | "lt2");
+                ground = ground.or(Some(if is_light { 1.0 } else { 0.4 }));
+            }
+            _ => {}
+        }
+    });
+    ground
+}
+
+/// A layout or master without the places that slides fill, which say things such as "Click to add a
+/// title".
+fn without_placeholders(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<p:sp>") {
+        let end = rest[start..]
+            .find("</p:sp>")
+            .map_or(rest.len(), |end| start + end + 7);
+        out.push_str(&rest[..start]);
+        let shape = &rest[start..end];
+        if !shape.contains("<p:ph") {
+            out.push_str(shape);
+        }
+        rest = &rest[end..];
+    }
+    out + rest
 }
 
 /// The slides of a presentation in their order.
@@ -508,7 +736,7 @@ struct Shown {
 
 /// What a part of a Word, PowerPoint, or OpenDocument file shows, with a line for each paragraph and
 /// row, and a tab between cells.
-fn shown_in(xml: &str, styles: &Styles) -> Shown {
+fn shown_in(xml: &str, styles: &Styles, is_microsoft: bool) -> Shown {
     /// Other forms of the same content, and what is not part of the text.
     const PASSED_OVER: [&str; 8] = [
         "Fallback",
@@ -524,6 +752,10 @@ fn shown_in(xml: &str, styles: &Styles) -> Shown {
     let mut around = Surroundings::new(styles);
     let mut passed_over = 0;
     let (mut in_deleted, mut in_cell) = (0_usize, 0_usize);
+    // Other elements of Word and PowerPoint have numbers in them, such as where a box is.
+    let mut in_text = !is_microsoft;
+    // A box that can be ticked: how it is at first, and what somebody made of it.
+    let mut tick: Option<bool> = None;
     let mut reader = Reader::from_str(xml);
     loop {
         let event = reader.read_event();
@@ -536,6 +768,8 @@ fn shown_in(xml: &str, styles: &Styles) -> Shown {
                 }
                 around.enter(e);
                 match name.as_ref() {
+                    "t" | "delText" if is_microsoft => in_text = true,
+                    "checkBox" => tick = Some(false),
                     "del" | "moveFrom" => in_deleted += 1,
                     "tc" | "table-cell" => in_cell += 1,
                     _ => {}
@@ -550,6 +784,11 @@ fn shown_in(xml: &str, styles: &Styles) -> Shown {
                 let name = e.local_name();
                 around.leave(name.as_ref());
                 match name.as_ref() {
+                    "t" | "delText" if is_microsoft => in_text = false,
+                    "checkBox" => {
+                        let is_on = tick.take().unwrap_or(false);
+                        out.shown.push_str(if is_on { "[x]" } else { "[ ]" });
+                    }
                     "del" | "moveFrom" => in_deleted = in_deleted.saturating_sub(1),
                     "tc" | "table-cell" => {
                         in_cell = in_cell.saturating_sub(1);
@@ -572,6 +811,13 @@ fn shown_in(xml: &str, styles: &Styles) -> Shown {
                         "tab" | "ptab" => out.shown.push('\t'),
                         "br" | "cr" | "line-break" => out.shown.push('\n'),
                         "s" | "noBreakHyphen" => out.shown.push(' '),
+                        "default" | "checked" if tick.is_some() => {
+                            let value = value_of(e, "val");
+                            tick = Some(!matches!(value.as_deref(), Some("0" | "false")));
+                        }
+                        "sym" => out
+                            .shown
+                            .push_str(symbol(&value_of(e, "char").unwrap_or_default())),
                         "table-cell" => out.shown.push('\t'),
                         "p" | "h" if in_cell == 0 => out.shown.push('\n'),
                         _ => {}
@@ -582,7 +828,7 @@ fn shown_in(xml: &str, styles: &Styles) -> Shown {
             Ok(Event::Eof) | Err(_) => return out,
             Ok(event) => crate::sheet_text::text_of(event),
         };
-        let Some(text) = text.filter(|_| passed_over == 0) else {
+        let Some(text) = text.filter(|_| passed_over == 0 && in_text) else {
             continue;
         };
         let into = if in_deleted > 0 {
@@ -593,5 +839,18 @@ fn shown_in(xml: &str, styles: &Styles) -> Shown {
             &mut out.shown
         };
         into.push_str(&text);
+    }
+}
+
+/// What a letter of a font with signs stands for, as far as it is a tick.
+fn symbol(code: &str) -> &'static str {
+    match code
+        .to_ascii_uppercase()
+        .trim_start_matches("F0")
+        .trim_start_matches("00")
+    {
+        "FE" | "FD" | "FC" | "FB" | "52" | "53" | "54" | "78" => "[x]",
+        "A8" | "6F" | "71" | "72" | "A3" => "[ ]",
+        _ => "",
     }
 }

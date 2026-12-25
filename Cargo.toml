@@ -22,6 +22,7 @@ keywords = ["security", "malware", "cdr", "triage", "yara"]
 categories = ["command-line-utilities", "web-programming"]
 
 [workspace.dependencies]
+encoding_rs = "0.8"
 # Internal crates
 gantry-markings = { path = "crates/gantry-markings" }
 gantry-models = { path = "crates/gantry-models" }

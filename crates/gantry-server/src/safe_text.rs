@@ -151,15 +151,7 @@ pub(crate) async fn text_of(
         let shown = safe_text(&bytes, &name).map_err(ApiError::BadRequest)?;
         let mut not_read = shown.not_read;
         let (text, redacted) = without_sensitive_data(shown.text, policy.as_ref(), &mut not_read)?;
-        let orders = ai_instructions::find(&text);
-        let orders = match ai_instructions::are_orders(&orders) {
-            true => orders
-                .into_iter()
-                .take(MOST_ORDERS)
-                .map(|o| o.excerpt)
-                .collect(),
-            false => Vec::new(),
-        };
+        let orders = ai_instructions::passages(&text, MOST_ORDERS);
         let characters = text.chars().count();
         let limit = wanted.limit.unwrap_or(DEFAULT_LIMIT).max(1);
         let part: String = text.chars().skip(wanted.offset).take(limit).collect();

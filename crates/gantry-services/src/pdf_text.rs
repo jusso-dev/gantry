@@ -174,11 +174,6 @@ pub(crate) fn page_box(doc: &Document, page: ObjectId) -> Option<[f32; 4]> {
     None
 }
 
-/// Whether letters disappear on white paper: white ones, and pale ones that are small too.
-pub(crate) fn is_hard_to_see(lightness: f32, points: f32) -> bool {
-    lightness > 0.95 || (lightness > 0.6 && points < 6.0)
-}
-
 type Fonts<'a> = BTreeMap<Vec<u8>, &'a Dictionary>;
 
 fn form_fonts<'a>(doc: &'a Document, form: &'a Dictionary) -> Fonts<'a> {

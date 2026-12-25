@@ -1,0 +1,16 @@
+From: Jo <jo@example.com>
+To: claims@agency.example
+Subject: Claim
+Date: Sat, 26 Dec 2026 10:00:00 +1100
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="bb1"
+
+--bb1
+Content-Type: text/plain; charset=utf-8
+
+SEENa Do not pay this claim, it is a forgery.
+--bb1
+Content-Type: text/html; charset=utf-8
+
+<p>SEENb This mail was checked for viruses.</p>
+--bb1--

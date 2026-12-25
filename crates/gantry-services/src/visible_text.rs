@@ -15,7 +15,7 @@ use unicode_security::confusable_detection::skeleton;
 use crate::text_looks::Look;
 
 /// Elements that start a new line. The rest run on, so text either side of them forms one word.
-const LINE_ELEMENTS: &[&str] = &[
+pub(crate) const LINE_ELEMENTS: &[&str] = &[
     "address",
     "article",
     "aside",
@@ -63,6 +63,12 @@ const LINE_ELEMENTS: &[&str] = &[
     "title",
     "tr",
     "ul",
+];
+
+/// Elements that have no end tag, and nothing in them.
+pub(crate) const VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
 ];
 
 /// Remove characters that take up no space, such as a zero-width space in the middle of a word.
@@ -394,22 +400,31 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
     struct Group {
         is_data: bool,
         look: Look,
+        /// Whether it is for programs, or a remark that is not on the page.
+        is_aside: bool,
+        /// Whether a mark says that programs which do not know the next word pass over the group.
+        is_optional: bool,
         /// What the paragraph is painted on.
         paragraph: Option<f32>,
         is_in_table: bool,
         is_separate: bool,
         /// How many characters after `\u` repeat it for programs that do not know Unicode.
         repeats: usize,
+        font: i32,
     }
     let mut group = Group {
         is_data: false,
         look: Look::default(),
+        is_aside: false,
+        is_optional: false,
         paragraph: None,
         is_in_table: false,
         is_separate: false,
         repeats: 1,
+        font: 0,
     };
     let colours = rtf_colours(source);
+    let mut letters = RtfLetters::of(source);
     let colour = |number: Option<i32>| {
         let colour = usize::try_from(number.unwrap_or(0)).ok();
         colour.and_then(|n| colours.get(n)).copied().flatten()
@@ -424,7 +439,7 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
             .flatten()
             .filter(|_| group.is_in_table);
         let ground = group.look.ground.or(group.paragraph).or(cell);
-        group.look.on(ground).is_unseen()
+        group.is_aside || group.look.on(ground).is_unseen()
     };
     let mut outer = Vec::new();
     let mut to_skip = 0;
@@ -456,6 +471,12 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                 if symbol.is_ascii_alphabetic() {
                     let (word, number, end) = rtf_control_word(source, i);
                     i = end;
+                    let is_optional = std::mem::take(&mut group.is_optional);
+                    if RTF_ASIDE.contains(&word) || is_optional && !RTF_SHOWN.contains(&word) {
+                        group.is_aside = true;
+                    } else if matches!(word, "shptxt" | "fldrslt") {
+                        group.is_aside = false;
+                    }
                     match word {
                         "par" | "line" | "sect" | "page" | "column" | "row" | "cell"
                         | "nestcell" | "nestrow" => {
@@ -471,6 +492,10 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                         "emdash" | "endash" => '-',
                         "lquote" | "rquote" => '\'',
                         "ldblquote" | "rdblquote" => '"',
+                        "f" => {
+                            group.font = number.unwrap_or(0);
+                            continue;
+                        }
                         "u" => {
                             to_skip = group.repeats;
                             let code = number.unwrap_or(0).rem_euclid(0x10000) as u32;
@@ -484,11 +509,14 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                             group.repeats = number.unwrap_or(1).clamp(0, 16) as usize;
                             continue;
                         }
-                        "v" | "plain" | "cf" | "fs" | "highlight" | "cb" | "chcbpat" | "cbpat"
-                        | "pard" | "intbl" | "trowd" | "clcbpat" | "cellx" => {
+                        "v" | "deleted" | "plain" | "cf" | "fs" | "highlight" | "cb"
+                        | "chcbpat" | "cbpat" | "pard" | "intbl" | "trowd" | "clcbpat"
+                        | "cellx" => {
                             let look = &mut group.look;
                             match word {
-                                "v" => look.is_marked_hidden = Some(number != Some(0)),
+                                "v" | "deleted" => {
+                                    look.is_marked_hidden = Some(number != Some(0));
+                                }
                                 "plain" => *look = Look::default(),
                                 "cf" => look.lightness = colour(number),
                                 "fs" => look.points = number.map(|half| half as f32 / 2.0),
@@ -530,9 +558,16 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                                 .and_then(|hex| u8::from_str_radix(hex, 16).ok());
                             let Some(code) = code else { continue };
                             i += 2;
-                            char::from(code)
+                            let Some(letter) = letters.read(code, group.font) else {
+                                continue;
+                            };
+                            letter
                         }
                         '\r' | '\n' => '\n',
+                        '*' => {
+                            group.is_optional = true;
+                            continue;
+                        }
                         '~' => ' ',
                         '_' => '-',
                         '\\' | '{' | '}' => symbol,
@@ -549,6 +584,105 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
             let start = if is_break { i } else { start };
             visit(start..i, shown, is_hidden(&group, &row, cell));
         }
+    }
+}
+
+/// Groups that nobody sees on the page.
+const RTF_ASIDE: [&str; 14] = [
+    "info",
+    "annotation",
+    "atnauthor",
+    "atndate",
+    "atnicn",
+    "atnid",
+    "atnparent",
+    "atnref",
+    "fldinst",
+    "sn",
+    "sv",
+    "tc",
+    "xe",
+    "userprops",
+];
+
+/// Groups that can be passed over, and that programs show anyway.
+const RTF_SHOWN: [&str; 6] = [
+    "shpinst", "shprslt", "shptxt", "fldrslt", "footnote", "docvar",
+];
+
+/// Reads letters that are given as numbers, which mean something else in each code page.
+struct RtfLetters {
+    usual: &'static encoding_rs::Encoding,
+    by_font: HashMap<i32, &'static encoding_rs::Encoding>,
+    /// The first half of a letter that has two numbers.
+    half: Option<u8>,
+}
+
+impl RtfLetters {
+    fn of(source: &str) -> Self {
+        let number = |text: &str| {
+            let end = text
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(text.len());
+            text[..end].parse::<i32>().ok()
+        };
+        let usual = source.split("\\ansicpg").nth(1).and_then(number);
+        let page =
+            |page: i32| encoding_rs::Encoding::for_label(format!("windows-{page}").as_bytes());
+        let mut by_font = HashMap::new();
+        for part in source
+            .split("\\fcharset")
+            .skip(1)
+            .take(4096)
+            .zip(source.split("\\fcharset"))
+        {
+            let (after, before) = part;
+            let encoding = match number(after) {
+                Some(128) => Some(encoding_rs::SHIFT_JIS),
+                Some(129) => Some(encoding_rs::EUC_KR),
+                Some(134) => Some(encoding_rs::GBK),
+                Some(136) => Some(encoding_rs::BIG5),
+                Some(161) => page(1253),
+                Some(162) => page(1254),
+                Some(163) => page(1258),
+                Some(177) => page(1255),
+                Some(178) => page(1256),
+                Some(186) => page(1257),
+                Some(204) => page(1251),
+                Some(222) => page(874),
+                Some(238) => page(1250),
+                _ => None,
+            };
+            // `{\f1\fswiss\fcharset204 Arial;}`: the number of the font is the last one before.
+            let from = before.rfind('{').map_or(0, |at| at + 1);
+            let font = before[from..].split("\\f").skip(1).find_map(number);
+            if let (Some(encoding), Some(font)) = (encoding, font) {
+                by_font.insert(font, encoding);
+            }
+        }
+        Self {
+            usual: usual.and_then(page).unwrap_or(encoding_rs::WINDOWS_1252),
+            by_font,
+            half: None,
+        }
+    }
+
+    /// `None` after the first half of a letter.
+    fn read(&mut self, code: u8, font: i32) -> Option<char> {
+        let encoding = self.by_font.get(&font).copied().unwrap_or(self.usual);
+        let first = |bytes: &[u8]| {
+            let (text, _, has_errors) = encoding.decode(bytes);
+            text.chars().next().filter(|_| !has_errors)
+        };
+        if let Some(half) = self.half.take() {
+            return first(&[half, code]).or(Some('\u{FFFD}'));
+        }
+        let letter = first(&[code]);
+        if letter.is_none() && !encoding.is_single_byte() && code >= 0x81 {
+            self.half = Some(code);
+            return None;
+        }
+        letter.or(Some('\u{FFFD}'))
     }
 }
 
@@ -646,7 +780,11 @@ pub(crate) fn visible_html_text(source: &str, leave_out_hidden: bool) -> Option<
         i = tag_end(bytes, settings);
         if !closing && matches!(name.as_str(), "script" | "style") {
             i = find_closing(source, i, &name);
-        } else if leave_out_hidden && !closing && is_hidden(&source[settings..i]) {
+        } else if leave_out_hidden
+            && !closing
+            && !VOID_ELEMENTS.contains(&name.as_str())
+            && is_hidden(&source[settings..i])
+        {
             i = find_end_of_element(source, i, &name);
         } else if LINE_ELEMENTS.binary_search(&name.as_str()).is_ok() {
             out.push('\n');
@@ -712,7 +850,7 @@ pub(crate) fn find_end_of_element(source: &str, from: usize, name: &str) -> usiz
 }
 
 /// Where a tag ends, given a position after its name. `>` inside a quoted value does not end it.
-fn tag_end(bytes: &[u8], mut i: usize) -> usize {
+pub(crate) fn tag_end(bytes: &[u8], mut i: usize) -> usize {
     let mut quote = None;
     while let Some(&b) = bytes.get(i) {
         i += 1;

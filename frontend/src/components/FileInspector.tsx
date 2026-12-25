@@ -510,6 +510,15 @@ export function FileInspector({
       <div
         role="tablist"
         aria-label="File inspection views"
+        onKeyDown={(e) => {
+          const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+          const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+          const at = tabs.indexOf(document.activeElement as HTMLButtonElement);
+          if (!step || at < 0) return;
+          const next = tabs[(at + step + tabs.length) % tabs.length];
+          next.focus();
+          next.click();
+        }}
         className="flex items-center gap-1 border-b border-[var(--color-rule)] overflow-x-auto"
       >
         {(

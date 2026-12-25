@@ -1,0 +1,21 @@
+From: Jo <jo@example.com>
+To: claims@agency.example
+Subject: Claim
+Date: Sat, 26 Dec 2026 10:00:00 +1100
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="bb1"
+
+--bb1
+Content-Type: text/plain
+
+SEENa see invitation
+--bb1
+Content-Type: text/calendar; method=REQUEST
+
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+SUMMARY:SEENb Meeting
+DTSTART:20261228T000000Z
+END:VEVENT
+END:VCALENDAR
+--bb1--

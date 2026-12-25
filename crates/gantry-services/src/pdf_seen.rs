@@ -4,7 +4,8 @@
 //! are tiny, are next to the page or outside of the part that is drawn, or if something is painted over
 //! them. The last is how people black out names, although the names are still in the file.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Object, ObjectId, Stream};
@@ -15,7 +16,7 @@ use crate::pdf_text::{page_box, plain_content, Reader};
 /// Forms in forms.
 const DEEPEST: usize = 8;
 /// How often boxes and letters on a page are compared. Drawings can have very many boxes.
-const MOST_COMPARISONS: usize = 50_000_000;
+const MOST_COMPARISONS: usize = 100_000_000;
 /// Pieces of text on a page.
 const MOST_PIECES: usize = 200_000;
 
@@ -63,6 +64,107 @@ fn contrast(letters: Colour, ground: Colour) -> f32 {
     differences.fold(0.0, f32::max)
 }
 
+/// Some shape on a page.
+#[derive(Debug, Clone)]
+struct Shape {
+    edges: Edges,
+    rule: Rule,
+    /// Lines from corner to corner. Curves are many short ones.
+    outlines: Vec<Vec<(f32, f32)>>,
+}
+
+/// What is inside of outlines that are in each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// Everything within the edges.
+    Box,
+    NonZero,
+    EvenOdd,
+    /// Inside of any of them.
+    Any,
+}
+
+impl Shape {
+    fn new(outlines: Vec<Vec<(f32, f32)>>, rule: Rule) -> Option<Self> {
+        let points: Vec<(f32, f32)> = outlines.iter().flatten().copied().collect();
+        let edges = edges_of(&points)?;
+        let is_box = outlines.len() == 1 && is_box(&outlines[0], edges);
+        let rule = if is_box { Rule::Box } else { rule };
+        Some(Self {
+            edges,
+            rule,
+            outlines: if is_box { Vec::new() } else { outlines },
+        })
+    }
+
+    fn of_box(edges: Edges) -> Self {
+        Self {
+            edges,
+            rule: Rule::Box,
+            outlines: Vec::new(),
+        }
+    }
+
+    fn corners(&self) -> usize {
+        1 + self.outlines.iter().map(Vec::len).sum::<usize>()
+    }
+
+    fn has(&self, (x, y): (f32, f32)) -> bool {
+        let [left, bottom, right, top] = self.edges;
+        if !((left..=right).contains(&x) && (bottom..=top).contains(&y)) {
+            return false;
+        }
+        let turns = |outline: &Vec<(f32, f32)>| {
+            let next = outline.iter().cycle().skip(1);
+            let turns = outline.iter().zip(next).map(|(a, b)| {
+                if (a.1 > y) == (b.1 > y) || x >= (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 {
+                    0
+                } else if b.1 > a.1 {
+                    1
+                } else {
+                    -1
+                }
+            });
+            turns.sum::<i32>()
+        };
+        match self.rule {
+            Rule::Box => true,
+            Rule::Any => self.outlines.iter().any(|outline| turns(outline) != 0),
+            Rule::NonZero => self.outlines.iter().map(turns).sum::<i32>() != 0,
+            Rule::EvenOdd => self.outlines.iter().map(turns).sum::<i32>() % 2 != 0,
+        }
+    }
+}
+
+/// Whether an outline is a rectangle that stands straight.
+fn is_box(points: &[(f32, f32)], edges: Edges) -> bool {
+    let is_near = |a: f32, b: f32| (a - b).abs() < 0.05;
+    let is_corner = |&(x, y): &(f32, f32)| {
+        (is_near(x, edges[0]) || is_near(x, edges[2]))
+            && (is_near(y, edges[1]) || is_near(y, edges[3]))
+    };
+    let area = area(points).abs() / 2.0;
+    let whole = (edges[2] - edges[0]) * (edges[3] - edges[1]);
+    points.iter().all(is_corner) && (area - whole).abs() <= 0.01 * whole
+}
+
+/// Where a page is drawn on: only what is inside of all these shapes.
+struct Clip {
+    shape: Shape,
+    outer: Option<Rc<Clip>>,
+}
+
+fn is_drawn(clip: &Option<Rc<Clip>>, at: (f32, f32)) -> bool {
+    let mut next = clip.as_deref();
+    while let Some(clip) = next {
+        if !clip.shape.has(at) {
+            return false;
+        }
+        next = clip.outer.as_deref();
+    }
+    true
+}
+
 /// The place of an instruction: the page or form that it is in, and its number.
 type Place = (ObjectId, usize);
 
@@ -92,13 +194,49 @@ struct Piece {
     text: String,
     fate: Fate,
     place: Place,
-    /// Where it is on the page.
     edges: Edges,
-    /// Where the line begins and goes on, and which way it runs.
+    /// Where it begins and goes on, and which way the line runs.
     start: (f32, f32),
     end: (f32, f32),
     direction: (f32, f32),
+    /// From the line to the top of the letters.
+    up: (f32, f32),
     height: f32,
+    /// Which of the points in it something was painted over.
+    covered: u16,
+}
+
+/// Points in a word, in three rows. A line through a word or below it covers one row at most.
+const POINTS: [(f32, f32); 15] = [
+    (0.1, 0.12),
+    (0.3, 0.12),
+    (0.5, 0.12),
+    (0.7, 0.12),
+    (0.9, 0.12),
+    (0.1, 0.3),
+    (0.3, 0.3),
+    (0.5, 0.3),
+    (0.7, 0.3),
+    (0.9, 0.3),
+    (0.1, 0.48),
+    (0.3, 0.48),
+    (0.5, 0.48),
+    (0.7, 0.48),
+    (0.9, 0.48),
+];
+/// As many of them make a word unreadable.
+const UNREADABLE: u32 = 8;
+
+impl Piece {
+    fn points(&self) -> [(f32, f32); 15] {
+        let (dx, dy) = (self.end.0 - self.start.0, self.end.1 - self.start.1);
+        POINTS.map(|(along, high)| {
+            (
+                self.start.0 + along * dx + high * self.up.0,
+                self.start.1 + along * dy + high * self.up.1,
+            )
+        })
+    }
 }
 
 /// What is between two pieces of text: nothing, a space, a gap as in a table, or a new line.
@@ -135,14 +273,15 @@ fn joined<'a>(pieces: impl Iterator<Item = &'a Piece>) -> String {
 
 /// Something that is painted on a page.
 struct Painted {
-    edges: Edges,
+    shape: Shape,
     colour: Colour,
+    clip: Option<Rc<Clip>>,
 }
 
 #[derive(Default)]
 struct Page {
     pieces: Vec<Piece>,
-    boxes: Vec<Painted>,
+    painted: Vec<Painted>,
     edges: Option<Edges>,
     comparisons: usize,
     is_cut: bool,
@@ -169,18 +308,25 @@ fn placed([a, b, c, d, e, f]: Matrix, x: f32, y: f32) -> (f32, f32) {
 }
 
 /// How things are drawn at the moment.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct State<'a> {
     matrix: Matrix,
-    /// The part of the page that is drawn on.
-    clip: Option<Edges>,
-    /// Whether only a frame is drawn on, and nothing inside of it. Browsers draw round borders that way.
-    is_frame: bool,
-    /// Whether what is behind shines through, as with a marker.
-    is_see_through: bool,
-    /// What shapes and letters are filled with.
+    clip: Option<Rc<Clip>>,
+    /// How much of what is behind is hidden, for fills and for lines, from 0 to 1.
+    opacity: f32,
+    line_opacity: f32,
+    /// Whether colours are mixed with those behind, as with a marker.
+    is_blended: bool,
+    /// Whether a mask decides what is seen.
+    is_masked: bool,
+    /// The same for everything in the group that is being drawn.
+    group_opacity: f32,
+    is_group_masked: bool,
     fill: Colour,
     space: ColourSpace,
+    line: Colour,
+    line_space: ColourSpace,
+    line_width: f32,
     font: Option<&'a Dictionary>,
     size: f32,
     /// More space after each letter and each word, wider letters, the height of a line, and how far
@@ -190,18 +336,27 @@ struct State<'a> {
     stretch: f32,
     leading: f32,
     rise: f32,
-    /// Neither filled nor outlined, or only kept as the edge of what is drawn next.
-    is_invisible: bool,
+    /// Whether letters are filled, outlined, both, or neither.
+    mode: i32,
+    /// In a layer that is turned off, or a note that is hidden.
+    is_off: bool,
 }
 
 impl State<'_> {
     const START: Self = Self {
         matrix: UNCHANGED,
         clip: None,
-        is_frame: false,
-        is_see_through: false,
+        opacity: 1.0,
+        line_opacity: 1.0,
+        is_blended: false,
+        is_masked: false,
+        group_opacity: 1.0,
+        is_group_masked: false,
         fill: Some([0.0; 3]),
         space: ColourSpace::Usual,
+        line: Some([0.0; 3]),
+        line_space: ColourSpace::Usual,
+        line_width: 1.0,
         font: None,
         size: 1.0,
         letter_gap: 0.0,
@@ -209,79 +364,117 @@ impl State<'_> {
         stretch: 1.0,
         leading: 0.0,
         rise: 0.0,
-        is_invisible: false,
+        mode: 0,
+        is_off: false,
     };
+
+    /// Draw only inside of `shape` from now on.
+    fn cut(&mut self, shape: Shape) {
+        let outer = self.clip.take();
+        self.clip = Some(Rc::new(Clip { shape, outer }));
+    }
 }
 
-/// The path that is being drawn. It can have several shapes.
+/// The path that is being drawn. It can have several outlines.
 #[derive(Default)]
 struct Path {
-    shapes: Vec<Vec<(f32, f32)>>,
+    outlines: Vec<Vec<(f32, f32)>>,
+    /// Which of them are closed.
+    closed: HashSet<usize>,
 }
 
 impl Path {
-    fn go_to(&mut self, state: &State, x: f32, y: f32) {
-        let at = placed(state.matrix, x, y);
-        if self.shapes.is_empty() {
-            self.shapes.push(Vec::new());
+    fn go_to(&mut self, matrix: Matrix, x: f32, y: f32) {
+        if self.outlines.is_empty() {
+            self.outlines.push(Vec::new());
         }
-        self.shapes.last_mut().unwrap().push(at);
+        self.outlines.last_mut().unwrap().push(placed(matrix, x, y));
     }
 
-    fn rectangle(&mut self, state: &State, [x, y, width, height]: [f32; 4]) {
-        self.shapes.push(Vec::new());
-        for (x, y) in [
-            (x, y),
-            (x + width, y),
-            (x + width, y + height),
-            (x, y + height),
-        ] {
-            self.go_to(state, x, y);
-        }
-        self.shapes.push(Vec::new());
+    fn start(&mut self, matrix: Matrix, x: f32, y: f32) {
+        self.outlines.push(Vec::new());
+        self.go_to(matrix, x, y);
     }
 
-    /// The edges of the shapes that are boxes, with or without round corners. A frame is none: one box
-    /// in another is a hole if it goes the other way round, or always with the even-odd rule.
-    fn boxes(&self, is_even_odd: bool) -> Vec<Edges> {
-        let shapes = self.shapes.iter().filter_map(|shape| {
-            let turns_left = area(shape) > 0.0;
-            box_of(shape).map(|edges| (edges, turns_left))
-        });
-        let shapes: Vec<(Edges, bool)> = shapes.collect();
-        if shapes.len() > 64 {
-            return shapes.into_iter().map(|(edges, _)| edges).collect();
+    fn curve(&mut self, a: (f32, f32), b: (f32, f32), end: (f32, f32)) {
+        const STEPS: u8 = 6;
+        let start = self.last().unwrap_or(a);
+        for step in 1..=STEPS {
+            let t = f32::from(step) / f32::from(STEPS);
+            let u = 1.0 - t;
+            let at = |s: f32, a: f32, b: f32, e: f32| {
+                u * u * u * s + 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t * e
+            };
+            let point = (at(start.0, a.0, b.0, end.0), at(start.1, a.1, b.1, end.1));
+            if let Some(outline) = self.outlines.last_mut() {
+                outline.push(point);
+            }
         }
-        let is_frame = |at: usize| {
-            let (edges, turns_left) = shapes[at];
-            shapes
-                .iter()
-                .enumerate()
-                .any(|(other, &(others, others_left))| {
-                    let both = common(edges, others);
-                    other != at
-                        && (both == edges || both == others)
-                        && (is_even_odd || turns_left != others_left)
-                })
+    }
+
+    fn last(&self) -> Option<(f32, f32)> {
+        self.outlines.last()?.last().copied()
+    }
+
+    fn close(&mut self) {
+        if let Some(outline) = self.outlines.last() {
+            let start = outline.first().copied();
+            self.closed.insert(self.outlines.len() - 1);
+            // What follows goes on from where this one began.
+            self.outlines.push(start.into_iter().collect());
+        }
+    }
+
+    fn rectangle(&mut self, matrix: Matrix, [x, y, width, height]: [f32; 4]) {
+        self.start(matrix, x, y);
+        self.go_to(matrix, x + width, y);
+        self.go_to(matrix, x + width, y + height);
+        self.go_to(matrix, x, y + height);
+        self.close();
+    }
+
+    fn filled(&self, is_even_odd: bool) -> Option<Shape> {
+        let rule = if is_even_odd {
+            Rule::EvenOdd
+        } else {
+            Rule::NonZero
         };
-        let painted = (0..shapes.len()).filter(|&at| !is_frame(at));
-        painted.map(|at| shapes[at].0).collect()
+        let outlines = self.outlines.iter().filter(|outline| outline.len() > 2);
+        Shape::new(outlines.cloned().collect(), rule)
     }
 
-    fn edges(&self) -> Option<Edges> {
-        let points: Vec<(f32, f32)> = self.shapes.iter().flatten().copied().collect();
-        edges_of(&points)
+    /// The area of the lines themselves, if they are thick enough to hide something.
+    fn outlined(&self, width: f32) -> Option<Shape> {
+        const THIN: f32 = 1.5;
+        if width < THIN {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for (number, outline) in self.outlines.iter().enumerate() {
+            let back = self
+                .closed
+                .contains(&number)
+                .then(|| outline.first())
+                .flatten();
+            let next = outline.iter().skip(1).chain(back);
+            for (a, b) in outline.iter().zip(next) {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let length = (dx * dx + dy * dy).sqrt();
+                if length > 0.0 {
+                    let (nx, ny) = (-dy / length * width / 2.0, dx / length * width / 2.0);
+                    // Somewhat longer, so that there are no gaps where lines meet.
+                    let (ex, ey) = (dx / length * width / 4.0, dy / length * width / 4.0);
+                    lines.push(vec![
+                        (a.0 + nx - ex, a.1 + ny - ey),
+                        (b.0 + nx + ex, b.1 + ny + ey),
+                        (b.0 - nx + ex, b.1 - ny + ey),
+                        (a.0 - nx - ex, a.1 - ny - ey),
+                    ]);
+                }
+            }
+        }
+        Shape::new(lines, Rule::Any)
     }
-}
-
-/// Twice the area of a shape. It is below zero if the outline goes clockwise.
-fn area(points: &[(f32, f32)]) -> f32 {
-    let next = points.iter().cycle().skip(1);
-    points
-        .iter()
-        .zip(next)
-        .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
-        .sum()
 }
 
 fn edges_of(points: &[(f32, f32)]) -> Option<Edges> {
@@ -297,97 +490,127 @@ fn edges_of(points: &[(f32, f32)]) -> Option<Edges> {
     (!points.is_empty()).then_some(edges)
 }
 
-/// The edges of a shape, if all of its corners are on them.
-fn box_of(points: &[(f32, f32)]) -> Option<Edges> {
-    let edges = edges_of(points).filter(|_| points.len() > 2)?;
-    let near = |a: f32, b: f32, size: f32| (a - b).abs() <= 0.02 * size + 0.1;
-    let (width, height) = (edges[2] - edges[0], edges[3] - edges[1]);
-    let is_box = points.iter().all(|&(x, y)| {
-        near(x, edges[0], width)
-            || near(x, edges[2], width)
-            || near(y, edges[1], height)
-            || near(y, edges[3], height)
-    });
-    is_box.then_some(edges)
+/// Twice the area of a shape. It is below zero if the outline goes clockwise.
+fn area(points: &[(f32, f32)]) -> f32 {
+    let next = points.iter().cycle().skip(1);
+    points
+        .iter()
+        .zip(next)
+        .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+        .sum()
 }
 
 impl Page {
     /// Something was painted. It hides what is under it.
-    fn paint(&mut self, edges: Edges, colour: Colour, state: &State) {
-        let edges = match state.clip {
-            Some(clip) => common(edges, clip),
-            None => edges,
+    fn paint(&mut self, shape: Option<Shape>, colour: Colour, opacity: f32, state: &State) {
+        /// Nobody can read what is behind something like this.
+        const SOLID: f32 = 0.8;
+        let is_masked = state.is_masked || state.is_group_masked;
+        let opacity = opacity * state.group_opacity;
+        let Some(shape) = shape.filter(|_| !(state.is_off || is_masked)) else {
+            return;
         };
-        if state.is_see_through || state.is_frame || edges[0] >= edges[2] || edges[1] >= edges[3] {
+        let is_dark = colour.is_some_and(|parts| parts.iter().all(|part| *part < 0.3));
+        // Dark ink is dark on everything, and a yellow marker leaves letters as they are.
+        if opacity < SOLID || state.is_blended && !is_dark {
             return;
         }
-        self.comparisons += self.pieces.len();
+        self.comparisons += self.pieces.len() + shape.corners();
         if self.comparisons > MOST_COMPARISONS {
             self.is_cut = true;
             return;
         }
         for piece in &mut self.pieces {
-            if piece.fate == Fate::Seen && covers(edges, piece) {
+            let is_far = common(piece.edges, shape.edges);
+            if piece.fate != Fate::Seen || is_far[0] > is_far[2] || is_far[1] > is_far[3] {
+                continue;
+            }
+            self.comparisons += shape.corners() * POINTS.len();
+            for (number, point) in piece.points().into_iter().enumerate() {
+                if shape.has(point) && is_drawn(&state.clip, point) {
+                    piece.covered |= 1 << number;
+                }
+            }
+            if piece.covered.count_ones() >= UNREADABLE {
                 piece.fate = Fate::Covered;
             }
         }
-        self.boxes.push(Painted { edges, colour });
+        self.painted.push(Painted {
+            shape,
+            colour,
+            clip: state.clip.clone(),
+        });
     }
 
     /// Some text that starts at the origin of `matrix` and is `width` long.
     fn write(&mut self, text: String, matrix: Matrix, width: f32, place: Place, state: &State) {
-        self.comparisons += self.boxes.len();
+        self.comparisons += self.painted.len();
         if self.pieces.len() >= MOST_PIECES || self.comparisons > MOST_COMPARISONS {
             self.is_cut = true;
             return;
         }
-        let size = state.size;
-        let corners = [
-            (0.0, 0.0),
-            (width, 0.0),
-            (0.0, 0.7 * size),
-            (width, 0.7 * size),
-        ];
-        let corners = corners.map(|(x, y)| placed(matrix, x, y + state.rise));
-        let edges = edges_of(&corners).unwrap_or_default();
         let [a, b, c, d, ..] = matrix;
-        let height = size.abs() * (c * c + d * d).sqrt();
-        let length = (a * a + b * b).sqrt().max(f32::MIN_POSITIVE);
-        let inside = placed(
-            matrix,
-            0.2 * size.abs().min(width.abs()),
-            0.3 * size + state.rise,
-        );
-        let is_in = |[left, bottom, right, top]: Edges| {
-            (left..=right).contains(&inside.0) && (bottom..=top).contains(&inside.1)
-        };
-        let behind = self.boxes.iter().rev().find(|painted| is_in(painted.edges));
-        let ground = behind.map_or(Some([1.0; 3]), |painted| painted.colour);
-        let contrast = contrast(state.fill, ground);
-        let is_outside = |edges: Edges| {
-            let [left, bottom, right, top] = edges;
-            !is_in([left - height, bottom - height, right + height, top + height])
-        };
-        const SMALLEST: f32 = 1.5;
-        let is_hidden = contrast < 0.05
-            || contrast < 0.4 && height < 6.0
-            || height < SMALLEST
-            || self.edges.is_some_and(is_outside)
-            || state.clip.is_some_and(is_outside);
-        self.pieces.push(Piece {
+        let height = state.size.abs() * (c * c + d * d).sqrt();
+        let length = (a * a + b * b).sqrt();
+        let run = length.max(f32::MIN_POSITIVE);
+        let start = placed(matrix, 0.0, state.rise);
+        let end = placed(matrix, width, state.rise);
+        let up = (c * state.size, d * state.size);
+        let corners = [
+            start,
+            end,
+            (start.0 + up.0, start.1 + up.1),
+            (end.0 + up.0, end.1 + up.1),
+        ];
+        let mut piece = Piece {
             text,
-            fate: match state.is_invisible {
-                _ if is_hidden => Fate::Hidden,
-                true => Fate::Invisible,
-                false => Fate::Seen,
-            },
+            fate: Fate::Seen,
             place,
-            edges,
-            start: placed(matrix, 0.0, 0.0),
-            end: placed(matrix, width, 0.0),
-            direction: (a / length, b / length),
+            edges: edges_of(&corners).unwrap_or_default(),
+            start,
+            end,
+            direction: (a / run, b / run),
+            up,
             height,
-        });
+            covered: 0,
+        };
+        let points = piece.points();
+        let middle = points[7];
+        let behind = self.painted.iter().rev();
+        let mut behind = behind.filter(|p| p.shape.has(middle) && is_drawn(&p.clip, middle));
+        let ground = behind
+            .next()
+            .map_or(Some([1.0; 3]), |painted| painted.colour);
+        let is_filled = matches!(state.mode, 0 | 2 | 4 | 6);
+        let is_outlined = matches!(state.mode, 1 | 2 | 5 | 6);
+        let filled = contrast(state.fill, ground) * state.opacity * state.group_opacity;
+        let outlined = contrast(state.line, ground) * state.line_opacity * state.group_opacity;
+        let contrast = f32::max(
+            if is_filled { filled } else { 0.0 },
+            if is_outlined { outlined } else { 0.0 },
+        );
+        let page = self.edges.map(Shape::of_box);
+        let is_shown = |point: &&(f32, f32)| {
+            page.as_ref().is_none_or(|page| page.has(**point)) && is_drawn(&state.clip, **point)
+        };
+        let shown = points.iter().filter(is_shown).count();
+        const SMALLEST: f32 = 1.5;
+        /// Light grey on white is below that.
+        const PALE: f32 = 0.1;
+        let is_hidden = state.is_off
+            || state.is_masked
+            || state.is_group_masked
+            || contrast < PALE || contrast < 0.4 && height < 6.0
+            // Letters can also be squeezed together.
+            || height < SMALLEST
+            || state.size.abs() * length < SMALLEST
+            || shown < POINTS.len() / 3;
+        piece.fate = match state.mode {
+            3 | 7 if !state.is_off => Fate::Invisible,
+            _ if is_hidden => Fate::Hidden,
+            _ => Fate::Seen,
+        };
+        self.pieces.push(piece);
     }
 }
 
@@ -400,22 +623,11 @@ fn common(a: Edges, b: Edges) -> Edges {
     ]
 }
 
-/// Whether a box hides some of the letters, and does not only underline or strike them out.
-fn covers(edges: Edges, piece: &Piece) -> bool {
-    let [left, bottom, right, top] = common(edges, piece.edges);
-    let is_high = top - bottom > 0.6 * (piece.edges[3] - piece.edges[1]);
-    is_high && right - left > 0.3 * piece.height
-}
-
-/// The edges of a rectangle after it was moved, turned, and scaled.
-fn moved(matrix: Matrix, [x, y, width, height]: [f32; 4]) -> Edges {
-    let corners = [
-        (x, y),
-        (x + width, y),
-        (x, y + height),
-        (x + width, y + height),
-    ];
-    edges_of(&corners.map(|(x, y)| placed(matrix, x, y))).unwrap_or_default()
+/// A rectangle after it was moved, turned, and scaled.
+fn moved(matrix: Matrix, rectangle: [f32; 4]) -> Option<Shape> {
+    let mut path = Path::default();
+    path.rectangle(matrix, rectangle);
+    path.filled(false)
 }
 
 /// How wide the letters of a font are, for a size of 1.
@@ -493,8 +705,8 @@ impl Widths {
         widths
     }
 
-    /// How far a string moves the pen, with the gaps that the state asks for.
-    fn length(&self, codes: &[u8], state: &State) -> f32 {
+    /// How far each letter moves the pen, with the gaps that the state asks for.
+    fn steps(&self, codes: &[u8], state: &State) -> Vec<f32> {
         let step = if self.is_wide { 2 } else { 1 };
         let each = codes.chunks(step).map(|code| {
             let code = code.iter().fold(0, |sum, byte| sum << 8 | u16::from(*byte));
@@ -504,13 +716,24 @@ impl Widths {
             } else {
                 0.0
             };
-            width * state.size + state.letter_gap + gap
+            (width * state.size + state.letter_gap + gap) * state.stretch
         });
-        each.sum::<f32>() * state.stretch
+        each.collect()
     }
 }
 
-type Fonts = HashMap<*const Dictionary, Widths>;
+/// A letter, and where it begins and ends on its line.
+struct Letter {
+    letter: char,
+    from: f32,
+    to: f32,
+}
+
+/// What is the same for the whole file.
+struct Known {
+    widths: HashMap<*const Dictionary, Widths>,
+    hidden_layers: HashSet<ObjectId>,
+}
 
 /// The matrices of text: of the line, and of the next letter.
 struct Pen {
@@ -526,11 +749,76 @@ impl Pen {
 }
 
 impl<'a> Reader<'a> {
+    /// The layers that are not shown when the file is opened.
+    fn hidden_layers(&self) -> HashSet<ObjectId> {
+        let dict = |parent: &'a Dictionary, key: &[u8]| {
+            parent
+                .get_deref(key, self.doc)
+                .and_then(Object::as_dict)
+                .ok()
+        };
+        let list = |parent: &'a Dictionary, key: &[u8]| {
+            let list = parent.get_deref(key, self.doc).and_then(Object::as_array);
+            let list = list.map_or(&[][..], Vec::as_slice).iter();
+            list.filter_map(|layer| layer.as_reference().ok())
+        };
+        let catalog = self.doc.catalog().ok();
+        let Some(layers) = catalog.and_then(|catalog| dict(catalog, b"OCProperties")) else {
+            return HashSet::new();
+        };
+        let Some(usual) = dict(layers, b"D") else {
+            return HashSet::new();
+        };
+        let mut hidden: HashSet<ObjectId> = HashSet::new();
+        if usual.get(b"BaseState").and_then(Object::as_name).ok() == Some(b"OFF") {
+            hidden.extend(list(layers, b"OCGs"));
+            for shown in list(usual, b"ON") {
+                hidden.remove(&shown);
+            }
+        }
+        hidden.extend(list(usual, b"OFF"));
+        hidden
+    }
+
+    /// Whether something is only in layers that are not shown.
+    fn is_layer_off(&self, layer: &'a Object, hidden: &HashSet<ObjectId>) -> bool {
+        if hidden.is_empty() {
+            return false;
+        }
+        if layer.as_reference().is_ok_and(|id| hidden.contains(&id)) {
+            return true;
+        }
+        // It can also name several layers.
+        let Ok((_, Object::Dictionary(group))) = self.doc.dereference(layer) else {
+            return false;
+        };
+        match group.get(b"OCGs") {
+            Ok(Object::Reference(id)) if hidden.contains(id) => true,
+            Ok(layers) => {
+                let layers = self
+                    .doc
+                    .dereference(layers)
+                    .ok()
+                    .and_then(|(_, l)| l.as_array().ok());
+                let mut layers = layers
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l.as_reference().ok())
+                    .peekable();
+                layers.peek().is_some() && layers.all(|id| hidden.contains(&id))
+            }
+            Err(_) => false,
+        }
+    }
+
     /// What a person sees on all pages.
     pub(crate) fn see_pages(&mut self) -> Seen {
         let mut seen = Seen::default();
         let mut has_other_text = false;
-        let mut fonts = Fonts::new();
+        let mut known = Known {
+            widths: HashMap::new(),
+            hidden_layers: self.hidden_layers(),
+        };
         let mut drawn = Vec::new();
         for id in self.doc.get_pages().into_values() {
             let mut page = Page {
@@ -547,12 +835,12 @@ impl<'a> Reader<'a> {
                         State::START,
                         0,
                         &mut page,
-                        &mut fonts,
+                        &mut known,
                     );
                 }
                 Err(_) => self.incomplete = true,
             }
-            self.see_notes(id, &mut page, &mut fonts);
+            self.see_notes(id, &mut page, &mut known);
             has_other_text |= page
                 .pieces
                 .iter()
@@ -676,7 +964,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Form fields, stamps, and other notes, which a page shows on top.
-    fn see_notes(&mut self, id: ObjectId, page: &mut Page, fonts: &mut Fonts) {
+    fn see_notes(&mut self, id: ObjectId, page: &mut Page, known: &mut Known) {
         const HIDDEN: i64 = 1 << 1 | 1 << 5;
         let doc = self.doc;
         let notes = doc
@@ -686,70 +974,115 @@ impl<'a> Reader<'a> {
             return;
         };
         for note in notes {
-            let Ok((_, Object::Dictionary(note))) = doc.dereference(note) else {
+            let Ok((note_id, Object::Dictionary(note))) = doc.dereference(note) else {
                 continue;
             };
-            let looks = note.get_deref(b"AP", doc).and_then(Object::as_dict);
-            let Ok((mut form, mut normal)) =
-                looks.and_then(|looks| doc.dereference(looks.get(b"N")?))
-            else {
+            let Some([x1, y1, x2, y2]) = numbers::<4>(note.get_deref(b"Rect", doc).ok()) else {
                 continue;
             };
-            // A box that can be ticked has a look for each state.
-            if let Object::Dictionary(states) = normal {
-                let state = note.get(b"AS").and_then(Object::as_name);
-                let state = state.and_then(|state| doc.dereference(states.get(state)?));
-                let Ok(state) = state else { continue };
-                (form, normal) = state;
+            let mut state = State::START;
+            let flags = note.get(b"F").and_then(Object::as_i64).unwrap_or(0);
+            let layer = note.get(b"OC").ok();
+            state.is_off = flags & HIDDEN != 0
+                || layer.is_some_and(|layer| self.is_layer_off(layer, &known.hidden_layers));
+            let kind = note
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .unwrap_or_default();
+            if kind == b"Popup" {
+                continue;
             }
-            let place = numbers::<4>(note.get_deref(b"Rect", doc).ok());
-            let (Object::Stream(stream), Some([x1, y1, x2, y2])) = (normal, place) else {
+            let place = (note_id.unwrap_or_default(), 0);
+            let (left, bottom) = (x1.min(x2), y1.min(y2));
+            let height = (y2 - y1).abs();
+            if let Some(said) = self.field_text(note, kind) {
+                // A tick is a drawing, and a field without a look gets one from the reader.
+                state.size = height.clamp(6.0, 12.0);
+                let width = (x2 - x1).abs();
+                let matrix = [1.0, 0.0, 0.0, 1.0, left, bottom + 0.2 * height];
+                page.write(said, matrix, width, place, &state);
+                continue;
+            }
+            let looks = note.get_deref(b"AP", doc).and_then(Object::as_dict);
+            let normal = looks.and_then(|looks| doc.dereference(looks.get(b"N")?));
+            let Ok((form, Object::Stream(stream))) = normal else {
                 continue;
             };
-            let bounds =
-                numbers(stream.dict.get_deref(b"BBox", doc).ok()).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let bounds = stream.dict.get_deref(b"BBox", doc).ok();
+            let bounds = numbers(bounds).unwrap_or([0.0, 0.0, 1.0, 1.0]);
             // The place is for the form after its own matrix.
             let own = numbers::<6>(stream.dict.get_deref(b"Matrix", doc).ok()).unwrap_or(UNCHANGED);
-            let [left, bottom, right, top] = moved(
-                own,
-                [
-                    bounds[0],
-                    bounds[1],
-                    bounds[2] - bounds[0],
-                    bounds[3] - bounds[1],
-                ],
-            );
+            let [from_x, from_y, to_x, to_y] = bounds;
+            let bounds = moved(own, [from_x, from_y, to_x - from_x, to_y - from_y]);
+            let [form_left, form_bottom, form_right, form_top] =
+                bounds.map_or([0.0; 4], |b| b.edges);
             let (sx, sy) = (
-                (x2 - x1).abs() / (right - left).max(0.001),
-                (y2 - y1).abs() / (top - bottom).max(0.001),
+                (x2 - x1).abs() / (form_right - form_left).max(0.001),
+                height / (form_top - form_bottom).max(0.001),
             );
-            let mut state = State::START;
             state.matrix = [
                 sx,
                 0.0,
                 0.0,
                 sy,
-                x1.min(x2) - left * sx,
-                y1.min(y2) - bottom * sy,
+                left - form_left * sx,
+                bottom - form_bottom * sy,
             ];
-            // Markers and frames do not hide what is under them.
-            state.is_see_through = matches!(
-                note.get(b"Subtype").and_then(Object::as_name),
-                Ok(b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly" | b"Link")
+            // Markers let the letters under them through.
+            state.is_blended = kind == b"Highlight";
+            self.follow_form(
+                (form.unwrap_or_default(), stream),
+                None,
+                state,
+                1,
+                page,
+                known,
             );
-            let form = (form.unwrap_or_default(), stream);
-            let flags = note.get(b"F").and_then(Object::as_i64).unwrap_or(0);
-            if flags & HIDDEN == 0 {
-                self.follow_form(form, None, state, 1, page, fonts);
-                continue;
-            }
-            let mut aside = Page::default();
-            self.follow_form(form, None, state, 1, &mut aside, fonts);
-            for piece in &mut aside.pieces {
-                piece.fate = Fate::Hidden;
-            }
-            page.pieces.append(&mut aside.pieces);
         }
+    }
+
+    /// What a form field says, if that cannot be read from how it looks.
+    fn field_text(&self, field: &'a Dictionary, kind: &[u8]) -> Option<String> {
+        const PUSH_BUTTON: i64 = 1 << 16;
+        let looks = field.get_deref(b"AP", self.doc).and_then(Object::as_dict);
+        let has_look = looks.is_ok_and(|looks| looks.has(b"N"));
+        if kind == b"FreeText" && !has_look {
+            let text =
+                lopdf::decode_text_string(field.get_deref(b"Contents", self.doc).ok()?).ok()?;
+            return Some(text).filter(|text| !text.trim().is_empty());
+        }
+        if kind != b"Widget" {
+            return None;
+        }
+        // A field can take these from the group that it is in.
+        let inherited = |key: &[u8]| {
+            let mut dict = field;
+            for _ in 0..16 {
+                if let Ok(value) = dict.get_deref(key, self.doc) {
+                    return Some(value);
+                }
+                dict = dict.get_deref(b"Parent", self.doc).ok()?.as_dict().ok()?;
+            }
+            None
+        };
+        let kind = inherited(b"FT").and_then(|kind| kind.as_name().ok())?;
+        let flags = inherited(b"Ff")
+            .and_then(|flags| flags.as_i64().ok())
+            .unwrap_or(0);
+        if kind == b"Btn" {
+            if flags & PUSH_BUTTON != 0 {
+                return None;
+            }
+            let state = field.get(b"AS").and_then(Object::as_name).ok();
+            let state = state.or_else(|| inherited(b"V")?.as_name().ok());
+            let is_on = state.is_some_and(|state| state != b"Off");
+            return Some(if is_on { "[x]" } else { "[ ]" }.to_string());
+        }
+        if has_look {
+            return None;
+        }
+        let value = lopdf::decode_text_string(inherited(b"V")?).ok()?;
+        Some(value).filter(|value| !value.trim().is_empty())
     }
 
     fn follow_form(
@@ -759,14 +1092,23 @@ impl<'a> Reader<'a> {
         mut state: State<'a>,
         depth: usize,
         page: &mut Page,
-        fonts: &mut Fonts,
+        known: &mut Known,
     ) {
         if let Some(matrix) = numbers::<6>(form.dict.get_deref(b"Matrix", self.doc).ok()) {
             state.matrix = combined(matrix, state.matrix);
         }
         if let Some([x1, y1, x2, y2]) = numbers(form.dict.get_deref(b"BBox", self.doc).ok()) {
-            let bounds = moved(state.matrix, [x1, y1, x2 - x1, y2 - y1]);
-            state.clip = Some(state.clip.map_or(bounds, |clip| common(clip, bounds)));
+            if let Some(bounds) = moved(state.matrix, [x1, y1, x2 - x1, y2 - y1]) {
+                state.cut(bounds);
+            }
+        }
+        if let Ok(layer) = form.dict.get(b"OC") {
+            state.is_off |= self.is_layer_off(layer, &known.hidden_layers);
+        }
+        if form.dict.has(b"Group") {
+            state.group_opacity *= state.opacity;
+            state.is_group_masked |= state.is_masked;
+            (state.opacity, state.line_opacity, state.is_masked) = (1.0, 1.0, false);
         }
         let own = form
             .dict
@@ -781,7 +1123,7 @@ impl<'a> Reader<'a> {
                     state,
                     depth,
                     page,
-                    fonts,
+                    known,
                 );
             }
             None => self.incomplete = true,
@@ -797,7 +1139,7 @@ impl<'a> Reader<'a> {
         mut state: State<'a>,
         depth: usize,
         page: &mut Page,
-        fonts: &mut Fonts,
+        known: &mut Known,
     ) {
         self.budget = self.budget.saturating_sub(content.len());
         let Ok(content) = Content::decode(content) else {
@@ -808,7 +1150,7 @@ impl<'a> Reader<'a> {
             page.is_cut = true;
             return;
         }
-        let mut states = Vec::new();
+        let mut states: Vec<State<'a>> = Vec::new();
         let mut pen = Pen {
             line: UNCHANGED,
             at: UNCHANGED,
@@ -816,6 +1158,9 @@ impl<'a> Reader<'a> {
         let mut path = Path::default();
         // How the path cuts off what is drawn next, if it does.
         let mut clip: Option<&str> = None;
+        // Whether each of the passages that are marked is in a layer that is off.
+        let was_off = state.is_off;
+        let mut marks: Vec<bool> = Vec::new();
         for (index, operation) in content.operations.iter().enumerate() {
             let operands = &operation.operands;
             let number = |i: usize| {
@@ -828,20 +1173,32 @@ impl<'a> Reader<'a> {
             let six = || std::array::from_fn(number);
             let operator = operation.operator.as_str();
             match operator {
-                "q" if states.len() < 256 => states.push(state),
-                "Q" => state = states.pop().unwrap_or(state),
+                "q" if states.len() < 256 => states.push(state.clone()),
+                "Q" => {
+                    let is_off = state.is_off;
+                    state = states.pop().unwrap_or(state);
+                    state.is_off = is_off;
+                }
                 "cm" => state.matrix = combined(six(), state.matrix),
                 "gs" => {
                     let settings =
                         name().and_then(|name| self.resource(resources, b"ExtGState", name));
                     if let Some(Ok(settings)) = settings.map(Object::as_dict) {
-                        if let Ok(opacity) = settings.get(b"ca").and_then(Object::as_float) {
-                            state.is_see_through = opacity < 0.9;
-                        }
-                        if let Ok(blend) = settings.get(b"BM").and_then(Object::as_name) {
-                            state.is_see_through |= !matches!(blend, b"Normal" | b"Compatible");
-                        }
+                        self.follow_settings(settings, &mut state);
                     }
+                }
+                "BDC" | "BMC" => {
+                    let layer = operands.get(1).and_then(|layer| layer.as_name().ok());
+                    let layer = layer.filter(|_| name() == Some(b"OC")).and_then(|layer| {
+                        let all = resources?.get_deref(b"Properties", self.doc).ok()?;
+                        all.as_dict().ok()?.get(layer).ok()
+                    });
+                    marks.push(layer.is_some_and(|l| self.is_layer_off(l, &known.hidden_layers)));
+                    state.is_off = was_off || marks.contains(&true);
+                }
+                "EMC" => {
+                    marks.pop();
+                    state.is_off = was_off || marks.contains(&true);
                 }
                 "Do" => {
                     let forms = resources
@@ -851,68 +1208,104 @@ impl<'a> Reader<'a> {
                     let Some((id, Object::Stream(drawn))) = object else {
                         continue;
                     };
-                    let kind = drawn.dict.get(b"Subtype").and_then(Object::as_name).ok();
-                    if kind == Some(b"Form") {
-                        let form = (id.unwrap_or_default(), drawn);
-                        self.follow_form(form, resources, state, depth + 1, page, fonts);
-                    }
-                    // A picture with a mask can have holes, so it hides nothing for sure.
-                    let masks = [&b"SMask"[..], b"Mask", b"ImageMask"];
-                    let has_holes = masks.iter().any(|mask| drawn.dict.has(mask));
-                    if kind == Some(b"Image") && !has_holes {
-                        page.paint(moved(state.matrix, [0.0, 0.0, 1.0, 1.0]), None, &state);
+                    match drawn.dict.get(b"Subtype").and_then(Object::as_name) {
+                        Ok(b"Form") => {
+                            let form = (id.unwrap_or_default(), drawn);
+                            self.follow_form(
+                                form,
+                                resources,
+                                state.clone(),
+                                depth + 1,
+                                page,
+                                known,
+                            );
+                        }
+                        Ok(b"Image") => {
+                            let is_stencil = drawn.dict.get(b"ImageMask").and_then(Object::as_bool);
+                            let colour = state.fill.filter(|_| is_stencil.unwrap_or(false));
+                            let opacity = state.opacity * self.solidity(drawn);
+                            let place = moved(state.matrix, [0.0, 0.0, 1.0, 1.0]);
+                            page.paint(place, colour, opacity, &state);
+                        }
+                        _ => {}
                     }
                 }
                 "sh" => {
                     let shading =
                         name().and_then(|name| self.resource(resources, b"Shading", name));
                     let colour = shading.and_then(|shading| self.average_colour(shading, 0));
-                    let place = state.clip.or(page.edges).unwrap_or_default();
-                    page.paint(place, colour, &state);
+                    let place = state.clip.as_ref().map(|clip| clip.shape.clone());
+                    let place = place.or(page.edges.map(Shape::of_box));
+                    page.paint(place, colour, state.opacity, &state);
                 }
-                "scn"
-                    if name().is_some() || operands.last().is_some_and(|n| n.as_name().is_ok()) =>
-                {
+                "scn" | "SCN" if operands.last().is_some_and(|n| n.as_name().is_ok()) => {
                     let name = operands.last().and_then(|n| n.as_name().ok());
                     let pattern = name.and_then(|name| self.resource(resources, b"Pattern", name));
-                    state.fill = pattern.and_then(|pattern| self.average_colour(pattern, 0));
+                    let colour = pattern.and_then(|pattern| self.average_colour(pattern, 0));
+                    *(if operator == "scn" {
+                        &mut state.fill
+                    } else {
+                        &mut state.line
+                    }) = colour;
                 }
-                "cs" => {
-                    state.space = self.colour_space(resources, name().unwrap_or_default());
-                    state.fill = colour_of(&[0.0], ColourSpace::Usual);
+                "cs" | "CS" => {
+                    let space = self.colour_space(resources, name().unwrap_or_default());
+                    let black = colour_of(&[0.0], ColourSpace::Usual);
+                    if operator == "cs" {
+                        (state.space, state.fill) = (space, black);
+                    } else {
+                        (state.line_space, state.line) = (space, black);
+                    }
                 }
-                "g" | "rg" | "k" | "sc" | "scn" => {
+                "g" | "rg" | "k" | "sc" | "scn" | "G" | "RG" | "K" | "SC" | "SCN" => {
                     let numbers = operands.iter().filter_map(|n| n.as_float().ok());
                     let numbers: Vec<f32> = numbers.take(32).collect();
-                    if !matches!(operator, "sc" | "scn") {
-                        state.space = ColourSpace::Usual;
+                    let is_fill = operator.starts_with(|c: char| c.is_ascii_lowercase());
+                    let (space, colour) = if is_fill {
+                        (&mut state.space, &mut state.fill)
+                    } else {
+                        (&mut state.line_space, &mut state.line)
+                    };
+                    if !operator.eq_ignore_ascii_case("sc") && !operator.eq_ignore_ascii_case("scn")
+                    {
+                        *space = ColourSpace::Usual;
                     }
-                    state.fill = colour_of(&numbers, state.space);
+                    *colour = colour_of(&numbers, *space);
                 }
-                "re" => path.rectangle(&state, [number(0), number(1), number(2), number(3)]),
-                "m" => {
-                    path.shapes.push(Vec::new());
-                    path.go_to(&state, number(0), number(1));
+                "w" => state.line_width = number(0),
+                "re" => path.rectangle(state.matrix, std::array::from_fn(number)),
+                "m" => path.start(state.matrix, number(0), number(1)),
+                "l" => path.go_to(state.matrix, number(0), number(1)),
+                "c" | "v" | "y" => {
+                    let at = |i: usize| placed(state.matrix, number(i), number(i + 1));
+                    match operator {
+                        "c" => path.curve(at(0), at(2), at(4)),
+                        "v" => path.curve(path.last().unwrap_or(at(0)), at(0), at(2)),
+                        _ => path.curve(at(0), at(2), at(2)),
+                    }
                 }
-                "l" => path.go_to(&state, number(0), number(1)),
-                "c" => path.go_to(&state, number(4), number(5)),
-                "v" | "y" => path.go_to(&state, number(2), number(3)),
+                "h" => path.close(),
                 "W" | "W*" => clip = Some(operator),
                 "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" | "S" | "s" => {
-                    if !matches!(operator, "n" | "S" | "s") {
-                        for edges in path.boxes(operator.ends_with('*')) {
-                            page.paint(edges, state.fill, &state);
-                        }
+                    if matches!(operator, "b" | "b*" | "s") {
+                        path.close();
                     }
-                    // Of other shapes, this is somewhat more than is drawn on.
-                    if let Some(edges) = path.edges().filter(|_| clip.is_some()) {
-                        let is_even_odd = clip == Some("W*");
-                        state.is_frame |=
-                            path.shapes.len() > 1 && path.boxes(is_even_odd).is_empty();
-                        state.clip = Some(state.clip.map_or(edges, |clip| common(clip, edges)));
+                    if !matches!(operator, "n" | "S" | "s") {
+                        let shape = path.filled(operator.ends_with('*'));
+                        page.paint(shape, state.fill, state.opacity, &state);
+                    }
+                    if matches!(operator, "S" | "s" | "B" | "B*" | "b" | "b*") {
+                        let [a, b, c, d, ..] = state.matrix;
+                        let scale = (a * d - b * c).abs().sqrt();
+                        let shape = path.outlined(state.line_width * scale);
+                        page.paint(shape, state.line, state.line_opacity, &state);
+                    }
+                    if let Some(cut) = clip.take() {
+                        let shape = path.filled(cut == "W*");
+                        // Nothing is inside of nothing.
+                        state.cut(shape.unwrap_or(Shape::of_box([0.0, 0.0, -1.0, -1.0])));
                     }
                     path = Path::default();
-                    clip = None;
                 }
                 "BT" => (pen.line, pen.at) = (UNCHANGED, UNCHANGED),
                 "Tm" => (pen.line, pen.at) = (six(), six()),
@@ -927,7 +1320,7 @@ impl<'a> Reader<'a> {
                 "Tw" => state.word_gap = number(0),
                 "Tz" => state.stretch = number(0) / 100.0,
                 "Ts" => state.rise = number(0),
-                "Tr" => state.is_invisible = matches!(number(0) as i32, 3 | 7),
+                "Tr" => state.mode = number(0) as i32,
                 "Tf" => {
                     let font = name().and_then(|name| self.resource(resources, b"Font", name));
                     state.font = font.and_then(|font| font.as_dict().ok());
@@ -940,11 +1333,13 @@ impl<'a> Reader<'a> {
                     if matches!(operator, "'" | "\"") {
                         pen.go_to_line(0.0, -state.leading);
                     }
-                    let (text, width) = self.string(operation, &state, fonts);
-                    let place = (source, index);
-                    let matrix = combined(pen.at, state.matrix);
-                    if !text.is_empty() {
-                        page.write(text, matrix, width, place, &state);
+                    let (letters, width) = self.letters(operation, &state, known);
+                    for word in words_of(&letters) {
+                        let text: String = word.iter().map(|letter| letter.letter).collect();
+                        let (from, to) = (word[0].from, word[word.len() - 1].to);
+                        let matrix = combined([1.0, 0.0, 0.0, 1.0, from, 0.0], pen.at);
+                        let matrix = combined(matrix, state.matrix);
+                        page.write(text, matrix, to - from, (source, index), &state);
                     }
                     pen.at = combined([1.0, 0.0, 0.0, 1.0, width, 0.0], pen.at);
                 }
@@ -953,19 +1348,91 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The letters that an instruction draws, and how long they are together.
-    fn string(
+    fn follow_settings(&self, settings: &'a Dictionary, state: &mut State) {
+        let number = |key: &[u8]| settings.get_deref(key, self.doc).ok()?.as_float().ok();
+        if let Some(opacity) = number(b"ca") {
+            state.opacity = opacity;
+        }
+        if let Some(opacity) = number(b"CA") {
+            state.line_opacity = opacity;
+        }
+        if let Some(width) = number(b"LW") {
+            state.line_width = width;
+        }
+        if let Ok(blend) = settings.get_deref(b"BM", self.doc) {
+            let blend = blend
+                .as_array()
+                .ok()
+                .and_then(|all| all.first())
+                .unwrap_or(blend);
+            let blend = blend.as_name().unwrap_or(b"Normal");
+            state.is_blended = !matches!(blend, b"Normal" | b"Compatible");
+        }
+        if let Ok(mask) = settings.get_deref(b"SMask", self.doc) {
+            state.is_masked = mask.as_name().is_err();
+        }
+    }
+
+    /// How much of what is behind a picture is hidden by it, from 0 to 1.
+    fn solidity(&self, picture: &'a Stream) -> f32 {
+        const MOST: usize = 32 * 1024 * 1024;
+        let average = |mask: &Stream, turned: bool| {
+            let bits = mask
+                .dict
+                .get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .unwrap_or(1);
+            let data = plain_content(mask, MOST).filter(|data| !data.is_empty())?;
+            let share = match bits {
+                8 => data
+                    .iter()
+                    .map(|byte| f64::from(*byte) / 255.0)
+                    .sum::<f64>(),
+                1 => data
+                    .iter()
+                    .map(|byte| f64::from(byte.count_ones()) / 8.0)
+                    .sum::<f64>(),
+                _ => return None,
+            };
+            let share = (share / data.len() as f64) as f32;
+            let decode = numbers::<2>(mask.dict.get_deref(b"Decode", self.doc).ok());
+            let is_turned = turned != (decode == Some([1.0, 0.0]));
+            Some(if is_turned { 1.0 - share } else { share })
+        };
+        if picture
+            .dict
+            .get(b"ImageMask")
+            .and_then(Object::as_bool)
+            .unwrap_or(false)
+        {
+            // Zeros are painted.
+            return average(picture, true).unwrap_or(0.0);
+        }
+        for (key, turned) in [(&b"SMask"[..], false), (b"Mask", true)] {
+            if let Ok(mask) = picture.dict.get_deref(key, self.doc) {
+                let mask = mask.as_stream().ok();
+                return mask.and_then(|mask| average(mask, turned)).unwrap_or(0.0);
+            }
+        }
+        1.0
+    }
+
+    /// The letters that an instruction draws, and how far they move the pen.
+    fn letters(
         &mut self,
         operation: &Operation,
         state: &State<'a>,
-        fonts: &mut Fonts,
-    ) -> (String, f32) {
+        known: &mut Known,
+    ) -> (Vec<Letter>, f32) {
         /// More space than this, in thousandths of the size, looks like one.
         const GAP: f32 = 200.0;
         let key = state.font.map_or(std::ptr::null(), std::ptr::from_ref);
         let font = state.font;
-        let widths = fonts.entry(key).or_insert_with(|| Widths::of(font, self));
-        let (mut text, mut width) = (String::new(), 0.0);
+        let widths = known
+            .widths
+            .entry(key)
+            .or_insert_with(|| Widths::of(font, self));
+        let (mut letters, mut at) = (Vec::new(), 0.0);
         let items = operation.operands.iter().flat_map(|operand| match operand {
             Object::Array(items) => items.as_slice(),
             other => std::slice::from_ref(other),
@@ -973,17 +1440,62 @@ impl<'a> Reader<'a> {
         let has_numbers_first = operation.operator == "\"";
         for item in items.skip(if has_numbers_first { 2 } else { 0 }) {
             if let Object::String(codes, _) = item {
-                text.push_str(&self.decode(codes, state.font));
-                width += widths.length(codes, state);
-            } else if let Ok(back) = item.as_float() {
-                width -= back / 1000.0 * state.size * state.stretch;
-                if back < -GAP && !text.ends_with(char::is_whitespace) && !text.is_empty() {
-                    text.push(' ');
+                let steps = widths.steps(codes, state);
+                let text: Vec<char> = self.decode(codes, font).chars().collect();
+                let whole: f32 = steps.iter().sum();
+                if text.len() == steps.len() {
+                    for (letter, step) in text.into_iter().zip(steps) {
+                        letters.push(Letter {
+                            letter,
+                            from: at,
+                            to: at + step,
+                        });
+                        at += step;
+                    }
+                } else {
+                    // One code can stand for several letters.
+                    let step = whole / text.len().max(1) as f32;
+                    for (number, letter) in text.into_iter().enumerate() {
+                        let from = at + step * number as f32;
+                        letters.push(Letter {
+                            letter,
+                            from,
+                            to: from + step,
+                        });
+                    }
+                    at += whole;
                 }
+            } else if let Ok(back) = item.as_float() {
+                let gap = -back / 1000.0 * state.size * state.stretch;
+                let is_apart = letters
+                    .last()
+                    .is_none_or(|last: &Letter| last.letter.is_whitespace());
+                if back < -GAP && !is_apart {
+                    letters.push(Letter {
+                        letter: ' ',
+                        from: at,
+                        to: at + gap,
+                    });
+                }
+                at += gap;
             }
         }
-        (text, width)
+        (letters, at)
     }
+}
+
+/// Words with the space after them. Long ones are in parts, so that each is judged on its own.
+fn words_of(letters: &[Letter]) -> impl Iterator<Item = &[Letter]> {
+    const LONGEST: usize = 12;
+    let mut length = 0;
+    letters.chunk_by(move |a, b| {
+        length += 1;
+        let is_same = length < LONGEST && !(a.letter.is_whitespace() && !b.letter.is_whitespace());
+        if !is_same {
+            length = 0;
+        }
+        is_same
+    })
 }
 
 fn numbers<const N: usize>(object: Option<&Object>) -> Option<[f32; N]> {

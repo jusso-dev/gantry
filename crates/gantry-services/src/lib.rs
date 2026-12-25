@@ -23,6 +23,7 @@ mod office_pictures;
 pub mod office_text;
 pub mod ole2_text;
 pub mod outbound_proxy;
+mod page_text;
 pub mod pdf_extras;
 mod pdf_seen;
 mod pdf_squares;

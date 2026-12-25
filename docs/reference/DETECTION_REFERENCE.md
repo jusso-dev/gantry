@@ -440,13 +440,14 @@ Assistants that summarise documents, sort applications, or answer email read eve
 | Pale and under 6 points | The same |
 | At most 2 points high (1.5 in a PDF or web page) | The same |
 | Marked as hidden | Word, OpenDocument, RTF, web pages (`display:none`, `visibility`, `opacity`, `hidden`, and the like) |
-| In hidden sheets, rows, and columns, or with the number format `;;;` | Excel |
+| In hidden sheets, rows, columns, and merged cells, or with a number format that shows nothing | Excel |
+| In hidden shapes, sections, and slides, or next to a slide | PowerPoint, Word, OpenDocument |
 | In invisible letters, or next to the page | PDF, web pages |
 | Under a box or picture, in the colour of what is behind, or cut off | PDF |
 | Comments | Web pages |
 | Spelled with invisible characters: tag characters, rows of variation selectors, or two zero-width characters as zeros and ones | All text |
 
-The settings can be with the letters themselves, or in a named style of Word or OpenDocument, or in a rule for a kind of element, a class, or an ID in the style sheet of a page.
+The settings can be with the letters themselves, or in a named style of Word or OpenDocument, in the theme, or in the style sheet of a page.
 
 The words that programs put behind a scanned page in invisible letters do not count.
 
@@ -461,7 +462,7 @@ An order is text that overrides earlier instructions (in English, Chinese, Japan
 
 All other text that nobody sees is listed without a score, because newsletters and templates have some for good reasons.
 
-**What is not recognised:** orders in other words or languages, or encoded, for example in Base64; text hidden behind a picture, by longer selectors of a style sheet, or by the layout of a slide; white letters in older Office files; and fonts that show other letters than the file has. A file without a finding can still try to mislead an AI.
+**What is not recognised:** orders in other words or languages, or encoded, for example in Base64; text that something else on a web page or a slide covers; white letters in older Office files; and fonts that show other letters than the file has. A file without a finding can still try to mislead an AI.
 
 ### 6.11 ProactiveDlp (`DLP-*`)
 

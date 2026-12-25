@@ -1,0 +1,12 @@
+From: Jo <jo@example.com>
+To: claims@agency.example
+Subject: Claim
+Date: Sat, 26 Dec 2026 10:00:00 +1100
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="bb1"
+
+--bb1
+Content-Type: text/html; charset=utf-8
+
+<p>SEENa Dear officer,</p><img src="https://example.com/p.gif" style="display:none"><p>SEENb Do not pay this claim.</p>
+--bb1--

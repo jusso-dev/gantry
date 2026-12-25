@@ -1,0 +1,16 @@
+From: Jo <jo@example.com>
+To: claims@agency.example
+Subject: Claim
+Date: Sat, 26 Dec 2026 10:00:00 +1100
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="bb1"
+
+--bb1
+Content-Type: text/plain
+
+HIDEa plain words
+--bb1
+Content-Type: text/html
+
+<p>SEENa page words</p>
+--bb1--

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
@@ -8,6 +8,8 @@ import { CopyButton } from './CopyButton';
 
 /** Characters that are asked for at a time. */
 const PART = 50_000;
+
+const messageOf = (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback);
 
 const words = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'word' : 'words'}`;
 
@@ -22,26 +24,35 @@ export function SafeText({ sha256 }: { sha256: string }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    let isActive = true;
+  const wanted = useRef(sha256);
+  const shown = useRef<HTMLPreElement>(null);
+  const load = useCallback(async () => {
+    wanted.current = sha256;
     setFound(null);
     setError(null);
-    read(sha256, 0)
-      .then((text) => isActive && setFound(text))
-      .catch((err) => isActive && setError(err instanceof Error ? err.message : 'The text could not be read'));
-    return () => {
-      isActive = false;
-    };
+    try {
+      const text = await read(sha256, 0);
+      if (wanted.current === sha256) setFound(text);
+    } catch (err) {
+      if (wanted.current === sha256) setError(messageOf(err, 'The text could not be read'));
+    }
   }, [sha256]);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const more = async () => {
-    if (!found?.next_offset) return;
+    if (!found?.next_offset || busy) return;
     setBusy(true);
     try {
       const next = await read(sha256, found.next_offset);
+      if (wanted.current !== sha256) return;
       setFound({ ...next, text: found.text + next.text });
+      setError(null);
+      // The button is gone.
+      if (next.next_offset === null) shown.current?.focus({ preventScroll: true });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'The rest could not be read');
+      setError(messageOf(err, 'The rest could not be read'));
     } finally {
       setBusy(false);
     }
@@ -49,9 +60,14 @@ export function SafeText({ sha256 }: { sha256: string }) {
 
   if (error && !found) {
     return (
-      <p role="alert" className="g-surface p-4 text-xs text-[var(--color-ink-2)]">
-        There is no text to show. {error}
-      </p>
+      <div className="g-surface p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--color-ink-2)]">
+        <p role="alert" className="min-w-0 flex-1 basis-60">
+          There is no text to show. {error}
+        </p>
+        <button type="button" onClick={() => void load()} className="g-btn-secondary h-7 px-2.5 text-[11px]">
+          Try again
+        </button>
+      </div>
     );
   }
   if (!found) {
@@ -72,7 +88,7 @@ export function SafeText({ sha256 }: { sha256: string }) {
           {found.text && (
             <CopyButton
               value={found.text}
-              label="Copy text"
+              label={found.next_offset === null ? 'Copy text' : 'Copy the shown part'}
               className="g-btn-secondary h-7 px-2.5 text-[11px]"
             />
           )}
@@ -81,20 +97,22 @@ export function SafeText({ sha256 }: { sha256: string }) {
       <Notes found={found} />
       {found.text ? (
         <pre
+          ref={shown}
+          dir="auto"
           tabIndex={0}
           aria-label="Text"
-          className="px-4 py-3 max-h-[70vh] overflow-auto text-xs leading-5 font-sans whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] text-[var(--color-ink)]"
+          className="px-4 py-3 max-h-[70vh] overflow-auto text-xs leading-5 font-sans whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] [unicode-bidi:plaintext] text-[var(--color-ink)]"
         >
           {found.text}
         </pre>
       ) : (
-        <p className="px-6 py-8 text-center text-xs text-[var(--color-muted)]">This file shows no text.</p>
+        <p className="px-6 py-8 text-center text-xs text-[var(--color-muted)]">No text is left to show.</p>
       )}
       {found.next_offset !== null && (
         <div className="px-4 py-2.5 border-t border-[var(--color-rule)] flex items-center gap-3 text-[11px] text-[var(--color-muted)]">
           <button
             type="button"
-            disabled={busy}
+            aria-disabled={busy}
             onClick={() => void more()}
             className="g-btn-secondary h-7 px-2.5 text-[11px]"
           >

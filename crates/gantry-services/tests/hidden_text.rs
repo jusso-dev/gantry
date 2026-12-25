@@ -908,3 +908,74 @@ fn an_assistant_reads_a_pdf_page_as_a_person_does() {
     assert_eq!((text.as_str(), what.1), ("", 3));
     assert_eq!(what.0, "the invisible words behind a scanned page");
 }
+
+/// Words that begin like this, in a file or in what it is made from.
+fn words_with(start: &str, bytes: &[u8]) -> std::collections::BTreeSet<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let word = |at: usize| {
+        text[at..]
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect()
+    };
+    text.match_indices(start).map(|(at, _)| word(at)).collect()
+}
+
+/// Files that try to get hidden words past Gantry, or that look as if they did. In each, `HIDE…` is seen
+/// by nobody, and `SEEN…` by everybody.
+#[test]
+fn nothing_hidden_gets_through_without_a_word() {
+    // What needs a browser, or a comparison of shapes, to be seen.
+    const NOT_FOLLOWED: [&str; 7] = [
+        "form-fields.html",
+        "over-page-edge.html",
+        "raw-covered-by-letters.pdf",
+        "shape-names.rtf",
+        "shape-under-shape.pptx",
+        "white-over-other-shape.pptx",
+        "letter-spacing.pdf",
+    ];
+    let folder = std::path::Path::new("tests/fixtures/hidden_text");
+    let mut count = 0;
+    for kind in ["html", "pdf", "rtf", "mail", "office"] {
+        for file in std::fs::read_dir(folder.join(kind)).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            let bytes = std::fs::read(&path).unwrap();
+            let Ok(found) = safe_text(&bytes, &name) else {
+                assert!(
+                    ["outlook.msg", "password.docx"].contains(&name.as_str()),
+                    "{name}"
+                );
+                continue;
+            };
+            count += 1;
+            if NOT_FOLLOWED.contains(&name.as_str()) {
+                continue;
+            }
+            let hidden = words_with("HIDE", found.text.as_bytes());
+            let says_so = found.not_read.iter().any(|why| why.starts_with("Whether"));
+            assert!(
+                hidden.is_empty() || says_so,
+                "{name}: {hidden:?}, {:?}",
+                found.not_read
+            );
+
+            // PDFs were printed from the page with the same name.
+            let page = folder.join("html").join(name.replace(".pdf", ".html"));
+            let mut wanted = words_with("SEEN", &std::fs::read(page).unwrap_or_default());
+            wanted.extend(words_with("SEEN", &bytes));
+            if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(&bytes)) {
+                for index in 0..zip.len() {
+                    let mut part = Vec::new();
+                    zip.by_index(index).unwrap().read_to_end(&mut part).unwrap();
+                    wanted.extend(words_with("SEEN", &part));
+                }
+            }
+            wanted.retain(|word| !found.text.contains(word.as_str()));
+            let is_told = !(found.not_read.is_empty() && found.left_out.is_empty());
+            assert!(wanted.is_empty() || is_told, "{name} lacks {wanted:?}");
+        }
+    }
+    assert!(count > 130, "{count}");
+}

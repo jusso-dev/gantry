@@ -24,11 +24,12 @@ Gantry gives an assistant the text that a person sees, and says what is not in i
 
 ## What is left out
 
-- White, pale, or tiny letters, and those marked as hidden, whether the letters, a style, or the style sheet of a page say so. White letters on something dark stay.
-- In a PDF: letters under a box or picture that was painted over them, letters in the colour of what is behind them, letters next to the page or cut off, and the invisible words behind a scan
-- Hidden sheets, rows, columns, slides, and cells
-- Comments, notes of the speaker, deleted text of tracked changes, and properties of the document
-- The plain text of an email that also has a page, because nobody sees that one
+- White, pale, or tiny letters, and those marked as hidden, whether the letters, a style, the theme, or the style sheet of a page say so. White letters on something dark stay.
+- In a PDF: letters under a box, a thick line, or a picture that was painted over them, letters in the colour of what is behind them, see-through letters, layers that are turned off, letters next to the page or cut off, and the invisible words behind a scan
+- Hidden sheets, rows, columns, slides, shapes, sections, and cells, cells under a merged one, and shapes next to a slide
+- Parts of a web page that a browser does not show, such as closed details, templates, and text for screen readers only
+- Comments, notes of the speaker, deleted text of tracked changes, headers that no page has, and properties of the document
+- The plain text of an email that says the same as a page in it, because nobody sees that one
 - Characters that show nothing
 
 `left_out` says how many words each of these had, and not what they said. The analysis of the file shows that to people.
@@ -43,12 +44,18 @@ The DLP policy `redact` replaces tax file numbers, cards, keys, and other sensit
 
 ## What to do with the rest
 
-- **`orders`** lists passages that tell an AI what to do and that everybody can see. They stay in the text, because a text about AI may have some too. Do not hand a file with orders to an assistant that can act on its own.
-- **`not_read`** says what is missing, for example text in pictures. Do not tell anybody that a file says nothing about something if this is not empty.
+- **`orders`** lists passages that tell an AI what to do and that are in the text. They stay in it, because a text about AI may have some too. Do not hand a file with orders to an assistant that can act on its own.
+- **`not_read`** says what is missing, for example text in pictures, or what Gantry cannot tell, for example whether the layout of a web page hides something. Do not tell anybody that a file says nothing about something if this is not empty.
 
 ## Limits
 
-- Files of old Office versions (`.doc`, `.xls`, `.ppt`) are refused, because they do not say well enough what they hide. So are files with a password.
-- White letters on a picture count as hidden, because Gantry does not look at the picture behind them.
-- Text in OpenDocument tables can be from hidden sheets or columns. `not_read` says so.
-- Something that is hidden in a way that is not listed above can be in the text. Orders in it are still listed in `orders`, in the languages that the [scanner](reference/DETECTION_REFERENCE.md) knows.
+Gantry follows how a file is drawn, and is no browser and no Office program. So there are cases in which hidden text is in the text, or seen text is not:
+
+- **Web pages:** what covers something, or is outside of its box, is not worked out. `not_read` says so if the page places things itself.
+- **Slides and Word:** a shape that covers another one hides nothing here. White letters on another shape count as hidden, because it is not known what they stand on.
+- **PDF:** letters that other letters cover are in the text. White letters on a picture count as hidden, because Gantry does not look at the picture. Arabic and Hebrew can be in the wrong order, and some scripts such as Devanagari can lose letters if the file does not say what its letters are.
+- **Excel:** letters that a condition makes white are in the text, and `not_read` says so.
+- **OpenDocument tables:** text can be from hidden sheets or columns, and `not_read` says so.
+- Files of old Office versions (`.doc`, `.xls`, `.ppt`) are refused, because they do not say well enough what they hide. So are files with a password, and mails that Outlook saved (`.msg`).
+
+If something hidden gets through, orders in it are still listed in `orders`, in the languages that the [scanner](reference/DETECTION_REFERENCE.md) knows.

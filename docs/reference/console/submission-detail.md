@@ -108,7 +108,7 @@ Supported `body_format` values and how they render: `TEXT` (plain text), `MEMORY
 
 If no results exist for the file: "No service results recorded for this file yet."
 
-**Text.** The text of the file as an assistant gets it: what a person sees, without sensitive data. The lines above it say what was left out and blacked out, what could not be read, and which passages give orders to an AI. **Copy text** copies what is shown. Text over 50,000 characters comes in parts (**Show more**). See [Text for an AI](../../AI_TEXT.md).
+**Text.** The text of the file as an assistant gets it: what a person sees, without sensitive data. The lines above it say what was left out and blacked out, what could not be read, and which passages give orders to an AI. **Copy text** copies it. Text over 50,000 characters comes in parts (**Show more**), and then **Copy the shown part** copies those that are there. See [Text for an AI](../../AI_TEXT.md).
 
 **Hex Viewer.** Toolbar: `Offset 0x<8-digit hex>` and, once loaded, ` · Total <size>`; buttons **Previous 2 KB** and **Next 2 KB**. The table has three unlabelled columns: offset (hex), hex bytes, ASCII. Each page fetches 2048 bytes (`FileInspector.tsx:262`). While loading: "Loading hex dump…". With no bytes: "Empty binary or no bytes in range."
 

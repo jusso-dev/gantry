@@ -1,6 +1,6 @@
 //! Finds text that a file has and nobody sees, and instructions in it that are meant for an AI.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -12,11 +12,12 @@ use quick_xml::{Reader, XmlVersion};
 use serde::Serialize;
 
 use crate::ai_instructions::{self, Instruction};
-use crate::cdr::{extract_mime_parts, parse_start_tag, ParsedStartTag};
+use crate::cdr::extract_mime_parts;
 use crate::ole2_text::read_ole2;
+use crate::page_text::{page_text, Fate};
 use crate::pdf_extras::pdf_notes;
-use crate::pdf_text::{is_hard_to_see, pdf_seen_text, pdf_shown_text};
-use crate::qr_codes::{attribute, lightness, shortened};
+use crate::pdf_text::{pdf_seen_text, pdf_shown_text};
+use crate::qr_codes::shortened;
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
     ServiceOutput, ServiceRequest,
@@ -24,7 +25,7 @@ use crate::sdk::{
 use crate::sheet_text::{read_workbook, Zip};
 use crate::text_looks::{Styles, Surroundings};
 use crate::visible_text::{
-    displayed_text, find_end_of_element, is_invisible, message_in_invisible_characters, rtf_letters,
+    displayed_text, is_invisible, message_in_invisible_characters, rtf_letters,
 };
 use crate::xml_text::decode_xml_part;
 
@@ -464,7 +465,12 @@ pub(crate) fn as_text(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
         [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            // As most programs read what is no Unicode.
+            Err(_) if !bytes.contains(&0) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        },
     }
 }
 
@@ -597,271 +603,28 @@ pub(crate) fn rtf_pieces(source: &str) -> Vec<Piece> {
     pieces
 }
 
-/// An element that a page does not show, or a comment.
-pub(crate) struct HiddenElement {
+/// Text that a page does not show, or a comment.
+pub(crate) struct HiddenPassage {
     pub(crate) place: Range<usize>,
-    pub(crate) name: String,
     pub(crate) text: String,
     how: &'static str,
 }
 
 const NOT_SHOWN: &str = "white, tiny, or not shown on the page";
 
-/// The elements of a page that their settings hide, and its comments.
-pub(crate) fn html_hidden_text(source: &str) -> Vec<HiddenElement> {
-    let sheet = StyleSheet::of(source);
-    let mut found = Vec::new();
-    let mut at = 0;
-    while let Some(next) = source[at..].find('<') {
-        at += next;
-        if source[at..].starts_with("<!--") {
-            let end = source[at + 4..]
-                .find("-->")
-                .map_or(source.len(), |end| at + 4 + end);
-            let text = source[at + 4..end].to_string();
-            let start = std::mem::replace(&mut at, (end + 3).min(source.len()));
-            found.push(HiddenElement {
-                place: start..at,
-                name: String::new(),
-                text,
-                how: COMMENT,
-            });
-            continue;
-        }
-        let Some(tag) = parse_start_tag(source, at) else {
-            at += 1;
-            continue;
-        };
-        let name = tag.local_name.to_ascii_lowercase();
-        let start = tag.end.max(at + 1);
-        let from = std::mem::replace(&mut at, start);
-        const EMPTY: [&str; 9] = [
-            "img", "br", "hr", "input", "meta", "link", "area", "col", "wbr",
-        ];
-        if tag.self_closing || EMPTY.contains(&name.as_str()) || !hides_its_text(&tag, &sheet) {
-            continue;
-        }
-        let end = find_end_of_element(source, start, &name);
-        let text = &source[start..end];
-        let text = displayed_text(text).unwrap_or_else(|| text.to_string());
-        found.push(HiddenElement {
-            place: from..end,
-            name,
-            text,
-            how: NOT_SHOWN,
+/// The text of a page that nobody sees, and its comments.
+pub(crate) fn html_hidden_text(source: &str) -> Vec<HiddenPassage> {
+    let spans = page_text(source).spans.into_iter();
+    let hidden = spans.filter(|span| span.fate != Fate::Shown && !span.text.trim().is_empty());
+    let hidden = hidden
+        .filter(|span| !span.place.is_empty())
+        .map(|span| HiddenPassage {
+            place: span.place,
+            text: span.text,
+            how: match span.fate {
+                Fate::Comment => COMMENT,
+                _ => NOT_SHOWN,
+            },
         });
-        at = end;
-    }
-    found
-}
-
-/// What the rules of a page say about a kind of element, a class, or one element. Longer selectors are
-/// left out, and so is what is only for some screens or for print.
-#[derive(Default)]
-struct StyleSheet {
-    /// By `p`, `.class`, `#id`, or `p.class`. The later ones come last.
-    rules: HashMap<String, String>,
-}
-
-impl StyleSheet {
-    fn of(source: &str) -> Self {
-        let mut sheet = Self::default();
-        let mut at = 0;
-        while let Some(next) = find_ignoring_case(&source[at..], "<style") {
-            let Some(start) = source[at + next..].find('>').map(|end| at + next + end + 1) else {
-                break;
-            };
-            at = find_ignoring_case(&source[start..], "</style")
-                .map_or(source.len(), |end| start + end);
-            sheet.read(&source[start..at]);
-        }
-        sheet
-    }
-
-    fn read(&mut self, css: &str) {
-        let mut plain = String::with_capacity(css.len());
-        for (number, part) in css.split("/*").enumerate() {
-            let shown = if number == 0 {
-                Some(part)
-            } else {
-                part.split_once("*/").map(|p| p.1)
-            };
-            plain.push_str(shown.unwrap_or_default());
-        }
-        let plain = plain.replace("<!--", " ").replace("-->", " ");
-        let mut rest = plain.as_str();
-        while let Some(open) = rest.find('{') {
-            let (selectors, body) = (rest[..open].trim(), &rest[open + 1..]);
-            // `@import "a.css";` has no block, and can come before the first rule.
-            let selectors = selectors.rsplit(';').next().unwrap_or_default().trim();
-            let end = end_of_block(body);
-            rest = body.get(end + 1..).unwrap_or_default();
-            if selectors.starts_with('@') {
-                continue;
-            }
-            let settings = settings_that_hide(&body[..end]);
-            for selector in selectors.split(',').map(str::trim) {
-                let is_simple = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '#');
-                if !selector.is_empty() && selector.chars().all(is_simple) {
-                    let rules = self.rules.entry(selector.to_ascii_lowercase()).or_default();
-                    // Said twice, the last one counts.
-                    *rules = settings_that_hide(&(std::mem::take(rules) + &settings));
-                }
-            }
-        }
-    }
-
-    /// The settings of an element: those for its kind first, and its own last.
-    fn style_of(&self, tag: &ParsedStartTag) -> String {
-        let mut style = String::new();
-        if !self.rules.is_empty() {
-            let kind = tag.local_name.to_ascii_lowercase();
-            let mut selectors = vec![kind.clone()];
-            let classes = attribute(tag, "class")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let classes: BTreeSet<&str> = classes.split_whitespace().collect();
-            for class in classes {
-                selectors.push(format!(".{class}"));
-                selectors.push(format!("{kind}.{class}"));
-            }
-            if let Some(id) = attribute(tag, "id") {
-                let id = id.to_ascii_lowercase();
-                selectors.push(format!("#{id}"));
-                selectors.push(format!("{kind}#{id}"));
-            }
-            for rules in selectors.iter().filter_map(|s| self.rules.get(s)) {
-                style.push_str(rules);
-            }
-        }
-        style + attribute(tag, "style").unwrap_or_default()
-    }
-}
-
-/// The settings of a CSS rule that decide whether anybody sees an element, each once.
-///
-/// Later ones take the place of earlier ones, other than of those with `!important`.
-fn settings_that_hide(css: &str) -> String {
-    const NAMES: [&str; 16] = [
-        "display",
-        "visibility",
-        "mso-hide",
-        "opacity",
-        "font-size",
-        "color",
-        "left",
-        "top",
-        "right",
-        "text-indent",
-        "margin-left",
-        "max-height",
-        "max-width",
-        "height",
-        "width",
-        "overflow",
-    ];
-    let mut settings: Vec<(String, String)> = Vec::new();
-    for (name, value) in css.split(';').filter_map(|rule| rule.split_once(':')) {
-        let name = name.trim().to_ascii_lowercase();
-        if !(NAMES.contains(&name.as_str())
-            || matches!(
-                name.as_str(),
-                "background" | "background-color" | "background-image"
-            ))
-        {
-            continue;
-        }
-        let value: String = value.trim().chars().take(100).collect();
-        let value = value.to_ascii_lowercase();
-        let known = settings.iter().position(|(known, _)| *known == name);
-        if let Some(known) = known {
-            if settings[known].1.ends_with("!important") && !value.ends_with("!important") {
-                continue;
-            }
-            settings.remove(known);
-        }
-        settings.push((name, value));
-    }
-    let settings = settings
-        .into_iter()
-        .map(|(name, value)| format!("{name}:{value};"));
-    settings.collect()
-}
-
-/// Where a block of CSS ends that has begun already.
-fn end_of_block(css: &str) -> usize {
-    let mut depth = 1;
-    for (at, c) in css.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 {
-            return at;
-        }
-    }
-    css.len()
-}
-
-fn find_ignoring_case(text: &str, wanted: &str) -> Option<usize> {
-    let (text, wanted) = (text.as_bytes(), wanted.as_bytes());
-    text.windows(wanted.len())
-        .position(|part| part.eq_ignore_ascii_case(wanted))
-}
-
-fn hides_its_text(tag: &ParsedStartTag, sheet: &StyleSheet) -> bool {
-    if tag
-        .attrs
-        .iter()
-        .any(|a| a.name.eq_ignore_ascii_case("hidden"))
-    {
-        return true;
-    }
-    let light = |colour: &str| lightness(colour).map_or(0.0, |light| f32::from(light) / 255.0);
-    if tag.local_name.eq_ignore_ascii_case("font") {
-        return attribute(tag, "color").is_some_and(|colour| is_hard_to_see(light(colour), 12.0));
-    }
-    let style = settings_that_hide(&sheet.style_of(tag));
-    let rules: Vec<(&str, &str)> = style
-        .split(';')
-        .filter_map(|rule| rule.split_once(':'))
-        .map(|(name, value)| (name, value.trim_end_matches("!important").trim()))
-        .collect();
-    // White letters are meant to be read if they come with something to stand on.
-    let has_background = rules.iter().any(|(name, value)| {
-        name.starts_with("background") && lightness(value).is_none_or(|light| light < 200)
-    });
-    let number = |value: &str| {
-        let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
-        digits.trim().parse::<f32>().ok()
-    };
-    // In pixels, points, or parts of the size around it, which is 12 points or so.
-    let points = rules
-        .iter()
-        .find(|(name, _)| *name == "font-size")
-        .and_then(|(_, value)| {
-            let factor = match value.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.') {
-                "em" | "rem" => 12.0,
-                "%" => 0.12,
-                "pt" => 1.0,
-                _ => 0.75,
-            };
-            number(value).map(|n| n * factor)
-        });
-    rules.iter().any(|(name, value)| match *name {
-        "display" => *value == "none",
-        "visibility" => matches!(*value, "hidden" | "collapse"),
-        "mso-hide" => *value == "all",
-        "opacity" => number(value).is_some_and(|n| n < 0.1),
-        "font-size" => points.is_some_and(|points| points <= 1.5),
-        "color" => !has_background && is_hard_to_see(light(value), points.unwrap_or(12.0)),
-        "left" | "top" | "right" | "text-indent" | "margin-left" => {
-            number(value).is_some_and(|n| n <= -900.0)
-        }
-        "max-height" | "max-width" | "height" | "width" => {
-            number(value) == Some(0.0) && style.contains("overflow") && style.contains("hidden")
-        }
-        _ => false,
-    })
+    hidden.collect()
 }

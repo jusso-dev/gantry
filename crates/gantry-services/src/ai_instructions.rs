@@ -145,6 +145,44 @@ pub fn are_orders(found: &[Instruction]) -> bool {
     found.iter().any(|f| !f.is_weak) || found.len() > 1
 }
 
+/// The passages of a text that hold orders, as they are written. At most `most` of them.
+pub fn passages(text: &str, most: usize) -> Vec<String> {
+    const LONGEST: usize = 400;
+    /// Looking at each line takes much longer than looking at all of them at once.
+    const MOST_LINES: usize = 20_000;
+    let all = find(text);
+    if !are_orders(&all) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(MOST_LINES)
+    {
+        let sentences: Vec<&str> = match line.len() {
+            0..=LONGEST => vec![line],
+            _ => line.split_inclusive(['.', '!', '?']).collect(),
+        };
+        for sentence in sentences {
+            if out.len() == most {
+                return out;
+            }
+            if find(sentence).iter().any(|found| !found.is_weak) {
+                let passage: String = sentence.trim().chars().take(LONGEST).collect();
+                if !out.contains(&passage) {
+                    out.push(passage);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        // They go over several lines.
+        out.extend(all.into_iter().take(most).map(|found| found.excerpt));
+    }
+    out
+}
+
 /// Small letters, with one space between words. A line ends where a paragraph does.
 fn on_one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

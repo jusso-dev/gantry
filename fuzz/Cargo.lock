@@ -1318,6 +1318,7 @@ dependencies = [
  "bzip2",
  "cfb",
  "chrono",
+ "encoding_rs",
  "fax",
  "flate2",
  "futures",

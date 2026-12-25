@@ -23,6 +23,8 @@ pub(crate) struct Workbook {
     pub(crate) seen: HashSet<(usize, usize)>,
     /// Whether there was more than is read.
     pub(crate) is_cut: bool,
+    /// Whether white letters depend on what a cell says.
+    pub(crate) has_conditions: bool,
 }
 
 #[derive(Debug, Default)]
@@ -30,6 +32,8 @@ pub(crate) struct Sheet {
     pub(crate) name: String,
     pub(crate) is_hidden: bool,
     pub(crate) rows: Vec<Vec<Cell>>,
+    /// What is printed at the top and bottom of each page.
+    pub(crate) on_pages: String,
 }
 
 #[derive(Debug, Default)]
@@ -50,7 +54,19 @@ struct Passage {
 #[derive(Clone, Copy, Default)]
 struct Style {
     look: Look,
-    is_date: bool,
+    form: Form,
+    /// Whether the format leaves out text, and shows only numbers.
+    hides_text: bool,
+}
+
+/// How Excel writes a number.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Form {
+    #[default]
+    Plain,
+    Date,
+    Time,
+    Percent,
 }
 
 pub(crate) type Zip<'a> = ZipArchive<Cursor<&'a [u8]>>;
@@ -70,7 +86,13 @@ pub(crate) fn read_workbook(zip: &mut Zip, mut left: u64) -> Option<Workbook> {
     let workbook = part("xl/workbook.xml")?;
     let relations = relations(&part("xl/_rels/workbook.xml.rels")?);
     let strings = part("xl/sharedStrings.xml").map_or_else(Vec::new, |xml| strings(&xml));
-    let styles = part("xl/styles.xml").map_or_else(Vec::new, |xml| styles(&xml));
+    let (styles, has_white_conditions) =
+        part("xl/styles.xml").map_or_else(Default::default, |xml| styles(&xml));
+    let mut is_from_1904 = false;
+    each_element(&workbook, |e| {
+        let start = (e.local_name().as_ref() == "workbookPr").then(|| value_of(e, "date1904"));
+        is_from_1904 |= matches!(start.flatten().as_deref(), Some("1" | "true"));
+    });
     let mut out = Workbook::default();
     let mut cells = 0;
     each_element(&workbook, |e| {
@@ -87,10 +109,15 @@ pub(crate) fn read_workbook(zip: &mut Zip, mut left: u64) -> Option<Workbook> {
             name: value_of(e, "name").unwrap_or_default(),
             is_hidden: value_of(e, "state").is_some_and(|state| state != "visible"),
             rows: Vec::new(),
+            on_pages: String::new(),
         };
         match part(&path) {
             Some(xml) => {
+                sheet.on_pages = crate::office_text::sheet_page_headers(&xml);
+                out.has_conditions |=
+                    has_white_conditions && xml.contains("<conditionalFormatting");
                 let mut reading = Reading {
+                    is_from_1904,
                     strings: &strings,
                     styles: &styles,
                     seen: &mut out.seen,
@@ -126,7 +153,9 @@ pub(crate) fn relations(xml: &str) -> HashMap<String, String> {
     all
 }
 
-fn styles(xml: &str) -> Vec<Style> {
+/// The styles of cells, and whether a condition can make letters white.
+fn styles(xml: &str) -> (Vec<Style>, bool) {
+    let mut has_white_conditions = false;
     let (mut fonts, mut fills, mut all) = (Vec::new(), Vec::new(), Vec::new());
     let mut formats: HashMap<String, String> = HashMap::new();
     let mut section = String::new();
@@ -135,7 +164,7 @@ fn styles(xml: &str) -> Vec<Style> {
     loop {
         let e = match reader.read_event() {
             Ok(Event::Start(e) | Event::Empty(e)) => e,
-            Ok(Event::Eof) | Err(_) => return all,
+            Ok(Event::Eof) | Err(_) => return (all, has_white_conditions),
             _ => continue,
         };
         let name = e.local_name();
@@ -160,6 +189,9 @@ fn styles(xml: &str) -> Vec<Style> {
                     font.follow_excel(&e);
                 }
             }
+            ("dxfs", "color") => {
+                has_white_conditions |= excel_colour(&e).is_some_and(|light| light > 0.9);
+            }
             ("fills", "fill") => fills.push(None),
             ("fills", "patternFill") => {
                 is_filled = value_of(&e, "patternType").is_some_and(|kind| kind != "none");
@@ -175,25 +207,37 @@ fn styles(xml: &str) -> Vec<Style> {
                 let id = value_of(&e, "numFmtId").unwrap_or_default();
                 let format = formats.get(&id).map(String::as_str);
                 let mut look = font.unwrap_or_default().on(fill.flatten());
-                // Nothing for a positive number, a negative one, zero, and text.
-                if format.is_some_and(|code| code.trim() == ";;;") {
+                if format.is_some_and(shows_nothing) {
                     look = Look::hidden();
                 }
-                let is_date = match format {
-                    Some(code) => is_date_format(code),
-                    None => matches!(id.parse(), Ok(14..=17 | 22 | 27..=36 | 50..=58)),
+                let form = match (format, id.parse()) {
+                    (Some(code), _) => form_of(code),
+                    (None, Ok(14..=17 | 22 | 27..=36 | 50..=58)) => Form::Date,
+                    (None, Ok(18..=21 | 45..=47)) => Form::Time,
+                    (None, Ok(9 | 10)) => Form::Percent,
+                    _ => Form::Plain,
                 };
-                all.push(Style { look, is_date });
+                // The fourth part of a format is for text.
+                let of_text = format.and_then(|code| code.split(';').nth(3));
+                let hides_text = of_text.is_some_and(shows_nothing_of_text);
+                if format.is_some_and(|code| code.to_ascii_lowercase().starts_with("[white]")) {
+                    look.lightness = Some(1.0);
+                }
+                all.push(Style {
+                    look,
+                    form,
+                    hides_text,
+                });
             }
             _ => {}
         }
     }
 }
 
-/// Whether a format has a day, a month, or a year outside of quotes and brackets.
-fn is_date_format(code: &str) -> bool {
-    let mut is_text = false;
-    let mut in_brackets = false;
+/// The signs of a format that stand for something, without text in quotes and what is in brackets.
+fn signs(code: &str) -> String {
+    let (mut is_text, mut in_brackets) = (false, false);
+    let mut out = String::new();
     let mut letters = code.chars();
     while let Some(c) = letters.next() {
         match c {
@@ -201,11 +245,39 @@ fn is_date_format(code: &str) -> bool {
             '\\' | '_' | '*' => drop(letters.next()),
             '[' => in_brackets = true,
             ']' => in_brackets = false,
-            'd' | 'y' | 'D' | 'Y' if !is_text && !in_brackets => return true,
+            c if !is_text && !in_brackets => out.push(c.to_ascii_lowercase()),
             _ => {}
         }
     }
-    false
+    out
+}
+
+fn form_of(code: &str) -> Form {
+    let signs = signs(code);
+    match () {
+        () if signs.contains("general") => Form::Plain,
+        () if signs.contains(['d', 'y']) => Form::Date,
+        () if signs.contains(['h', 's']) => Form::Time,
+        () if signs.contains('%') => Form::Percent,
+        () => Form::Plain,
+    }
+}
+
+/// Whether the part of a format that is for text has no place for it.
+fn shows_nothing_of_text(code: &str) -> bool {
+    !signs(code).contains(['@', 'g'])
+}
+
+/// Whether a format leaves out what is in the cell, such as `;;;`, or `"";"";""`.
+fn shows_nothing(code: &str) -> bool {
+    let signs = signs(code);
+    let stands_for = |c: char| {
+        matches!(
+            c,
+            '0'..='9' | '#' | '?' | '@' | 'd' | 'm' | 'y' | 'h' | 's' | 'e' | 'g'
+        )
+    };
+    !code.trim().is_empty() && !signs.contains(stands_for)
 }
 
 /// The shared strings. Each has a passage for each look.
@@ -309,6 +381,7 @@ pub(crate) fn text_of(event: &Event) -> Option<String> {
 }
 
 struct Reading<'a> {
+    is_from_1904: bool,
     strings: &'a [Vec<Passage>],
     styles: &'a [Style],
     seen: &'a mut HashSet<(usize, usize)>,
@@ -327,6 +400,11 @@ impl Reading<'_> {
         let mut is_row_hidden = false;
         let mut cell: Option<(Cell, String, Style)> = None;
         let mut value: Option<String> = None;
+        // Letters in the cell itself can have looks of their own.
+        let mut run = Look::default();
+        let mut hidden_inline = String::new();
+        let mut merged = Vec::new();
+        let mut numbers: Vec<usize> = Vec::new();
         let mut reader = Reader::from_str(xml);
         loop {
             match reader.read_event() {
@@ -340,6 +418,8 @@ impl Reading<'_> {
                 Ok(Event::Start(e)) => match e.local_name().as_ref() {
                     "row" => {
                         is_row_hidden = is_set(&e, "hidden") || is_flat(&e, "ht");
+                        let number = value_of(&e, "r").and_then(|r| r.parse().ok());
+                        numbers.push(number.unwrap_or(numbers.last().map_or(1, |last| last + 1)));
                         sheet.rows.push(Vec::new());
                     }
                     "c" => {
@@ -368,30 +448,55 @@ impl Reading<'_> {
                         cell = Some((empty, value_of(&e, "t").unwrap_or_default(), style));
                     }
                     "v" | "t" if cell.is_some() => value = Some(value.take().unwrap_or_default()),
+                    "r" => run = Look::default(),
                     "rPh" => value = None,
-                    _ => {}
+                    _ => run.follow_excel(&e),
                 },
+                Ok(Event::Empty(e)) if e.local_name().as_ref() == "mergeCell" => {
+                    merged.extend(
+                        value_of(&e, "ref")
+                            .as_deref()
+                            .and_then(range_of)
+                            .filter(|_| merged.len() < 10_000),
+                    );
+                }
+                Ok(Event::Empty(e)) if cell.is_some() => run.follow_excel(&e),
                 Ok(Event::End(e)) if e.local_name().as_ref() == "c" => {
+                    run = Look::default();
+                    let hidden = std::mem::take(&mut hidden_inline);
                     let filled = cell.take().map(|(cell, kind, style)| {
-                        self.fill(cell, &kind, style, value.take().unwrap_or_default())
+                        let value = value.take().unwrap_or_default();
+                        let mut cell = self.fill(cell, &kind, style, value);
+                        cell.hidden.push_str(&hidden);
+                        cell
                     });
                     let filled = filled.filter(|c| !(c.shown.is_empty() && c.hidden.is_empty()));
                     if let (Some(row), Some(cell)) = (sheet.rows.last_mut(), filled) {
                         row.push(cell);
                     }
                 }
-                Ok(Event::Eof) => return true,
+                Ok(Event::Eof) => {
+                    hide_merged(sheet, &numbers, &merged);
+                    return true;
+                }
                 Err(_) => return false,
                 Ok(event) => {
                     if let (Some(value), Some(text)) = (&mut value, text_of(&event)) {
-                        value.push_str(&text);
+                        if run.is_unseen() && run != Look::default() {
+                            hidden_inline.push_str(&text);
+                        } else {
+                            value.push_str(&text);
+                        }
                     }
                 }
             }
         }
     }
 
-    fn fill(&mut self, mut cell: Cell, kind: &str, style: Style, value: String) -> Cell {
+    fn fill(&mut self, mut cell: Cell, kind: &str, mut style: Style, value: String) -> Cell {
+        if style.hides_text && matches!(kind, "s" | "str" | "inlineStr") {
+            style.look = Look::hidden();
+        }
         if kind == "s" {
             let index = value.trim().parse::<usize>().unwrap_or(usize::MAX);
             let passages = self.strings.get(index).map_or(&[][..], Vec::as_slice);
@@ -408,7 +513,7 @@ impl Reading<'_> {
         let text = match (kind, value.trim()) {
             ("b", "1") => "TRUE".to_string(),
             ("b", _) => "FALSE".to_string(),
-            ("" | "n", number) if style.is_date => date(number).unwrap_or(value),
+            ("" | "n", number) => written(number, style.form, self.is_from_1904).unwrap_or(value),
             _ => value,
         };
         if style.look.is_unseen() {
@@ -429,29 +534,83 @@ fn column_of(place: &str) -> Option<usize> {
     number.checked_sub(1)
 }
 
-/// The day that Excel stores as a number of days, and the time if there is one.
-fn date(number: &str) -> Option<String> {
-    let days: f64 = number.parse().ok()?;
-    if !(1.0..2_958_466.0).contains(&days) {
-        return None;
-    }
-    // Excel believes that 1900 was a leap year.
-    let from = if days < 60.0 {
-        (1899, 12, 31)
-    } else {
-        (1899, 12, 30)
+/// The rows and columns of `B2:D5`, from 1 and from 0.
+fn range_of(range: &str) -> Option<[usize; 4]> {
+    let (from, to) = range.split_once(':')?;
+    let row = |place: &str| {
+        place
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .parse()
+            .ok()
     };
-    let start = NaiveDate::from_ymd_opt(from.0, from.1, from.2)?.and_hms_opt(0, 0, 0)?;
-    let at = start + Duration::seconds((days * 86_400.0).round() as i64);
-    let has_time = days.fract() > 1e-6;
-    Some(
-        at.format(if has_time {
-            "%Y-%m-%d %H:%M"
-        } else {
-            "%Y-%m-%d"
-        })
-        .to_string(),
-    )
+    Some([row(from)?, row(to)?, column_of(from)?, column_of(to)?])
+}
+
+/// Of cells that were merged, only the first one is shown.
+fn hide_merged(sheet: &mut Sheet, numbers: &[usize], merged: &[[usize; 4]]) {
+    if merged.is_empty() {
+        return;
+    }
+    for (row, number) in sheet.rows.iter_mut().zip(numbers) {
+        let here = merged
+            .iter()
+            .filter(|[top, bottom, ..]| (top..=bottom).contains(&number));
+        for [top, _, left, right] in here {
+            for cell in row
+                .iter_mut()
+                .filter(|cell| (left..=right).contains(&&cell.column))
+            {
+                if (number, cell.column) != (top, *left) {
+                    let shown = std::mem::take(&mut cell.shown);
+                    cell.hidden.push_str(&shown);
+                }
+            }
+        }
+    }
+}
+
+/// A number as Excel writes it, if that says more than the number does.
+fn written(number: &str, form: Form, is_from_1904: bool) -> Option<String> {
+    let value: f64 = number.parse().ok()?;
+    match form {
+        // All digits, as a cell that is wide enough has them.
+        Form::Plain if number.contains(['e', 'E']) && value.abs() < 1e16 => {
+            Some(format!("{value}"))
+        }
+        Form::Plain => None,
+        Form::Percent => {
+            let percent = (value * 1e8).round() / 1e6;
+            Some(format!("{percent}%"))
+        }
+        Form::Time => {
+            let minutes = (value.fract().abs() * 1440.0).round() as i64;
+            let days = value.trunc() as i64;
+            Some(format!("{}:{:02}", days * 24 + minutes / 60, minutes % 60))
+        }
+        Form::Date => {
+            let days = value + if is_from_1904 { 1462.0 } else { 0.0 };
+            if !(1.0..2_958_466.0).contains(&days) {
+                return None;
+            }
+            // Excel believes that 1900 was a leap year.
+            let from = if days < 60.0 {
+                (1899, 12, 31)
+            } else {
+                (1899, 12, 30)
+            };
+            let start = NaiveDate::from_ymd_opt(from.0, from.1, from.2)?.and_hms_opt(0, 0, 0)?;
+            let at = start + Duration::seconds((days * 86_400.0).round() as i64);
+            let has_time = days.fract() > 1e-6;
+            Some(
+                at.format(if has_time {
+                    "%Y-%m-%d %H:%M"
+                } else {
+                    "%Y-%m-%d"
+                })
+                .to_string(),
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -459,18 +618,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn places_and_dates_of_cells() {
+    fn numbers_are_written_as_excel_does() {
         assert_eq!(column_of("A1"), Some(0));
         assert_eq!(column_of("BC12"), Some(54));
         assert_eq!(column_of("7"), None);
-        assert_eq!(date("46382").as_deref(), Some("2026-12-26"));
-        assert_eq!(date("46382.75").as_deref(), Some("2026-12-26 18:00"));
-        assert_eq!(date("-3"), None);
-        assert!(is_date_format("dd/mm/yyyy") && is_date_format("[$-C09]d mmmm yyyy;@"));
-        assert!(
-            !is_date_format("0.00")
-                && !is_date_format("#,##0 \"days\"")
-                && !is_date_format("[Red]0")
+        assert_eq!(range_of("B2:D15"), Some([2, 15, 1, 3]));
+        for (number, code, wanted) in [
+            ("46382", "dd/mm/yyyy", Some("2026-12-26")),
+            (
+                "46382.75",
+                "[$-C09]d mmmm yyyy h:mm;@",
+                Some("2026-12-26 18:00"),
+            ),
+            ("-3", "d/m", None),
+            ("0.75", "h:mm", Some("18:00")),
+            ("0.15", "0%", Some("15%")),
+            ("0.0725", "0.00%", Some("7.25%")),
+            ("12", "#,##0 \"days\"", None),
+            ("12", "[Red]0.00", None),
+        ] {
+            assert_eq!(
+                written(number, form_of(code), false).as_deref(),
+                wanted,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            written("44920", Form::Date, true).as_deref(),
+            Some("2026-12-26")
         );
+        for (code, wanted) in [
+            (";;;", true),
+            ("\"\";\"\"", true),
+            ("0;;", false),
+            ("General", false),
+            ("@", false),
+        ] {
+            assert_eq!(shows_nothing(code), wanted, "{code}");
+        }
     }
 }
