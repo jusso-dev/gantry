@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Accounts can be changed on the Users page:** name, email, clearance, roles, password, and whether they are active. The second factor of somebody who lost their device can be reset there too. Before, the page could only create and delete accounts, and making somebody an approver or auditor took the API.
 - **Syslog over TLS and Splunk sinks can be added on the status page.** Before, that took the API or environment variables. TLS is the default, and the form says that UDP and TCP are not encrypted. Deleting a sink asks first.
 - **Windows shortcuts are analysed** (`SCR-6`). Gantry shows what a `.lnk` file runs, and flags those that start a command, hide part of it, carry a program behind their end, or lead to a network share. The same goes for `.url`, `.library-ms`, `.scf`, `desktop.ini`, `.rdp`, and similar small files, some of which give a password hash away as soon as somebody opens the folder.
 - **ISO disk images and OneNote notebooks are unpacked**, and the files in them are scanned. Windows does not warn about files that come out of either, so malware is often sent in them.
@@ -88,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- Dialogs keep the keyboard inside while they are open and return it to where it was, and screen readers say what they are about.
+- The Users page shows "Never" for somebody who has never signed in, instead of when the account was made.
 - Approvers and auditors can see the status and the signed receipt of transfers that others submitted.
 - **Events that could not be delivered to a SIEM waited until an administrator sent them again through the API.** Gantry now does this itself once the receiver is back. Events that are still queued when Gantry stops are kept, and one sink that is down can no longer push out the events of the others.
 - **A sink did not say that it withholds events** because their marking may not leave Gantry, so it seemed to work while nothing arrived. The status page and `/metrics` now count them, and those that wait to be delivered.

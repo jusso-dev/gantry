@@ -178,7 +178,7 @@ Open your browser to Gantry (`https://<your-host>` or `http://127.0.0.1:8080`) a
 ## Step 2: Users, RBAC Roles & Authentication
 
 Gantry splits identity administration across three screens:
-- **System → Users** (`/admin/users`) — Create, inspect, and delete local operator accounts.
+- **System → Users** (`/admin/users`) — Create, change, deactivate, and delete accounts.
 - **Sanitize & transfer → Transfers → Folders & identity** (`/transfers`) — Configure TOTP MFA, watched folders, and single sign-on.
 - **System → Account** (`/account`) — Rotate your own password and create/revoke personal API keys.
 
@@ -186,7 +186,9 @@ Gantry splits identity administration across three screens:
 
 1. Navigate to **System → Users** (`/admin/users`) and click **Create user**.
 2. Fill in **Username**, **Full Name**, **Email**, **Initial Password**, and **Max Classification** (sets the ceiling of submissions, files, and transfers the user can view).
-3. Leave **Grant Administrator privileges** unchecked for regular analysts, submitters, approvers, and auditors.
+3. Under **Roles**, tick **Approver** or **Auditor** for those who need it. Leave **Administrator** unticked for everybody else.
+
+To change an account later, click the pencil on its row. There you can also deactivate it, set a new password, and reset the second factor of somebody who lost their device.
 
 ### 2. Separation of Duties (SoD) & Granular RBAC Roles
 
@@ -202,21 +204,13 @@ Gantry enforces role-based access control and **Separation of Duties** across cr
 
 **SoD Enforcement Rule:** A reviewer can **never** approve, remediate, or reject a quarantined transfer if their username matches either the transfer `submitter` or `sponsor` (case-insensitive) — **even if they are an administrator**. Always maintain at least two distinct accounts (`submitter` vs `approver`) for high-to-low workflows.
 
-**Assigning granular roles (`approver`, `auditor`, `submitter`):**
-The `/admin/users` UI creates standard accounts (roles `submission_create`, `submission_view`, plus `administration` for administrators) and cannot edit existing users (an existing username is rejected with `User '<name>' already exists`). To assign `approver` or `auditor` roles to a local account, call `POST /api/v4/user/{username}` as an admin (or map IdP groups automatically via OIDC `role_mappings` below). Removing a role, removing admin or lowering clearance revokes that user's sessions, API keys and shares:
+**Assigning roles:** tick them in **System → Users**, or map groups of your identity provider with OIDC `role_mappings` (below). Taking away a role or administrator rights, lowering a clearance, deactivating an account, or setting a new password signs the user out everywhere and revokes their API keys and shares. With the API:
 
 ```bash
 curl -fsS -X POST "http://127.0.0.1:8080/api/v4/user/bob" \
   -H "X-User: admin" -H "X-Apikey: $ADMIN_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "name": "Bob Approver",
-    "email": "bob@agency.gov.au",
-    "password": "StrongInitialPassword!2026",
-    "classification": "SECRET",
-    "is_admin": false,
-    "roles": ["approver", "user"]
-  }'
+  -d '{ "classification": "SECRET", "roles": ["approver", "user"] }'
 ```
 
 ### 3. Enforcing TOTP MFA & Recovery Codes
@@ -233,7 +227,7 @@ With `GANTRY_REQUIRE_MFA=true`, a password is not enough for reviewing transfers
 
 People who use single sign-on do not get asked for a Gantry code, so for them the second factor is up to the identity provider. It counts if the provider's token says so (`mfa` in the `amr` claim), or if you tick **This provider always asks for a second factor** in its settings. Tick it only if the provider enforces that for everybody, because Gantry cannot check. Entra ID leaves `amr` out, so it needs the tick.
 
-To reset a user's MFA (for example a lost device), an administrator calls `DELETE /api/v4/user/{username}/mfa`; there is no console control for this. It also signs the user out everywhere and revokes their API keys.
+To reset a user's MFA (for example a lost device), an administrator opens **System → Users**, clicks the pencil on their row, and selects **Reset** next to **Two-factor authentication** (or calls `DELETE /api/v4/user/{username}/mfa`). It also signs the user out everywhere and revokes their API keys.
 
 ### 4. Configuring OIDC PKCE SSO Providers
 

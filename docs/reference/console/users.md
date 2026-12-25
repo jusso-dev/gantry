@@ -4,13 +4,13 @@
 
 ## Purpose and access
 
-The Users page lists local operator accounts and lets an administrator create and delete them. It is the only user-management screen in the console.
+The Users page lists local operator accounts and lets an administrator create, change, and delete them. It is the only user-management screen in the console.
 
 - The route is wrapped in `AdminRoute` (`frontend/src/App.tsx:31-70`). A signed-in user whose `is_admin` is false who opens `/admin/users` sees an **Access restricted** panel instead of the page (see [States](#states)).
 - The **Users** nav item (under **System**) and the **Users & roles** entry in the account menu are shown only to administrators (`frontend/src/components/Layout.tsx:84`, `:379-388`).
 - Every API call on this page requires an administrator on the server: `GET /api/v4/user/list` and `DELETE /api/v4/user/{username}` use `AdminUser`; `POST /api/v4/user/{username}` lets only an effective administrator create accounts or change another user (`crates/gantry-server/src/routes/user.rs:37-46`, `:120-134`, `:451-473`). An API key also needs the `E` or `C` ACL.
 
-What the page does **not** do: edit an existing user, change another user's password, disable or re-enable a user, assign roles beyond the defaults, set groups, or reset MFA. The API supports all of these (see [Tasks without UI controls](#tasks-without-ui-controls)).
+What the page does not do: set clearances with caveats or groups, and set the groups of a user. Use the API for those (see [Tasks without UI controls](#tasks-without-ui-controls)).
 
 ## Layout
 
@@ -30,14 +30,18 @@ Rows are in username order (`ORDER BY username ASC`, `crates/gantry-store/src/da
 | **Username** | Login name. |
 | **Name & email** | Display name; email underneath, or `—`. |
 | **Clearance** | Classification badge showing the user's maximum classification (for example `TLP:AMBER`). Colour follows the TLP level. |
-| **Roles** | An **admin** badge (shield icon) when `is_admin` is true, followed by each entry in `roles` except `administration` and `admin` (for example `submission_create`, `submission_view`, `approver`). |
-| **Status** | `Active` (green) or `Disabled` (red). |
-| **Last login** | Relative time of the last login. If the user has never signed in, the account creation time is shown instead, with no indication that it is a creation time (`UsersPage.tsx:217`). |
-| **Actions** | Delete (bin icon, tooltip `Delete user`, aria-label `Delete {username}`). Disabled on your own row. |
+| **Roles** | An **admin** badge (shield icon) for administrators, and `approver` and `auditor`. `Analyst` if they have none of these. The tooltip lists every role that is stored. |
+| **Status** | `Active` (green) or `Disabled` (red), and below it how they sign in: `Two-factor on`, `Password only`, or `Single sign-on`. |
+| **Last login** | Relative time of the last login, or `Never`. |
+| **Actions** | Edit (pencil, aria-label `Edit {username}`) and Delete (bin icon, aria-label `Delete {username}`; disabled on your own row). |
 
 ### Create Operator Account dialog
 
 Title **Create Operator Account**. Footer: **Cancel** and **Create user** (`Creating…` while saving). Closing the dialog by **Cancel**, X, backdrop or Escape clears every field.
+
+### Edit dialog
+
+Title **Edit {username}**. Footer: **Cancel** and **Save**. For your own account it only has the name and email, so that nobody takes away their own access by accident.
 
 ### Delete Operator Account confirmation
 
@@ -63,11 +67,26 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 | **Initial Password** | Password | Empty | Required: toast `Username and password are required.` Server: max 1024 bytes. When the server runs with `GANTRY_ISM_PASSWORD_POLICY=true`, passwords must be at least 14 characters, or at least 10 characters with 3 of 4 character classes; errors: `ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)` or `ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)`. Without that setting there is no minimum length. | `password` (hashed with Argon2id on the server) |
 | **Ask for a new password at first sign-in** | Checkbox | Checked | — | `must_change_password`. The account can do nothing but choose a new password until it has. |
 | **Max Classification** | Select | The deployment's markings, lowest first. Default is the unrestricted one. | Server normalises the value against the active classification preset; invalid values return the markings error as a 400. Caveats and groups cannot be chosen here; set those through the API. | `classification` — the user's clearance ceiling; items above it are hidden or refused. |
-| **Grant Administrator privileges** | Checkbox | Unchecked | — | `is_admin`. Also sets `roles` to `["administration", "submission_create", "submission_view"]` when checked, `["submission_create", "submission_view"]` when not (`UsersPage.tsx`). |
+| **Administrator** | Checkbox | Unchecked | — | `is_admin`, and the label `administration` in `roles`. |
+| **Approver**, **Auditor** | Checkboxes | Unchecked | — | `approver` and `auditor` in `roles`. |
 | **Cancel** | Button | — | — | Closes and clears the dialog. |
 | **Create user** | Button | Disabled while saving | Failure: toast with server message or `Failed to create user`; dialog stays open. | `POST /api/v4/user/{username}/` with `{ username, name, email, password, classification, is_admin, is_active: true, roles, create_only: true }`. Success toast `Created user {username}`; dialog closes; table reloads. Audit action `user.create`. |
 
 > **Existing usernames are rejected.** The page sends `create_only: true`, so the server refuses to overwrite an existing account and returns 409 `User '{username}' already exists`; the toast shows that message and the dialog stays open. The insert is atomic, so two simultaneous creates of the same name cannot overwrite each other either.
+
+### Edit dialog fields
+
+| Control | Values / default | Effect |
+| --- | --- | --- |
+| **Full Name**, **Email**, **Max Classification**, **Administrator**, **Approver**, **Auditor** | What the account has now | As in the create dialog. Roles that the dialog does not show are kept. A clearance with caveats or groups is offered as it is. |
+| **New Password (optional)** | Empty: they keep their password | `password`. Not shown for people who use single sign-on. |
+| **Ask for a new password at the next sign-in** | Checked; appears with a new password | `must_change_password` |
+| **Two-factor authentication** | `on` or `not set up` | **Reset** asks first, then calls `DELETE /api/v4/user/{username}/mfa`: for somebody who lost their device. It signs them out everywhere and deletes their API keys. |
+| **Account is active** | What it is now | `is_active`. Somebody whose account is not active cannot sign in; the server answers `Invalid username or password` and does not say why. |
+
+If a change takes access away or sets a password, the dialog says that saving signs the user out everywhere, deletes their API keys, revokes their share links, and turns off their workflows. The last active administrator cannot be demoted or deactivated: `This is the only active administrator; promote another user first`.
+
+For people who use single sign-on, the group mappings of the provider, if there are any, set roles and clearance again at each sign-in.
 
 ### Delete confirmation
 
@@ -85,9 +104,9 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 3. Enter a new **Username**, **Full Name** and **Email**.
 4. Enter **Initial Password**. Give it to the user through a secure channel; they can change it on the **Account** page.
 5. Choose **Max Classification**.
-6. Leave **Grant Administrator privileges** unchecked.
+6. Tick **Approver** or **Auditor** if they need it.
 7. Select **Create user**.
-   - Success: toast `Created user {username}`; the new row shows `Active`, the clearance badge, roles `submission_create` and `submission_view`, and **Last login** showing the creation time.
+   - Success: toast `Created user {username}`; the new row shows `Active`, the clearance badge, and `Never` as the last login.
    - Failure (missing fields): toast `Username and password are required.`
    - Failure (password policy): toast with the ISM-0421 message.
    - Failure (deleted username): toast `Username '{name}' was previously deleted and cannot be reused`.
@@ -95,8 +114,14 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 
 ### Create an administrator account
 
-1. Follow the steps above, but tick **Grant Administrator privileges** before selecting **Create user**.
-   - Success: the row shows the **admin** badge and roles `submission_create` and `submission_view` (`administration` is hidden behind the badge).
+1. Follow the steps above, but tick **Administrator** before selecting **Create user**.
+   - Success: the row shows the **admin** badge.
+
+### Make somebody an approver, or close an account
+
+1. Select the pencil on the user's row.
+2. Tick **Approver**, or untick **Account is active**.
+3. Select **Save**. Toast: `Saved {username}`.
 
 ### Delete a user
 
@@ -112,11 +137,8 @@ The following must be done through the API as an administrator (session cookie w
 
 | Task | Request | Notes |
 | --- | --- | --- |
-| Edit a user (name, email, clearance, roles, groups, settings) | `POST /api/v4/user/{username}` with only the fields to change, for example `{"classification": "TLP:GREEN", "roles": ["user", "approver"]}` | Omitted fields are left unchanged. Removing a role, removing admin or lowering clearance revokes the user's sessions, API keys and shares, and disables their workflows. |
-| Change another user's password | `POST /api/v4/user/{username}` with `{"password": "…"}` | An administrator need not send `current_password` for another user. If `current_password` is supplied it is checked (`Current password is incorrect`). Revokes the user's sessions and API keys. ISM-0421 policy applies when enabled. |
-| Disable a user | `POST /api/v4/user/{username}` with `{"is_active": false}` | The user cannot sign in (`Invalid username or password`; the server does not reveal that the account is disabled). Their sessions, API keys and shares are revoked and their workflows disabled. |
-| Re-enable a user | `POST /api/v4/user/{username}` with `{"is_active": true}` | Revoked API keys and shares are not restored. |
-| Reset a user's MFA | `DELETE /api/v4/user/{username}/mfa` | Removes TOTP enrolment and recovery codes, signs the user out everywhere and revokes their API keys. Response `{"success": true, "mfa_removed": true|false}`. `User '{username}' not found` if absent. Audit action `user.mfa.reset`. Users enrol again from **Transfers → Folders & identity**. |
+| Set a clearance with caveats or groups | `POST /api/v4/user/{username}` with `{"classification": "SECRET//REL AUS, NZ"}` | Only the fields that you send change. |
+| Set the groups of a user | `POST /api/v4/user/{username}` with `{"groups": ["…"]}` | |
 
 Role names checked by the server: `approver` and `auditor` (cross-domain transfer review and audit, `crates/gantry-server/src/routes/transfers.rs:843-853`). Administrator rights come from `is_admin`, which also implies `administration`. `submission_create`, `submission_view` and the other `*_view`/`*_manage` names are stored labels.
 
@@ -137,5 +159,5 @@ Toasts dismiss automatically after 4.5 seconds; at most five are visible.
 - `GET /api/v4/user/{username}` — one user (auth: admin, or the user themself).
 - `POST /api/v4/user/{username}` — create or update (upsert). With `create_only: true` it only creates, returning 409 if the user exists. Creating, or changing another user, requires admin; non-admins may update only their own name, email, password (with `current_password`) and settings.
 - `DELETE /api/v4/user/{username}` — delete; cannot delete yourself (auth: admin).
-- `DELETE /api/v4/user/{username}/mfa` — reset MFA (auth: admin; no UI).
+- `DELETE /api/v4/user/{username}/mfa` — reset MFA (auth: admin).
 - `GET`/`POST /api/v4/user/settings/{username}` — submission defaults (auth: admin or self; used by the Account page).

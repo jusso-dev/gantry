@@ -74,11 +74,18 @@ pub async fn list_users(
     State(state): State<AppState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<ApiJson<Value>> {
-    let users = state.db().list_users()?;
-    let total = users.len();
+    let db = state.db();
+    let mut items = Vec::new();
+    for user in db.list_users()? {
+        let mut item = serde_json::to_value(&user)?;
+        let mfa = db.get_user_mfa(&user.username)?;
+        item["mfa_enabled"] = json!(mfa.is_some_and(|m| m.enabled));
+        item["single_sign_on"] = json!(db.has_oidc_identity(&user.username)?);
+        items.push(item);
+    }
     ok(json!({
-        "items": users,
-        "total": total,
+        "total": items.len(),
+        "items": items,
     }))
 }
 

@@ -122,6 +122,10 @@ export interface User {
   groups?: string[];
   created?: string;
   last_login?: string;
+  /** Only in the list of users. */
+  mfa_enabled?: boolean;
+  /** Only in the list of users: whether they sign in through an identity provider. */
+  single_sign_on?: boolean;
 }
 
 export interface SubmissionFile {

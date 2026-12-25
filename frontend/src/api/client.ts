@@ -450,6 +450,10 @@ export const userApi = {
     apiRequest<{ success: boolean }>(`/api/v4/user/${encodeURIComponent(username)}/`, {
       method: 'DELETE',
     }),
+  resetMfa: (username: string) =>
+    apiRequest<{ success: boolean }>(`/api/v4/user/${encodeURIComponent(username)}/mfa/`, {
+      method: 'DELETE',
+    }),
   getSettings: (username: string) =>
     apiRequest<UserSettings>(`/api/v4/user/settings/${encodeURIComponent(username)}/`),
   saveSettings: (username: string, settings: UserSettings) =>

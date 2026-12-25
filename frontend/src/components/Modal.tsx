@@ -1,5 +1,53 @@
-import React, { useEffect, useId } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
+
+const FOCUSABLE =
+  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+
+function focusableIn(dialog: HTMLElement): HTMLElement[] {
+  return [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.checkVisibility());
+}
+
+/**
+ * Keeps keyboard focus in an open dialog, and returns it to where it was afterwards. Put the ref on
+ * the dialog. It starts at the element with `data-first-focus`, else at the first field, else at the
+ * dialog itself, so that a screen reader reads its title.
+ */
+function useDialogFocus(open: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!open || !dialog) return;
+    const before = document.activeElement;
+    const first =
+      dialog.querySelector<HTMLElement>('[data-first-focus]') ??
+      dialog.querySelector<HTMLElement>(
+        'input:not(:disabled), select:not(:disabled), textarea:not(:disabled)'
+      ) ??
+      dialog;
+    first.focus({ preventScroll: true });
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const items = focusableIn(dialog);
+      const current = document.activeElement;
+      const [start, end] = [items[0], items[items.length - 1]];
+      const isOutside = !dialog.contains(current) || current === dialog;
+      if (items.length === 0) {
+        e.preventDefault();
+      } else if (e.shiftKey ? current === start || isOutside : current === end || !dialog.contains(current)) {
+        e.preventDefault();
+        (e.shiftKey ? end : start).focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
+    };
+  }, [open]);
+  return ref;
+}
 
 function useDialogEffects(open: boolean, onClose: () => void) {
   useEffect(() => {
@@ -36,6 +84,7 @@ export function Modal({
 }) {
   const titleId = useId();
   useDialogEffects(open, onClose);
+  const dialogRef = useDialogFocus(open);
 
   if (!open) return null;
 
@@ -48,10 +97,12 @@ export function Modal({
         aria-hidden="true"
       />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`relative z-10 w-full ${maxWidth} rounded-[var(--radius-md)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] flex flex-col max-h-[88vh]`}
+        className={`relative z-10 outline-none w-full ${maxWidth} rounded-[var(--radius-md)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] flex flex-col max-h-[88vh]`}
       >
         <div className="flex items-start justify-between gap-4 px-5 py-3.5 border-b border-[var(--color-rule)]">
           <div className="min-w-0">
@@ -114,6 +165,7 @@ export function ConfirmModal({
           <button
             type="button"
             disabled={busy}
+            data-first-focus
             onClick={onClose}
             className="g-btn-secondary"
           >
@@ -165,6 +217,7 @@ export function SlideOver({
 }) {
   const titleId = useId();
   useDialogEffects(open, onClose);
+  const dialogRef = useDialogFocus(open);
 
   if (!open) return null;
 
@@ -177,10 +230,12 @@ export function SlideOver({
         aria-hidden="true"
       />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`relative z-10 w-full ${widthClass} h-full bg-[var(--color-paper-2)] border-l border-[var(--color-rule-strong)] flex flex-col`}
+        className={`relative z-10 outline-none w-full ${widthClass} h-full bg-[var(--color-paper-2)] border-l border-[var(--color-rule-strong)] flex flex-col`}
       >
         <div className="flex items-start justify-between gap-3 px-5 py-3.5 border-b border-[var(--color-rule)] bg-[var(--color-paper)]">
           <div className="min-w-0 flex-1">

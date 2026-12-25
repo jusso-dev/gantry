@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Pencil, Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
 import { userApi } from '../api/client';
 import type { User } from '../api/types';
-import { classificationChoices } from '../lib/classification';
 import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
-import { ConfirmModal, Modal } from '../components/Modal';
+import { AccountDialog } from '../components/AccountDialog';
+import { ConfirmModal } from '../components/Modal';
 
-// Role names the backend understands (see gantry-models ROLE_* constants and the seeded admin).
-const ADMIN_ROLE = 'administration';
-const BASE_USER_ROLES = ['submission_create', 'submission_view'];
+/** The other roles are labels that nothing checks. */
+const ROLES_WITH_RIGHTS = ['approver', 'auditor'];
+
+const hasRole = (user: User, role: string) =>
+  (user.roles ?? []).some((r) => r.trim().toLowerCase() === role);
 
 export function UsersPage() {
   const { user: currentUser } = useAuth();
@@ -20,43 +22,10 @@ export function UsersPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const { options: classificationOptions, unrestricted: defaultClassification } = useMemo(
-    () => classificationChoices(currentUser?.classification_definition),
-    [currentUser?.classification_definition],
-  );
-
-  // Create user modal
-  const [modalOpen, setModalOpen] = useState(false);
-  const [username, setUsername] = useState('');
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [mustChange, setMustChange] = useState(true);
-  const [classification, setClassification] = useState<string>(defaultClassification);
-  const [isAdmin, setIsAdmin] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // The account being edited, or `null` for a new one.
+  const [editing, setEditing] = useState<{ account: User | null } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-
-  const resetCreateForm = useCallback(() => {
-    setUsername('');
-    setName('');
-    setEmail('');
-    setPassword('');
-    setMustChange(true);
-    setClassification(defaultClassification);
-    setIsAdmin(false);
-  }, [defaultClassification]);
-
-  const openCreateModal = () => {
-    resetCreateForm();
-    setModalOpen(true);
-  };
-
-  const closeCreateModal = () => {
-    setModalOpen(false);
-    resetCreateForm();
-  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -73,36 +42,6 @@ export function UsersPage() {
   useEffect(() => {
     void load();
   }, [load]);
-
-  const handleCreate = async () => {
-    if (!username.trim() || !password) {
-      toast.error('Username and password are required.');
-      return;
-    }
-    setSaving(true);
-    try {
-      await userApi.save(username.trim(), {
-        username: username.trim(),
-        name: name.trim() || username.trim(),
-        email: email.trim(),
-        password,
-        classification,
-        is_admin: isAdmin,
-        is_active: true,
-        roles: isAdmin ? [ADMIN_ROLE, ...BASE_USER_ROLES] : [...BASE_USER_ROLES],
-        // Never overwrite an existing account from the create form; the server returns 409.
-        create_only: true,
-        must_change_password: mustChange,
-      });
-      toast.success(`Created user ${username.trim()}`);
-      closeCreateModal();
-      void load();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to create user');
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const requestDelete = (uname: string) => {
     if (uname === currentUser?.username) {
@@ -149,7 +88,7 @@ export function UsersPage() {
           </button>
           <button
             type="button"
-            onClick={openCreateModal}
+            onClick={() => setEditing({ account: null })}
             className="g-btn-primary"
           >
             <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -186,23 +125,24 @@ export function UsersPage() {
                     <ClassificationBadge classification={u.classification} size="xs" />
                   </td>
                   <td className="px-4 py-2.5 align-middle">
-                    <div className="flex flex-wrap gap-1">
+                    <div className="flex flex-wrap gap-1" title={(u.roles ?? []).join(', ')}>
                       {u.is_admin && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)] text-[10px] font-semibold">
                           <Shield className="w-2.5 h-2.5" strokeWidth={1.75} />
                           admin
                         </span>
                       )}
-                      {(u.roles ?? [])
-                        .filter((r) => r !== ADMIN_ROLE && r !== 'admin')
-                        .map((r) => (
-                          <span
-                            key={r}
-                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
-                          >
-                            {r}
-                          </span>
-                        ))}
+                      {ROLES_WITH_RIGHTS.filter((role) => hasRole(u, role)).map((role) => (
+                        <span
+                          key={role}
+                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
+                        >
+                          {role}
+                        </span>
+                      ))}
+                      {!u.is_admin && !ROLES_WITH_RIGHTS.some((role) => hasRole(u, role)) && (
+                        <span className="text-[var(--color-muted)]">Analyst</span>
+                      )}
                     </div>
                   </td>
                   <td className="px-4 py-2.5 align-middle whitespace-nowrap">
@@ -220,11 +160,27 @@ export function UsersPage() {
                       />
                       {u.is_active ? 'Active' : 'Disabled'}
                     </span>
+                    <div className="mt-0.5 text-[10px] text-[var(--color-muted)]">
+                      {u.single_sign_on
+                        ? 'Single sign-on'
+                        : u.mfa_enabled
+                          ? 'Two-factor on'
+                          : 'Password only'}
+                    </div>
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
-                    {formatRelativeTime(u.last_login || u.created)}
+                    {u.last_login ? formatRelativeTime(u.last_login) : 'Never'}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => setEditing({ account: u })}
+                      className="g-btn-ghost h-7! w-7! p-0!"
+                      title="Edit user"
+                      aria-label={`Edit ${u.username}`}
+                    >
+                      <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    </button>
                     <button
                       type="button"
                       disabled={u.username === currentUser?.username}
@@ -250,110 +206,14 @@ export function UsersPage() {
         </div>
       </div>
 
-      <Modal
-        open={modalOpen}
-        onClose={closeCreateModal}
-        title="Create Operator Account"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={closeCreateModal}
-              className="g-btn-secondary"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleCreate()}
-              className="g-btn-primary"
-            >
-              {saving ? 'Creating…' : 'Create user'}
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-3.5 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">Username</label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="jdoe"
-                className="g-input"
-              />
-            </div>
-            <div>
-              <label className="block font-medium text-[var(--color-ink-2)] mb-1">Full Name</label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Jane Doe"
-                className="g-input"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">Email</label>
-            <input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="analyst@example.org"
-              className="g-input"
-            />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Initial Password
-            </label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="g-input"
-            />
-          </div>
-          <div>
-            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
-              Max Classification
-            </label>
-            <select
-              value={classification}
-              onChange={(e) => setClassification(e.target.value)}
-              className="g-input"
-            >
-              {classificationOptions.map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
-          </div>
-          <label className="inline-flex items-center gap-2 cursor-pointer pt-1 text-[var(--color-ink-2)]">
-            <input
-              type="checkbox"
-              checked={isAdmin}
-              onChange={(e) => setIsAdmin(e.target.checked)}
-              className="accent-[var(--color-accent)] cursor-pointer"
-            />
-            <span>Grant Administrator privileges</span>
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer text-[var(--color-ink-2)]">
-            <input
-              type="checkbox"
-              checked={mustChange}
-              onChange={(e) => setMustChange(e.target.checked)}
-              className="accent-[var(--color-accent)] cursor-pointer"
-            />
-            <span>Ask for a new password at first sign-in</span>
-          </label>
-        </div>
-      </Modal>
+      {editing && (
+        <AccountDialog
+          key={editing.account?.username ?? ''}
+          account={editing.account}
+          onClose={() => setEditing(null)}
+          onSaved={() => void load()}
+        />
+      )}
 
       <ConfirmModal
         open={deleteTarget !== null}

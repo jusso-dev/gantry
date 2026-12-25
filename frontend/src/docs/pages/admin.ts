@@ -100,7 +100,7 @@ docker exec gantry /usr/local/bin/gantry --healthcheck`,
         steps: [
           {
             title: 'Create operator accounts (System → Users)',
-            body: 'Set each user’s username, display name, email, password and maximum classification clearance, and tick `Grant Administrator privileges` only for administrators. The page assigns `submission_create` and `submission_view` (plus `administration` for administrators); the `approver` and `auditor` roles used by cross-domain transfers must be added through the API (`POST /api/v4/user/{username}` with `roles`). Keep submitters and approvers separate.',
+            body: 'Set each user’s username, display name, email, password and maximum classification clearance, and tick the roles they need: `Approver` and `Auditor` for transfers, `Administrator` only for administrators. Keep submitters and approvers separate. The pencil on a row changes an account later.',
             actionLabel: 'Open Users',
             actionTo: '/admin/users',
           },

@@ -728,7 +728,7 @@ The password hash is never serialised.
 #### `GET /api/v4/user/list`
 **Auth:** `AdminUser`.
 **Purpose:** List all users.
-**Response:** `{ items: User[], total }`, sorted by username ascending.
+**Response:** `{ items: User[], total }`, sorted by username ascending. Each item also has `mfa_enabled` and `single_sign_on`.
 **Errors:** Standard `AdminUser` errors. 408 after 15 s.
 
 #### `GET /api/v4/user/{username}`

@@ -1538,7 +1538,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Users',
     summary:
-      'List, create and delete local operator accounts, set their clearance and administrator rights, and the API calls for tasks the page does not cover (editing, disabling, password and MFA resets).',
+      'List, create, change, deactivate and delete accounts, and set their clearance and roles.',
     primaryAction: { label: 'Open Users', to: '/admin/users' },
     sections: [
       {
@@ -1546,7 +1546,7 @@ export const PAGES: DocPage[] = [
         heading: 'Purpose and access',
         paragraphs: [
           'Users is the only user-management screen in the console. It is for administrators only: the Users item (under System) and Users & roles in the user menu are shown only to administrators, and the route shows an Access restricted panel to anyone else. Every API call on the page also requires an administrator on the server; an API key needs the `E` or `C` ACL.',
-          'The page does not edit an existing user, change another user’s password, disable or re-enable a user, assign roles beyond the defaults, set groups, or reset MFA. The API supports all of these; see Tasks without console controls below.',
+          'The page does not set clearances with caveats or groups, or the groups of a user. Use the API for those.',
         ],
       },
       {
@@ -1564,20 +1564,20 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Roles',
-                'An admin badge (shield icon) when the user is an administrator, then each other role except `administration` (for example `submission_create`, `submission_view`, `approver`).',
+                'An admin badge (shield icon) for administrators, and `approver` and `auditor`. `Analyst` if they have none of these. The tooltip lists every role that is stored.',
               ],
             },
-            { cells: ['Status', '`Active` (green) or `Disabled` (red).'] },
+            { cells: ['Status', '`Active` (green) or `Disabled` (red), and how they sign in: `Two-factor on`, `Password only` or `Single sign-on`.'] },
             {
               cells: [
                 'Last login',
-                'Relative time of the last sign-in. For a user who has never signed in it shows the account creation time, with no indication that it is a creation time.',
+                'Relative time of the last sign-in, or `Never`.',
               ],
             },
             {
               cells: [
                 'Actions',
-                'Delete (bin icon, tooltip "Delete user"). Disabled on your own row.',
+                'Edit (pencil) and Delete (bin icon; disabled on your own row).',
               ],
             },
           ],
@@ -1621,13 +1621,9 @@ export const PAGES: DocPage[] = [
                 'The user’s clearance ceiling; items above it are hidden or refused. Caveats and groups cannot be chosen here.',
               ],
             },
-            {
-              cells: [
-                'Grant Administrator privileges',
-                'Unchecked',
-                'Sets administrator rights. Roles become `administration`, `submission_create`, `submission_view` when checked, or `submission_create`, `submission_view` when not.',
-              ],
-            },
+            { cells: ['Administrator', 'Unchecked', 'Can change every setting and account, and review transfers.'] },
+            { cells: ['Approver', 'Unchecked', 'Approves or rejects transfers that somebody else submitted.'] },
+            { cells: ['Auditor', 'Unchecked', 'Sees all transfers and, with the highest clearance, the audit log. Cannot approve.'] },
             {
               cells: [
                 'Ask for a new password at first sign-in',
@@ -1648,6 +1644,23 @@ export const PAGES: DocPage[] = [
           tone: 'info',
           title: 'Existing usernames are rejected',
           body: 'Create user sends `create_only: true`, so the server never overwrites an existing account. If the username is taken, the toast shows `User \'{username}\' already exists` (HTTP 409), the dialog stays open and nothing changes.',
+        },
+      },
+      {
+        id: 'edit-dialog',
+        heading: 'Edit dialog',
+        paragraphs: [
+          'Click the pencil on a row. The dialog has the fields of the create dialog, and those below. For your own account it only has the name and email, so that nobody takes away their own access by accident.',
+          'If a change takes access away or sets a password, the dialog says that saving signs the user out everywhere, deletes their API keys, revokes their share links and turns off their workflows. The last active administrator cannot be demoted or deactivated.',
+          'For people who use single sign-on, the group mappings of the provider, if there are any, set roles and clearance again at each sign-in.',
+        ],
+        table: {
+          headers: ['Field', 'Values / default', 'Effect'],
+          rows: [
+            { cells: ['New Password (optional)', 'Empty', 'They keep their password if this is empty. Not shown for people who use single sign-on.'] },
+            { cells: ['Two-factor authentication', '`on` or `not set up`', 'Reset is for somebody who lost their device. It asks first, signs them out everywhere and deletes their API keys.'] },
+            { cells: ['Account is active', 'What it is now', 'Somebody whose account is not active cannot sign in. Their files and history stay.'] },
+          ],
         },
       },
       {
@@ -1704,11 +1717,11 @@ export const PAGES: DocPage[] = [
           { title: 'Choose Max Classification', body: 'Set the highest marking the user may see.' },
           {
             title: 'Decide on administrator rights',
-            body: 'Leave Grant Administrator privileges unchecked for an analyst, or tick it for an administrator.',
+            body: 'Tick Approver or Auditor for somebody who works with transfers, or Administrator. An analyst needs none of them.',
           },
           {
             title: 'Click Create user',
-            body: 'Success: toast `Created user {username}`; the row shows `Active`, the clearance badge, its roles, and the creation time under Last login. Failure: "Username and password are required.", an ISM-0421 password policy message, `User \'{name}\' already exists`, or `Username \'{name}\' was previously deleted and cannot be reused`.',
+            body: 'Success: toast `Created user {username}`; the row shows `Active`, the clearance badge, its roles, and `Never` under Last login. Failure: "Username and password are required.", an ISM-0421 password policy message, `User \'{name}\' already exists`, or `Username \'{name}\' was previously deleted and cannot be reused`.',
           },
         ],
       },
@@ -1734,39 +1747,12 @@ export const PAGES: DocPage[] = [
           rows: [
             {
               cells: [
-                'Edit a user (name, email, clearance, roles, groups, settings)',
-                '`POST /api/v4/user/{username}` with only the fields to change, for example `{"classification": "TLP:GREEN", "roles": ["user", "approver"]}`',
-                'Omitted fields are unchanged. Removing a role, removing administrator rights or lowering clearance revokes the user’s sessions, API keys and shares, and disables their workflows.',
+                'Set a clearance with caveats or groups',
+                '`POST /api/v4/user/{username}` with `{"classification": "SECRET//REL AUS, NZ"}`',
+                'Only the fields that you send change.',
               ],
             },
-            {
-              cells: [
-                'Change another user’s password',
-                '`POST /api/v4/user/{username}` with `{"password": "…"}`',
-                'No `current_password` needed for another user (if supplied, it is checked). Revokes their sessions and API keys. ISM-0421 policy applies when enabled.',
-              ],
-            },
-            {
-              cells: [
-                'Disable a user',
-                '`POST /api/v4/user/{username}` with `{"is_active": false}`',
-                'The user gets `Invalid username or password` at sign-in. Sessions, API keys and shares are revoked; workflows are disabled.',
-              ],
-            },
-            {
-              cells: [
-                'Re-enable a user',
-                '`POST /api/v4/user/{username}` with `{"is_active": true}`',
-                'Revoked API keys and shares are not restored.',
-              ],
-            },
-            {
-              cells: [
-                'Reset a user’s MFA',
-                '`DELETE /api/v4/user/{username}/mfa`',
-                'Removes TOTP and recovery codes, signs the user out everywhere and revokes their API keys (audit `user.mfa.reset`). The user enrols again from Transfers → Folders & identity.',
-              ],
-            },
+            { cells: ['Set the groups of a user', '`POST /api/v4/user/{username}` with `{"groups": ["…"]}`', '—'] },
           ],
         },
         callout: {
