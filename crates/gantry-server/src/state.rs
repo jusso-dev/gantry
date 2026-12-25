@@ -262,6 +262,18 @@ impl AppState {
         true
     }
 
+    /// Do not count one attempt after all, because it was not a guess. What failed before still counts.
+    pub fn give_back_login_attempt(&self, key: &str) {
+        let hashed = hash_rate_key(key);
+        let mut map = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&hashed) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+
     pub fn clear_login_failures(&self, key: &str) {
         let hashed = hash_rate_key(key);
         self.login_failures

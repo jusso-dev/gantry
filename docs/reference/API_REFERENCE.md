@@ -619,7 +619,8 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/user/whoami"
 
 | Key | Limit per 5 minutes | Reset |
 |---|---|---|
-| `login_ip:<ip>` | 60 attempts | window expiry only |
+| `login_all:<ip>` | 1,000 attempts | window expiry only |
+| `login_ip:<ip>` | 60 failed attempts | window expiry only. An attempt with the right password does not count. |
 | `login:<ip>:<lower-cased username>` | 15 attempts | cleared on successful login and when an MFA challenge is issued |
 | `mfa_login:<ip>:<lower-cased username>` | 5 code attempts | cleared on a successful code |
 

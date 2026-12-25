@@ -134,6 +134,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **A busy office is not locked out any more.** Right passwords counted towards the limit of 60 failed sign-ins from one address in five minutes, so the 61st person behind the same address could not sign in.
 - **A broken terminal code no longer takes the rest of a text file with it.** Cleaning deleted everything after one that has no end.
 - **RTF files in other languages are read right.** Cyrillic, Greek, Chinese, and other letters that such a file writes as numbers came out as wrong ones, so a rule or a marking in that language never matched. The same goes for text files in Windows-1252.
 - **The Signatures page counts matches.** The **Hits** column always said 0.

@@ -48,7 +48,7 @@ These appear in the red error box exactly as the server returns them (`crates/ga
 | --- | --- |
 | `Username and password are required` | Blank field (normally caught first by the page). |
 | `Invalid username or password` | Unknown user, wrong password, **or a disabled account** (the server does not reveal which). Also if the account changed while the sign-in was in progress. |
-| `Too many failed login attempts; please wait before retrying` | More than 60 attempts from one IP address, or 15 for one IP address and username, within a 5-minute window. |
+| `Too many failed login attempts; please wait before retrying` | More than 60 failed attempts from one IP address, or 15 for one IP address and username, within a 5-minute window. Also more than 1,000 attempts of any kind from one IP address. |
 | `Authentication service is busy; please retry shortly` | All password-hashing workers are busy (HTTP 429). |
 | `Invalid MFA verification or recovery code` | Wrong, expired or already-used TOTP code, or an unknown or used recovery code. |
 | `Too many failed MFA attempts; please wait before retrying` | More than 5 MFA attempts for one IP address and username within 5 minutes. |

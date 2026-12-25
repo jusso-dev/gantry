@@ -453,7 +453,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Too many failed login attempts; please wait before retrying`',
-                'More than 60 attempts from one IP address, or 15 for one IP address and username, within 5 minutes.',
+                'More than 60 failed attempts from one IP address, or 15 for one IP address and username, within 5 minutes. Also more than 1,000 attempts of any kind from one IP address.',
               ],
             },
             {

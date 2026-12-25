@@ -5063,3 +5063,32 @@ async fn e2e_mde_status_and_mde_indicators_sink_crud_and_metrics() {
         .await;
     assert_eq!(st, StatusCode::OK, "delete mde sink failed: {del}");
 }
+
+#[tokio::test]
+async fn right_passwords_do_not_use_up_the_limit_for_wrong_ones() {
+    let h = TestHarness::new(false);
+    for _ in 0..70 {
+        h.login_admin().await;
+    }
+    let wrong = || {
+        h.json_req(
+            Method::POST,
+            "/api/v4/auth/login/",
+            None,
+            Some(json!({ "user": "admin", "password": "wrong" })),
+        )
+    };
+    // Signing in clears what failed for the account, but not what failed from the address.
+    for n in 0..60 {
+        let (_, _, body) = wrong().await;
+        let message = body["api_error_message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("Invalid username"), "{n}: {message}");
+        if n % 10 == 0 {
+            h.login_admin().await;
+        }
+    }
+    let (status, _, body) = wrong().await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let message = body["api_error_message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("Too many failed"), "{message}");
+}

@@ -257,7 +257,7 @@ export const PAGES: DocPage[] = [
           'With `GANTRY_REQUIRE_MFA=true`, a second factor is needed for reviewing transfers, every change that only administrators may make, and creating API keys for administrators and approvers. With single sign-on, it counts if the provider says so in its token (`amr`) or has `enforces_mfa` on. For an API key, its owner must have two-factor authentication. No code is asked for at the time of the change.',
           '`GANTRY_ISM_PASSWORD_POLICY=true` enforces ISM-0421 passphrase complexity (14 or more characters, or 10 or more with three of the four character classes) when a password is set.',
           'Bootstrap administrator: on a new datastore the server creates `admin`. If `GANTRY_ADMIN_PASSWORD` is set it is used (on a non-loopback bind the value `gantry-admin` is refused). If it is unset on a loopback bind, a random password is written once to `bootstrap-admin-password.txt` in the data directory. If it is unset on any other bind, the server refuses to start.',
-          'Login throttling, per 5-minute window: 60 attempts per IP, 15 per IP and username, and 5 MFA code attempts per IP and username. Throttled logins return `401 Too many failed login attempts; please wait before retrying` (401, not 429).',
+          'Login throttling, per 5-minute window: 60 failed attempts per IP (1,000 with the right ones), 15 per IP and username, and 5 MFA code attempts per IP and username. Throttled logins return `401 Too many failed login attempts; please wait before retrying` (401, not 429).',
         ],
         code: {
           label: 'Authenticate with a session cookie or an API key',

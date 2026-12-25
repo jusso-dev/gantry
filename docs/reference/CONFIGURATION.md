@@ -314,7 +314,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 
 ### `--trusted-proxies` / `GANTRY_TRUSTED_PROXIES`
 
-**Set this if anything sits between your users and Gantry,** such as a load balancer, an ingress controller, or a reverse proxy. Limits on sign-in attempts (60 every 5 minutes) and requests (`--api-rate-limit-rpm`) are counted for each address. Behind a proxy, every request comes from the proxy, so without this setting everybody shares one count, and one person guessing passwords locks out the rest.
+**Set this if anything sits between your users and Gantry,** such as a load balancer, an ingress controller, or a reverse proxy. Limits on failed sign-ins (60 every 5 minutes) and requests (`--api-rate-limit-rpm`) are counted for each address. Behind a proxy, every request comes from the proxy, so without this setting everybody shares one count, and one person guessing passwords locks out the rest.
 
 - Give the addresses that the proxy connects to Gantry from, for example `10.20.0.0/16`. In Kubernetes that is usually the pod network of the ingress controller. To find out, sign in with this unset and look at `client_ip` in the audit log: that is the proxy's address.
 - The header is ignored from every other address, because anyone can send it. For the same reason, a range that covers every address is refused.

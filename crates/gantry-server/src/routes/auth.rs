@@ -145,8 +145,11 @@ pub async fn login(
     // prevent third-party lockout of legitimate account owners and bucket namespace collisions.
     let ip_rate_key = format!("login_ip:{peer_tag}");
     let pair_rate_key = format!("login:{peer_tag}:{norm_user}");
+    // Every attempt costs a password check and may open a session, so there is a limit for right ones too.
+    let all_rate_key = format!("login_all:{peer_tag}");
 
-    if !state.try_consume_login_attempt(&ip_rate_key, 60)
+    if !state.try_consume_login_attempt(&all_rate_key, 1_000)
+        || !state.try_consume_login_attempt(&ip_rate_key, 60)
         || !state.try_consume_login_attempt(&pair_rate_key, 15)
     {
         audit(username, "rate_limited", json!({}));
@@ -208,6 +211,7 @@ pub async fn login(
 
             if supplied_totp.is_none() && supplied_recovery.is_none() {
                 state.clear_login_failures(&pair_rate_key);
+                state.give_back_login_attempt(&ip_rate_key);
                 audit(&user.username, "mfa_challenge", json!({}));
                 let envelope = gantry_models::ApiEnvelope::with_status(
                     StatusCode::UNAUTHORIZED.as_u16(),
@@ -275,7 +279,9 @@ pub async fn login(
         ));
     }
 
+    // An office behind one address signs in many times in the morning. Only failures count for long.
     state.clear_login_failures(&pair_rate_key);
+    state.give_back_login_attempt(&ip_rate_key);
 
     let session = state.db().create_session_with(
         &fresh_user.username,
