@@ -52,7 +52,7 @@ use crate::client_ip::ClientIp;
 use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
-use crate::look_back::{note_contents, note_passage};
+use crate::look_back::{note_contents, note_copy, note_passage};
 use crate::policies;
 use crate::request::{check_size, file_in_json, Json, OtherBody, Query, Upload};
 use crate::response::{ok, save_as, ApiJson};
@@ -1674,6 +1674,15 @@ pub async fn submit_transfer(
     } else {
         None
     };
+    let copy = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+    note_copy(
+        state.db(),
+        clean_sha256.as_deref(),
+        &orig_sha,
+        &final_filename,
+        copy,
+    )
+    .await;
 
     let content_hold_required =
         !content_report.hold_reasons.is_empty() || content_report.block_recommended;
@@ -3211,6 +3220,15 @@ async fn receive_share_upload(
     } else {
         None
     };
+    let copy = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+    note_copy(
+        state.db(),
+        clean_sha256.as_deref(),
+        &orig_sha,
+        &final_filename,
+        copy,
+    )
+    .await;
 
     let now = Utc::now();
     let mut quarantine_id = None;
@@ -4243,6 +4261,15 @@ async fn sweep_connector_locked(
         } else {
             None
         };
+        let copy = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+        note_copy(
+            state.db(),
+            clean_sha256.as_deref(),
+            &orig_sha,
+            &orig_name,
+            copy,
+        )
+        .await;
 
         // X-97e078cfb2: Re-check connector existence & enabled state right before releasing or
         // committing file output in case it was deleted/disabled during scan/Gatekeeper work.
@@ -6718,6 +6745,8 @@ pub async fn ingest_diode_bundle(
     if let Some(ref sha) = clean_sha {
         let out = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
         state.filestore().put(sha, out).await?;
+        let name = &verified.payload_filename;
+        note_copy(state.db(), Some(sha), &received_sha, name, out).await;
     }
     let stored_sha = clean_sha.clone().unwrap_or_else(|| received_sha.clone());
 

@@ -46,7 +46,9 @@ pub use lists::{
     BadlistEntry, ListEntryType, ListFileInfo, ListHashes, ListSource, SafelistEntry,
     SignatureEntry, TagEntry,
 };
-pub use look_back::{ContainedFile, LookBackFinding, LookBackReason, Passage};
+pub use look_back::{
+    ContainedFile, LookBackFinding, LookBackReason, LookBackReview, Passage, Received, Receiver,
+};
 pub use ontology::{
     OntologyFile, OntologyHeuristic, OntologyNetwork, OntologyProcess, OntologyRecord,
     OntologyResults, OntologyService, OntologySubmission,

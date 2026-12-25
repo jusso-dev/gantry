@@ -526,6 +526,10 @@ All of them but `/submit` take one file at a time, and refuse a request that has
 | 176 | POST | `/api/v4/storage/{id}/run` | Admin | Storage scans |
 | 177 | POST | `/api/v4/storage/{id}/stop` | Admin | Storage scans |
 | 178 | GET | `/api/v4/storage/{id}/objects` | User | Storage scans |
+| 179 | GET | `/api/v4/look-back` | Approver, auditor, or admin | Look back |
+| 180 | GET | `/api/v4/look-back/open` | Approver, auditor, or admin | Look back |
+| 181 | POST | `/api/v4/look-back/ask` | Approver, auditor, or admin | Look back |
+| 182 | POST | `/api/v4/look-back/{id}` | Approver, auditor, or admin | Look back |
 
 ---
 
@@ -6400,6 +6404,49 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 
 ---
 
+### Look back
+
+Files that went out and became known as malicious later. [Look back](console/look-back.md) explains what is remembered. Everybody else gets `403 "Only approvers, auditors, and administrators can look back at what went out"`.
+
+#### `GET /api/v4/look-back`
+**Auth:** `AuthUser`; approver, auditor, or administrator.
+**Response:** `{ items: Finding[], open, withheld_open, record }`, open ones first, at most 500.
+- `open`: findings that somebody has to deal with; `withheld_open`: those above the caller's clearance
+- `record`: `{ passages, since, days }`: how many deliveries are on record, since when, and how long each is kept
+
+A `Finding` has
+- `id`, `found_at`, `classification`, `is_closed`
+- `outer_sha256`, `outer_name`: the file that went out; `sha256`, `name`: the malicious file, which is the same one or a file in it
+- `why` in words, and `reason`: `{ kind, reference }`, with `badlist` and the ID of the entry, or `result` and the key of a result
+- `reviews`: `{ at, by, is_closed, note }[]`, latest last
+- `receivers`: `{ name, times, received }[]`, those with the worst first
+- `passages`: the latest 25 deliveries: `{ at, channel, sha256, clean_sha256, name, sender, receiver, classification, transfer_id, received }`. `channel` is `transfer`, `mail`, `web`, or `share`.
+- `times`: how often the file went out; `withheld`: how often above the caller's clearance
+
+`received` is what the receiver has: `as_it_was`, `still_inside` (a changed copy that has the malicious file in it), `unknown` (a changed copy, and it is not known what is in it), or `cleaned`.
+
+#### `GET /api/v4/look-back/open`
+**Auth:** `AuthUser`; approver, auditor, or administrator. **Response:** `{ open, withheld_open }`.
+
+#### `POST /api/v4/look-back/ask`
+**Auth:** `AuthUser`; approver, auditor, or administrator.
+**Purpose:** Whether files with these hashes went out, on their own or in others.
+**Body:** `{ "hashes": string[] }` with SHA-256, SHA-1, or MD5, at most 1,000.
+**Response:** `{ items, asked, not_hashes, record }`. `items` has an entry for each hash that went out, with the files: `{ sha256, outer_name, name, receivers, passages, times, withheld }[]`.
+
+```bash
+curl -sS -X POST "https://gantry.example/api/v4/look-back/ask" \
+  -H "X-API-Key: $GANTRY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"hashes":["44d88612fea8a8f36de82e1278abb02f"]}'
+```
+
+#### `POST /api/v4/look-back/{id}`
+**Auth:** `AuthUser`; approver, auditor, or administrator.
+**Body:** `{ "is_closed": bool, "note": string }`. The note has at most 2,000 characters.
+**Response:** the `Finding` without who got it. **Errors:** `404 "Finding '<id>' not found"`, also above the caller's clearance.
+
+**Audit actions:** `lookback.finding`, `lookback.review`, and `lookback.ask`.
+
 ### Storage scans
 
 Stores in the cloud whose files are scanned where they are. The [guide](../STORAGE_SCANNING.md) has the permissions that Gantry needs, and what the tags are good for. Everybody sees the stores whose highest marking is within their clearance. Settings and runs are for administrators.
@@ -8150,15 +8197,15 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
   - `ApiKeySecret`: header `X-Apikey`
   - `SessionCookie`: cookie `gantry_session`
 - `components.schemas`, 13 entries: `PolicyAction`, `CdrOutcome`, `CdrCatalogueEntry`, `SysPolicyLimits`, `CdrPolicy`, `CdrReportItem`, `ArchiveManifest`, `ArchiveMemberReport`, `CdrAnalysisReport`, `CdrProtectResponse`, `CdrProtectEnvelope`, `IcapStatus`, `McpJsonRpcRequest`
-- `paths`: **101 path keys and 121 operations**, merged from 7 builder functions. There are no duplicate keys.
+- `paths`: **105 path keys and 125 operations**, merged from 7 builder functions. There are no duplicate keys.
   - Paths with `"security": []`: the public share routes, `/auth/sso/providers`, the OIDC authorize and callback routes, `/healthz`, `/readyz`, `/openapi.json` and `/auth/login`.
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 145 `.route(` calls with 145 unique paths and 178 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 149 `.route(` calls with 149 unique paths and 182 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
-- **HTTP-method mismatches on the 101 shared paths:** none. Every method listed in the spec matches the router.
+- **HTTP-method mismatches on the 105 shared paths:** none. Every method listed in the spec matches the router.
 - **Router paths absent from the spec (43), with routes/mod.rs line and methods:**
 
 | # | Line | Method(s) | Path |

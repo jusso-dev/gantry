@@ -166,6 +166,72 @@ pub fn spawn_transfer_notification(
     });
 }
 
+/// News for the people who look after Gantry.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub subject: String,
+    /// Plain text. Its lines are kept.
+    pub text: String,
+    pub classification: String,
+    /// The addresses of those who may see it.
+    pub recipients: Vec<String>,
+}
+
+/// Send mails, and `event` to the operator's webhook, as far as they are set up.
+pub fn spawn_notices(notices: Vec<Notice>, event: serde_json::Value, hmac_secret: Option<String>) {
+    let webhook = settings::text(&["GANTRY_NOTIFY_WEBHOOK_URL"]);
+    let webhook = webhook.filter(|url| validate_callback_url(url).is_ok());
+    let server = notification_mail_server();
+    let from = settings::text(&["GANTRY_NOTIFY_SMTP_FROM"]);
+    let from = from.unwrap_or_else(|| "gantry-notifications@localhost".to_string());
+    tokio::spawn(async move {
+        if let Some(url) = webhook {
+            let sent = deliver_status_callback(&url, hmac_secret.as_deref(), &event).await;
+            if let Err(err) = sent {
+                tracing::warn!(error = %err, "notification webhook delivery failed");
+            }
+        }
+        let server = match server {
+            Some(Ok(server)) => server,
+            Some(Err(err)) => {
+                return tracing::warn!(
+                    error = format!("{err:#}"),
+                    "cannot send notification emails"
+                )
+            }
+            None => return,
+        };
+        for notice in &notices {
+            for to in &notice.recipients {
+                if let Err(err) = send_notice(&server, &from, to, notice).await {
+                    tracing::warn!(to = %to, error = format!("{err:#}"), "notification email delivery failed");
+                }
+            }
+        }
+    });
+}
+
+async fn send_notice(
+    server: &MailServer,
+    from: &str,
+    to: &str,
+    notice: &Notice,
+) -> anyhow::Result<()> {
+    let (from, to) = (mailbox(from)?, mailbox(to)?);
+    let text: String = notice
+        .text
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect();
+    let message = marked_message(from, to, &notice.subject, &text, &notice.classification);
+    let mut client = server.connect().await?;
+    client.sender(from).await?;
+    client.recipient(to).await?;
+    client.message(message.as_bytes()).await?;
+    client.quit().await;
+    Ok(())
+}
+
 /// The mail server from `GANTRY_NOTIFY_SMTP_ADDR`, encrypted with `GANTRY_NOTIFY_SMTP_TLS`.
 fn notification_mail_server() -> Option<anyhow::Result<MailServer>> {
     let address = settings::text(&["GANTRY_NOTIFY_SMTP_ADDR"])?;
@@ -258,7 +324,7 @@ fn header_text(text: &str) -> String {
     words.iter().map(encode).collect::<Vec<_>>().join("\r\n ")
 }
 
-/// The message about a transfer, ready to send: headers, body, and the final dot.
+/// The message about a transfer, ready to send: headers and body.
 fn notification_message(from: &str, to: &str, payload: &TransferNotificationPayload) -> String {
     let line = |raw: &str| sanitize_smtp_single_line(raw);
     let status = line(&payload.status);
@@ -272,22 +338,29 @@ fn notification_message(from: &str, to: &str, payload: &TransferNotificationPayl
         .map(|(i, s)| format!("  {}. {}", i + 1, line(s)))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = format!(
-        "{marking}\n\n\
-         Transfer ID: {id}\n\
+    let text = format!(
+        "Transfer ID: {id}\n\
          File: {file}\n\
          Status: {status}\n\
          Route: {} ({marking}) -> {} ({})\n\
          Submitter: {}\n\
          Summary: {}\n\n\
-         Next / Remediation Steps:\n{steps}\n\n\
-         {marking}",
+         Next / Remediation Steps:\n{steps}",
         line(&payload.source_domain),
         line(&payload.target_domain),
         line(&payload.target_classification),
         line(&payload.submitter),
         line(&payload.summary),
     );
+    let subject = format!("Transfer {status}: {file} ({id})");
+    marked_message(from, to, &subject, &text, &payload.classification)
+}
+
+/// A message with its marking at the top, at the bottom, in the subject, and in a header.
+fn marked_message(from: &str, to: &str, subject: &str, text: &str, classification: &str) -> String {
+    let marking = sanitize_smtp_single_line(classification);
+    let subject = sanitize_smtp_single_line(subject);
+    let body = format!("{marking}\n\n{text}\n\n{marking}");
     let (encoding, body) = if body.is_ascii() && body.lines().all(|l| l.len() < 990) {
         ("7bit", body.replace('\n', "\r\n") + "\r\n")
     } else {
@@ -300,11 +373,9 @@ fn notification_message(from: &str, to: &str, payload: &TransferNotificationPayl
         ("base64", lines)
     };
 
-    let protective = protective_marking(&payload.classification);
+    let protective = protective_marking(classification);
     let shown = protective.as_deref().unwrap_or(&marking);
-    let subject = header_text(&format!(
-        "[Gantry] Transfer {status}: {file} ({id}) [{shown}]"
-    ));
+    let subject = header_text(&format!("[Gantry] {subject} [{shown}]"));
     let marking_header = protective.as_deref().map_or_else(String::new, |sec| {
         format!("X-Protective-Marking: VER=2018.4, NS=gov.au, {sec}, ORIGIN={from}\r\n")
     });

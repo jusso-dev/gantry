@@ -734,6 +734,72 @@ export interface CdrPolicy {
   updated_at?: string;
 }
 
+/** One time that a file went out. */
+export interface Passage {
+  at: string;
+  channel: string;
+  sha256: string;
+  clean_sha256: string | null;
+  name: string;
+  sender: string;
+  receiver: string;
+  classification: string;
+  transfer_id: string | null;
+  /** What the receiver has of the malicious file. */
+  received: 'as_it_was' | 'still_inside' | 'cleaned' | 'unknown';
+}
+
+/** Somebody who got a file, and the worst that they got. */
+export interface Receiver {
+  name: string;
+  times: number;
+  received: Passage['received'];
+}
+
+/** Who got a file, as far as the caller may see that. */
+export interface WhoGotIt {
+  receivers: Receiver[];
+  /** The latest times that it went out. */
+  passages: Passage[];
+  times: number;
+  withheld: number;
+}
+
+/** A file that went out and is known as malicious now. */
+export interface LookBackFinding extends WhoGotIt {
+  id: string;
+  outer_sha256: string;
+  outer_name: string;
+  sha256: string;
+  name: string;
+  why: string;
+  found_at: string;
+  classification: string;
+  is_closed: boolean;
+  reviews: Array<{ at: string; by: string; is_closed: boolean; note: string | null }>;
+}
+
+/** How many deliveries are on record, and how long each is kept. */
+export interface LookBackRecord {
+  passages: number;
+  since: string | null;
+  days: number;
+}
+
+export interface LookBackOverview {
+  items: LookBackFinding[];
+  open: number;
+  withheld_open: number;
+  record: LookBackRecord;
+}
+
+export interface LookBackAnswer {
+  items: Record<string, Array<WhoGotIt & { sha256: string; name: string; outer_name: string }>>;
+  asked: number;
+  not_hashes: string[];
+  record: LookBackRecord;
+}
+
 export type StorageKind = 's3' | 'azure_blob';
 export type StoreAction = 'report' | 'quarantine' | 'delete';
 export type StorageVerdict = 'malicious' | 'spill' | 'suspicious' | 'not-scanned' | 'clean';

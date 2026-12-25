@@ -1256,6 +1256,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sevenz-rust2",
+ "sha1 0.11.0",
  "sha2",
  "tar",
  "tempfile",

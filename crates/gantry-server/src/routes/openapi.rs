@@ -294,6 +294,35 @@ fn transfer_share_and_identity_paths() -> Value {
                 "responses": { "200": { "description": "Connector sweep summary (`processed`, `released`, `quarantined`, `results`)" } }
             }
         },
+        "/api/v4/look-back": {
+            "get": {
+                "tags": ["Look Back"],
+                "summary": "Files that went out and became known as malicious later, with who got them (approver, auditor, or admin)",
+                "responses": { "200": { "description": "`items`, `open`, `withheld_open`, and `record`" }, "403": { "description": "Not an approver, auditor, or administrator" } }
+            }
+        },
+        "/api/v4/look-back/open": {
+            "get": {
+                "tags": ["Look Back"],
+                "summary": "How many findings wait for somebody (approver, auditor, or admin)",
+                "responses": { "200": { "description": "`open` and `withheld_open`" } }
+            }
+        },
+        "/api/v4/look-back/ask": {
+            "post": {
+                "tags": ["Look Back"],
+                "summary": "Whether files with these SHA-256, SHA-1, or MD5 hashes went out, on their own or in others (approver, auditor, or admin)",
+                "responses": { "200": { "description": "`items` by hash, with who got each file, and how far the record goes" } }
+            }
+        },
+        "/api/v4/look-back/{id}": {
+            "post": {
+                "tags": ["Look Back"],
+                "summary": "Say that a finding was dealt with, or open it again (approver, auditor, or admin)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "The finding" }, "404": { "description": "No such finding, or it is above the caller's clearance" } }
+            }
+        },
         "/api/v4/storage": {
             "get": {
                 "tags": ["Storage Scans"],

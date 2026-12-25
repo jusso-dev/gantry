@@ -46,6 +46,7 @@ All routes from `App.tsx:109-158`, in source order.
 | `/submission/:sid/:sha256` | Submission detail, file pre-selected | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid` | Alias of `/submission/:sid` | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid/:sha256` | Alias of `/submission/:sid/:sha256` | signed in | [submission-detail.md](submission-detail.md) |
+| `/look-back` | Look back | signed in; its content only for approvers, auditors, and administrators | [look-back.md](look-back.md) |
 | `/alerts` (optional `?id=<alert_id>`) | Alerts | signed in | [alerts.md](alerts.md) |
 | `/search` (optional `?q=…&index=…`) | Search | signed in | [search.md](search.md) |
 | `/manage/policies` | Policies | signed in | [policies.md](policies.md) |
@@ -85,6 +86,7 @@ The rail is full height. At the top is the brand row: the Gantry logo and the wo
 | | **Submissions** | `/submissions` | everyone |
 | | **Storage** | `/storage` | everyone |
 | | **Alerts** | `/alerts` | everyone |
+| | **Look back** | `/look-back` | approvers, auditors, administrators |
 | | **Search** | `/search` | everyone |
 | **Detection** | **Services** | `/manage/services` | everyone |
 | | **Signatures** | `/manage/signatures` | everyone |

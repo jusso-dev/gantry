@@ -3,6 +3,7 @@ import { PAGES as START_PAGES } from './pages/start';
 import { PAGES as ANALYSE_PAGES } from './pages/howtoAnalyse';
 import { PAGES as GATEKEEPER_PAGES } from './pages/howtoGatekeeper';
 import { PAGES as TRANSFER_PAGES } from './pages/howtoTransfers';
+import { PAGES as LOOK_BACK_PAGES } from './pages/howtoLookBack';
 import { PAGES as STORAGE_PAGES } from './pages/howtoStorage';
 import { PAGES as ADMIN_PAGES } from './pages/admin';
 import { PAGES as CONSOLE_SYSTEM_PAGES } from './pages/consoleSystem';
@@ -28,6 +29,7 @@ const ALL_PAGES: DocPage[] = [
   ...GATEKEEPER_PAGES,
   ...TRANSFER_PAGES,
   ...STORAGE_PAGES,
+  ...LOOK_BACK_PAGES,
   ...ADMIN_PAGES,
   ...CONSOLE_SYSTEM_PAGES,
   ...CONSOLE_DETECTION_PAGES,

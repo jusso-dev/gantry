@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Look back: learn who got a file that turns out to be malicious later.** Gantry remembers what went out through transfers, mail, the web gateway, and shares, with the hashes of everything in it. When one of them gets on the badlist, or a later scan finds malware in the same file, reviewers see who got it, and whether that was the file itself, an archive that still has it, or a cleaned copy. They also get a mail, if that is set up. Paste an advisory to find out whether its files went out. `GANTRY_LOOK_BACK_DAYS` is how long this is remembered.
 - **Files in S3 buckets and Azure containers are scanned where they are** (**Storage** in the console). Gantry finds malware, and files whose protective marking is higher than the store may hold, writes the verdict on each file as a tag, and can move or delete what should not be there. New and changed files are scanned on a schedule, and the others again after 30 days. The [guide](docs/STORAGE_SCANNING.md) has policies that let people read only what is clean.
 - **Connectors can use the AWS role of the server** that Gantry runs on (EC2, ECS, or EKS Pod Identity) instead of an access key, and say why the cloud refuses something. Before, they only gave the number of the error.
 - **Hidden instructions for an AI are found** in PDFs, Office files, web pages, and emails. Assistants that summarise documents or sort applications read white and tiny letters that no person sees, and may do what they say. The scanner also lists all other text that nobody sees, and reads messages that are spelled with invisible characters.
@@ -252,6 +253,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The first published version. The upgrade notes are for people who built Gantry from source before this.
 
 ### Upgrade notes
+- **Gantry now keeps a record of files that go out:** their names, hashes, senders, and receivers, for a year. Set `GANTRY_LOOK_BACK_DAYS` if that is too long for you, or to `0`. After the upgrade, transfers that were released before are compared with the badlist, so findings may show up at once.
 - **The built-in `strict` CDR policy of existing installations keeps QR codes.** To paint over them, set **QR Codes** to **Sanitise**, or reset the policy.
 - **All CDR policies of existing installations take hidden instructions for an AI out of files,** also `strict` and `permissive`. In new installations, `strict` blocks such files, and `permissive` lets them pass.
 - **Requests with a misspelt or unknown setting get a 400.** They were accepted before, without the setting. Check scripts that call the API. Errors in JSON are 400 now, not 422.

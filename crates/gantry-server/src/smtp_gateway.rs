@@ -40,7 +40,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cdr_sandbox::protect_bytes_with_isolation;
-use crate::look_back::note_passage;
+use crate::look_back::{note_copy, note_passage};
 use crate::policies;
 use crate::routes::transfers::apply_content_reasons;
 use crate::tls::TLS_HANDSHAKE_TIMEOUT;
@@ -1012,6 +1012,7 @@ async fn process_and_relay_message(
             names_of_files.insert(att_name.clone());
             let now = hex::encode(Sha256::digest(&rebuilt));
             if now != original {
+                note_copy(&storage.db, Some(&now), &original, &att_name, &rebuilt).await;
                 cleaned.insert(original, now);
             }
         }

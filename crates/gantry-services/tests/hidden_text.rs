@@ -414,3 +414,24 @@ fn only_hidden_orders_are_taken_out() {
     let (report, cleaned) = clean("a.pdf", &pdf("1 1 1 rg", ORDER), &allows);
     assert!(cleaned.is_some() && !is_reported(&report));
 }
+
+/// Taking a part out of a page can join what is around it into something else. In this page, which a
+/// fuzzer made, that was a tag with a script.
+#[test]
+fn nothing_comes_to_life_when_orders_are_cut_out() {
+    let page = include_bytes!("fixtures/orders_next_to_tags.html");
+    let policy = CdrPolicy::preset_default();
+    let (report, cleaned) = clean("a.html", page, &policy);
+    let items = &report.sanitisation_items;
+    assert!(items.iter().any(|item| item.code == "TEXT-AI-ORDERS"));
+    let cleaned = cleaned.unwrap();
+    let text = String::from_utf8_lossy(&cleaned).to_lowercase();
+    assert!(
+        !text.contains("onload") && !text.contains("javascript:"),
+        "{text}"
+    );
+    assert_eq!(
+        clean("a.html", &cleaned, &policy).0.outcome,
+        CdrOutcome::Clean
+    );
+}

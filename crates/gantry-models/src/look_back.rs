@@ -30,6 +30,40 @@ pub struct Passage {
     pub transfer_id: Option<String>,
 }
 
+/// What the receiver of a malicious file got, the worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Received {
+    /// The file as it was.
+    AsItWas,
+    /// A copy that has the malicious file in it, unchanged. An archive that is packed again is one.
+    StillInside,
+    /// Another copy, and nobody knows what is in that.
+    Unknown,
+    /// A copy without it.
+    Cleaned,
+}
+
+/// Somebody who got a file, once or more often.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receiver {
+    pub name: String,
+    pub times: u64,
+    /// The worst that they got.
+    pub received: Received,
+}
+
+/// What somebody did about a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookBackReview {
+    pub at: DateTime<Utc>,
+    pub by: String,
+    /// `false` if they opened it again.
+    pub is_closed: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// What says that a file is malicious.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookBackReason {
@@ -53,11 +87,10 @@ pub struct LookBackFinding {
     pub why: String,
     pub found_at: DateTime<Utc>,
     pub classification: String,
-    /// When somebody dealt with it, who that was, and what they did.
+    /// Whether somebody dealt with it.
     #[serde(default)]
-    pub closed_at: Option<DateTime<Utc>>,
+    pub is_closed: bool,
+    /// What was done about it, latest last.
     #[serde(default)]
-    pub closed_by: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
+    pub reviews: Vec<LookBackReview>,
 }

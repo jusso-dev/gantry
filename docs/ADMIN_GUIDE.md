@@ -475,6 +475,10 @@ Connectors pick up files automatically and put each one through decryption, mark
 - **Source files:** With `delete_source_after_ingest: true`, a remote file is deleted only after it is safely stored in Gantry, and only if it has not been replaced since. On SFTP and SMB servers, Gantry first renames the file to `<name>.<12 characters>.gantry-claim`, so the account needs permission to rename. A file with such a name was left by an interrupted run; the next run picks it up. With `false`, each version of a file is ingested once by scheduled runs; a manual run ingests everything again. Gantry never deletes from SharePoint, so files there are always ingested once.
 - **SFTP and SMB:** These use the `sftp` and `smbclient` commands, which must be installed on the host. The container image does not include them. SFTP needs key authentication and a known host key. File names containing `"`, `\`, `/`, `;`, `*`, `?`, `[`, or `]` are reported and left in place.
 
+### Files that turn out to be malicious later
+
+Gantry remembers for a year what went out through transfers, mail, the web gateway, and shares. When a hash of such a file, or of a file in it, gets on the badlist, it shows up under **Look back** with everybody who got it, and approvers, auditors, and administrators get a mail (`GANTRY_NOTIFY_SMTP_ADDR`). The same page checks whether the files in an advisory went out. See [Look back](reference/console/look-back.md).
+
 ### Scanning storage in the cloud
 
 Gantry can also scan the files in S3 buckets and Azure containers where they are, find malware and files that are marked too high for the store, and write the verdict on each as a tag. Open **Storage** and click **Add store**. [Scanning files where they are stored](STORAGE_SCANNING.md) has the permissions to set up in the cloud, and policies that let people read only clean files.
@@ -663,7 +667,7 @@ Schedules, Docker Compose, and the complete steps are in the [guide](BACKUP_AND_
 
 ### 3. Removing a File That Should Not Be Here (Data Spill)
 
-If somebody uploads a file to a Gantry that is not approved for its classification:
+If somebody uploads a file to a Gantry that is not approved for its classification. [Look back](reference/console/look-back.md) keeps the names and hashes of files that went out, but no contents:
 
 1. Work out the SHA-256 of the file (`shasum -a 256 <file>`). Do not submit the file again to find it.
 2. Open **Search**, choose submissions, and search for the SHA-256. This also finds archives, emails, and documents that the file was unpacked from.
@@ -722,6 +726,7 @@ Report the spill through your agency's incident process before you start. It may
 | *(env only)* | `GANTRY_SIEM_ALLOW_RESTRICTED` | `false` | Permit SIEM export of `TLP:AMBER+STRICT`/`TLP:RED` or AU PSPF `PROTECTED`+ events |
 | `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | *(none)* | Addresses of the load balancers or reverse proxies in front of Gantry. Set this if there are any, or everybody shares one sign-in limit |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | `15` | Minutes without activity before a person is signed out (`0` disables) |
+| `--look-back-days` | `GANTRY_LOOK_BACK_DAYS` | `365` | Days to remember which files went out, to tell people if one turns out to be malicious (`0` remembers nothing) |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | *(off; on in the container)* | Folder with the text recognition models, which turns on reading of pictures and scanned pages |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | `30` | Seconds allowed for reading the pictures in one file; a file that needs longer is held |
 | `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require a second factor for reviewing transfers and for changes by administrators |

@@ -65,8 +65,8 @@ pub use mft_connectors::{
     RemoteMftObject, MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS, TOO_LARGE_PROBLEM,
 };
 pub use notifications::{
-    remediation_steps_for_reasons, send_smtp_notification, spawn_transfer_notification,
-    TransferNotificationEvent, TransferNotificationPayload,
+    remediation_steps_for_reasons, send_smtp_notification, spawn_notices,
+    spawn_transfer_notification, Notice, TransferNotificationEvent, TransferNotificationPayload,
 };
 pub use object_store::{azure_put_to, ObjectPage, ObjectStore, StoredObject, Tags, MAX_TAGS};
 pub use registry::{

@@ -13,6 +13,7 @@ import {
   FileSearch,
   FolderKanban,
   GitBranch,
+  History,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -31,6 +32,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useOpenFindings } from '../hooks/useOpenFindings';
+import { hasRole, TRANSFER_ROLES } from '../lib/roles';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -44,6 +47,8 @@ interface NavSection {
     icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
     end?: boolean;
     adminOnly?: boolean;
+    /** For approvers, auditors, and administrators. */
+    reviewersOnly?: boolean;
   }>;
 }
 
@@ -65,6 +70,7 @@ const NAV_SECTIONS: NavSection[] = [
       { to: '/submissions', label: 'Submissions', icon: FolderKanban },
       { to: '/storage', label: 'Storage', icon: Database },
       { to: '/alerts', label: 'Alerts', icon: Bell },
+      { to: '/look-back', label: 'Look back', icon: History, reviewersOnly: true },
       { to: '/search', label: 'Search', icon: Search },
     ],
   },
@@ -94,6 +100,10 @@ export function Layout() {
   const { user, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
+
+  const isReviewer =
+    Boolean(user?.is_admin) || TRANSFER_ROLES.some(({ role }) => hasRole(user?.roles, role));
+  const openFindings = useOpenFindings(isReviewer);
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -214,7 +224,7 @@ export function Layout() {
         <nav className="flex-1 overflow-y-auto py-3 px-2 space-y-5">
           {NAV_SECTIONS.map((section) => {
             const visibleItems = section.items.filter(
-              (item) => !item.adminOnly || user?.is_admin
+              (item) => user?.is_admin || (!item.adminOnly && (isReviewer || !item.reviewersOnly))
             );
             if (visibleItems.length === 0) return null;
             return (
@@ -234,7 +244,7 @@ export function Layout() {
                       onClick={() => setMobileOpen(false)}
                       title={collapsed ? item.label : undefined}
                       className={({ isActive }) =>
-                        `flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-[6px] text-[13px] whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
+                        `relative flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-[6px] text-[13px] whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
                           isActive
                             ? 'bg-[var(--color-rail-surface)] text-[var(--color-ink)] font-medium'
                             : 'text-[var(--color-rail-muted)] hover:bg-[var(--color-paper-3)] hover:text-[var(--color-ink)] font-normal'
@@ -243,6 +253,16 @@ export function Layout() {
                     >
                       <Icon className="w-[15px] h-[15px] shrink-0" strokeWidth={1.6} />
                       {!collapsed && <span className="truncate">{item.label}</span>}
+                      {item.to === '/look-back' && openFindings > 0 && (
+                        <span
+                          className={`min-w-[18px] px-1 rounded-full bg-[var(--verdict-critical-bg)] text-center text-[11px] font-medium leading-[18px] tabular-nums text-[var(--verdict-critical)] ${
+                            collapsed ? 'absolute right-0.5 top-0' : 'ml-auto'
+                          }`}
+                        >
+                          {openFindings > 99 ? '99+' : openFindings}
+                          <span className="sr-only"> to deal with</span>
+                        </span>
+                      )}
                     </NavLink>
                   );
                 })}

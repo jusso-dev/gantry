@@ -268,6 +268,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 | `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require a second factor for reviewing transfers and for changes by administrators. |
 | `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | Addresses and CIDR ranges, comma-separated | Unset | Load balancers and reverse proxies whose `X-Forwarded-For` header is believed. |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | Minutes | `15` | Sign people out after this long without activity. `0` sets no limit. |
+| `--look-back-days` | `GANTRY_LOOK_BACK_DAYS` | Days | `365` | Remember this long which files went out, to tell people if one turns out to be malicious. `0` remembers nothing. |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | Folder | Unset (`/usr/share/gantry/ocr` in the container) | Read the text in pictures and scanned pages, using the models in this folder. |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | Seconds | `30` | Time allowed for the pictures in one file. |
 | `--ism-password-policy` | `GANTRY_ISM_PASSWORD_POLICY` | Flag / `true`, `false` | `false` | Enforce ISM-0421 password complexity on user passwords. |
@@ -327,6 +328,12 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - Keyboard and pointer input counts as activity. Requests that an open page makes by itself do not: the console marks them with `X-Gantry-Background`.
 - Live updates (WebSocket) stop within 5 seconds of the session ending.
 - A script that uses a session cookie keeps its session alive with every request it sends.
+
+### `--look-back-days` / `GANTRY_LOOK_BACK_DAYS`
+
+- Covers transfers, mail, files that the ICAP gateway lets through, and downloads from shares. See [Look back](console/look-back.md).
+- The record has names of files, senders, and receivers, and hashes. It has no contents.
+- With a shorter time, older entries are removed within a minute. Findings stay.
 
 ### `--ocr-models` / `GANTRY_OCR_MODELS`
 

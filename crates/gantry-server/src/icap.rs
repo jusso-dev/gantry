@@ -30,7 +30,7 @@ use tracing::{debug, info, warn};
 
 use crate::icap_names::{has_filename_param, names_for_message, names_for_part, percent_decode};
 use crate::icap_text::{is_markup, RequestText};
-use crate::look_back::note_passage;
+use crate::look_back::{note_copy, note_passage};
 use crate::policies;
 use crate::MAX_BODY_SIZE_BYTES;
 
@@ -877,7 +877,8 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     }
 
     if matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised) {
-        trip.note(engine, &report, &contents);
+        let copy = sanitized_opt.as_deref();
+        trip.note(engine, &report, &contents, copy).await;
     }
     write_cdr_mod_response(
         writer,
@@ -936,7 +937,13 @@ impl WebTrip {
 
     /// Remember a file that goes through. What makes up a web page is left out, or there would be
     /// hundreds for each.
-    fn note(&self, engine: &GantryEngine, report: &CdrAnalysisReport, contents: &[ContainedFile]) {
+    async fn note(
+        &self,
+        engine: &GantryEngine,
+        report: &CdrAnalysisReport,
+        contents: &[ContainedFile],
+        copy: Option<&[u8]>,
+    ) {
         let part_of_a_page = [
             "text/",
             "code/html",
@@ -970,6 +977,10 @@ impl WebTrip {
             classification: self.classification.clone(),
             transfer_id: None,
         };
+        if let Some(copy) = copy {
+            let (now, before) = (passage.clean_sha256.as_deref(), &passage.sha256);
+            note_copy(engine.db(), now, before, &passage.name, copy).await;
+        }
         note_passage(engine.db(), passage, contents);
     }
 }
@@ -1364,7 +1375,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     let mut last_result_code = 0u16;
     let mut scan_engines = String::new();
     let mut form_text = RequestText::default();
-    let mut files: Vec<(CdrAnalysisReport, Vec<ContainedFile>)> = Vec::new();
+    let mut files: Vec<(CdrAnalysisReport, Vec<ContainedFile>, Option<Vec<u8>>)> = Vec::new();
 
     for part in &mut parts {
         // Reject non-identity Content-Transfer-Encoding inside multipart parts (fail closed).
@@ -1478,7 +1489,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             return Ok(());
         }
 
-        files.push((report.clone(), contents));
+        files.push((report.clone(), contents, sanitized_opt.clone()));
         match report.outcome {
             CdrOutcome::Clean => {
                 last_engine = report.engine;
@@ -1531,8 +1542,8 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
         }
     }
 
-    for (report, contents) in &files {
-        trip.note(engine, report, contents);
+    for (report, contents, copy) in &files {
+        trip.note(engine, report, contents, copy.as_deref()).await;
     }
     if any_sanitised {
         let reassembled = reassemble_multipart_parts(&parts, &boundary);

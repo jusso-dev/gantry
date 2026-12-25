@@ -1042,97 +1042,80 @@ pub(crate) fn protect_bytes_with_budget(
             why,
         )
     };
-    let (mut report, mut out) = clean_with_matching_engine(
-        bytes,
-        file_type,
-        filename,
-        policy,
-        depth,
-        nested_archives,
-        shared_uncompressed,
-        started,
-    );
-    // Cleaning shows the text that Word hides, and then it is too late to tell which it was.
-    if out.is_some() && report.engine == "ooxml-cdr" {
-        match without_orders(bytes, &report.engine, file_type, filename, policy) {
-            Ok(None) => {}
-            Ok(Some((bytes, item))) => {
-                let original_sha256 = std::mem::take(&mut report.original_sha256);
-                let original_size = report.original_size;
-                (report, out) = clean_with_matching_engine(
-                    &bytes,
-                    file_type,
-                    filename,
-                    policy,
-                    depth,
-                    nested_archives,
-                    shared_uncompressed,
-                    started,
-                );
-                report.original_sha256 = original_sha256;
-                report.original_size = original_size;
-                if report.outcome == CdrOutcome::Clean {
-                    report.outcome = CdrOutcome::Sanitised;
-                    report.result_code = ProcessingResultCode::Sanitised.code();
-                    report.result_label = ProcessingResultCode::Sanitised.label().to_string();
-                }
-                report.sanitisation_items.push(item);
-            }
-            Err(why) => return refuse_orders(&report.original_sha256, &why),
-        }
-    }
-    // Without its control characters, `<scr\0ipt>` is a tag, and text can start like an email. So
-    // what comes out gets the checks that a new file does, unless the name settles what it is.
-    let is_page = file_name::opens_as_web_page(filename) || file_name::opens_as_svg(filename);
-    for _ in 0..3 {
-        let is_text = matches!(report.engine.as_str(), "text-cdr" | "html-svg-cdr");
-        let text = out
-            .as_ref()
-            .filter(|_| report.outcome == CdrOutcome::Sanitised);
-        let Some(text) = text.filter(|_| is_text && !is_page) else {
-            break;
-        };
-        let kind = gantry_identify::identify_bytes_with_name(text, Some(filename)).file_type;
-        let (mut next, next_out) = clean_with_matching_engine(
-            text,
-            &kind,
+    let mut clean = |bytes: &[u8], file_type: &str| {
+        clean_with_matching_engine(
+            bytes,
+            file_type,
             filename,
             policy,
             depth,
             nested_archives,
             shared_uncompressed,
             started,
-        );
-        // A page without its markup can leave a few words, under a name that is not for text.
-        let is_settled = next.outcome == CdrOutcome::Clean
-            || (next.outcome == CdrOutcome::Unsupported && kind == "text/plain");
-        if is_settled {
-            break;
-        }
-        next.original_size = report.original_size;
-        next.original_sha256 = report.original_sha256;
-        next.sanitisation_items.extend(report.sanitisation_items);
-        next.remedy_items.extend(report.remedy_items);
-        (report, out) = (next, next_out);
-    }
-    let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
-    if let Some(cleaned) = out.as_ref().filter(|_| released) {
-        let (engine, file_type) = (&report.engine, &report.file_type);
-        let name = &report.sanitized_filename;
-        match without_orders(cleaned, engine, file_type, name, policy) {
+        )
+    };
+    let (mut report, mut out) = clean(bytes, file_type);
+    // Cleaning shows the text that Word hides, and then it is too late to tell which it was.
+    if out.is_some() && report.engine == "ooxml-cdr" {
+        match without_orders(bytes, &report.engine, file_type, filename, policy) {
             Ok(None) => {}
-            Ok(Some((cleaned, item))) => {
-                report.sanitized_size = cleaned.len();
-                report.sanitized_sha256 = sha256_hex(&cleaned);
-                report.outcome = CdrOutcome::Sanitised;
-                report.result_code = ProcessingResultCode::Sanitised.code();
-                report.result_label = ProcessingResultCode::Sanitised.label().to_string();
+            Ok(Some((bytes, item))) => {
+                let (next, next_out) = clean(&bytes, file_type);
+                (report, out) = (after(report, next), next_out);
                 report.sanitisation_items.push(item);
-                out = Some(cleaned);
             }
             Err(why) => return refuse_orders(&report.original_sha256, &why),
         }
     }
+    let is_page = file_name::opens_as_web_page(filename) || file_name::opens_as_svg(filename);
+    let mut may_hide_orders = true;
+    for _ in 0..3 {
+        // Without its control characters, `<scr\0ipt>` is a tag, and text can start like an email. So
+        // what comes out gets the checks that a new file does, unless the name settles what it is.
+        for _ in 0..3 {
+            let is_text = matches!(report.engine.as_str(), "text-cdr" | "html-svg-cdr");
+            let text = out
+                .as_ref()
+                .filter(|_| report.outcome == CdrOutcome::Sanitised);
+            let Some(text) = text.filter(|_| is_text && !is_page) else {
+                break;
+            };
+            let kind = gantry_identify::identify_bytes_with_name(text, Some(filename)).file_type;
+            let (next, next_out) = clean(text, &kind);
+            // A page without its markup can leave a few words, under a name that is not for text.
+            let is_settled = next.outcome == CdrOutcome::Clean
+                || (next.outcome == CdrOutcome::Unsupported && kind == "text/plain");
+            if is_settled {
+                break;
+            }
+            (report, out) = (after(report, next), next_out);
+        }
+        let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+        let Some(cleaned) = out.as_ref().filter(|_| released) else {
+            may_hide_orders = false;
+            break;
+        };
+        let (engine, name) = (&report.engine, &report.sanitized_filename);
+        match without_orders(cleaned, engine, &report.file_type, name, policy) {
+            Ok(None) => {
+                may_hide_orders = false;
+                break;
+            }
+            // What is next to a part that was cut out can become something else, such as a tag. So only
+            // what comes out of an engine is delivered, and never what was changed after it.
+            Ok(Some((less, item))) => {
+                let (next, next_out) = clean(&less, &report.file_type);
+                (report, out) = (after(report, next), next_out);
+                report.sanitisation_items.push(item);
+            }
+            Err(why) => return refuse_orders(&report.original_sha256, &why),
+        }
+    }
+    if may_hide_orders {
+        let why = "Rejected hidden instructions for an AI, because they show up again and again";
+        return refuse_orders(&report.original_sha256, why);
+    }
+    let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
     let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
     // Removing part of a page or table can join up the rest into the start of a PDF.
     let became_pdf = matches!(report.engine.as_str(), "html-svg-cdr" | "csv-cdr")
@@ -1183,6 +1166,20 @@ pub(crate) fn protect_bytes_with_budget(
         started,
         &why,
     )
+}
+
+/// The report on a file that was cleaned a second time, with what was done the first time.
+fn after(first: CdrAnalysisReport, mut next: CdrAnalysisReport) -> CdrAnalysisReport {
+    next.original_size = first.original_size;
+    next.original_sha256 = first.original_sha256;
+    next.sanitisation_items.extend(first.sanitisation_items);
+    next.remedy_items.extend(first.remedy_items);
+    if next.outcome == CdrOutcome::Clean {
+        next.outcome = CdrOutcome::Sanitised;
+        next.result_code = ProcessingResultCode::Sanitised.code();
+        next.result_label = ProcessingResultCode::Sanitised.label().to_string();
+    }
+    next
 }
 
 /// The file without what it tells an AI in text that nobody sees, and a line for the report. `None` if
