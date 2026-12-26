@@ -28,7 +28,7 @@ pub struct DriveFile {
     /// Where it was on the drive.
     pub path: String,
     pub size: u64,
-    /// The transfer that checked it. Without one, `why` says why it was not sent.
+    /// The transfer that checked it. Without one, `why` says why there is none.
     pub transfer_id: Option<String>,
     pub why: String,
     /// Where its cleaned copy belongs on the other drive.
@@ -47,8 +47,10 @@ pub enum DriveFileState {
     /// It waits for a reviewer.
     Held,
     Rejected,
-    /// It was not sent.
+    /// Nobody needs it, such as what the system of a computer puts on every drive.
     LeftOut,
+    /// It should have been checked, and was not: it could not be read or sent, or somebody stopped.
+    NotChecked,
     /// It was released or held, and has been deleted since.
     Gone,
 }
@@ -61,6 +63,7 @@ pub struct DriveCounts {
     pub held: usize,
     pub rejected: usize,
     pub left_out: usize,
+    pub not_checked: usize,
     pub gone: usize,
     pub copied: usize,
 }
@@ -74,6 +77,7 @@ impl DriveCounts {
             DriveFileState::Held => &mut self.held,
             DriveFileState::Rejected => &mut self.rejected,
             DriveFileState::LeftOut => &mut self.left_out,
+            DriveFileState::NotChecked => &mut self.not_checked,
             DriveFileState::Gone => &mut self.gone,
         } += files;
     }

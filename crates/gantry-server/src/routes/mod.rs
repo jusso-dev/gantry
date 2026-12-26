@@ -180,8 +180,14 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v4/drive/public-key", get(drives::public_key))
         .route("/api/v4/drive/{id}", get(drives::get_import))
-        .route("/api/v4/drive/{id}/files", post(drives::note_files))
-        .route("/api/v4/drive/{id}/list", post(drives::sign_list))
+        .route(
+            "/api/v4/drive/{id}/files",
+            post(drives::note_files).layer(DefaultBodyLimit::max(drives::MOST_BYTES)),
+        )
+        .route(
+            "/api/v4/drive/{id}/list",
+            post(drives::sign_list).layer(DefaultBodyLimit::max(drives::MOST_BYTES)),
+        )
         .route(
             "/api/v4/transfer/quarantine/{id}/content",
             get(look_inside::look_inside),

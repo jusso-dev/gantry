@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS drive_files (
     path TEXT NOT NULL,
     size INTEGER NOT NULL,
     transfer_id TEXT,
+    is_left_out INTEGER NOT NULL,
     why TEXT NOT NULL,
     copy_to TEXT COLLATE NOCASE,
     copied_at TEXT,
@@ -32,7 +33,7 @@ CREATE TABLE IF NOT EXISTS drive_files (
 
 /// The state of a file is that of its transfer now.
 const STATE: &str = "CASE
-    WHEN f.transfer_id IS NULL THEN 'left_out'
+    WHEN f.transfer_id IS NULL THEN iif(f.is_left_out, 'left_out', 'not_checked')
     WHEN t.status = 'approved_released' THEN 'released'
     WHEN t.status = 'pending_review' THEN 'held'
     WHEN t.status IN ('rejected', 'remediated') THEN 'rejected'
@@ -44,6 +45,7 @@ fn state(name: &str) -> DriveFileState {
         "held" => DriveFileState::Held,
         "rejected" => DriveFileState::Rejected,
         "left_out" => DriveFileState::LeftOut,
+        "not_checked" => DriveFileState::NotChecked,
         _ => DriveFileState::Gone,
     }
 }
@@ -159,16 +161,19 @@ impl Datastore {
             copy_to = file.copy_to.as_deref().map(|to| with_number(to, number));
         }
         tx.execute(
-            "INSERT INTO drive_files (import_id, path, size, transfer_id, why, copy_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO drive_files
+                (import_id, path, size, transfer_id, is_left_out, why, copy_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (import_id, path) DO UPDATE SET size = excluded.size,
-                transfer_id = excluded.transfer_id, why = excluded.why, copy_to = excluded.copy_to
+                transfer_id = excluded.transfer_id, is_left_out = excluded.is_left_out,
+                why = excluded.why, copy_to = excluded.copy_to
              WHERE copied_at IS NULL",
             params![
                 import,
                 file.path,
                 file.size as i64,
                 file.transfer_id,
+                file.state == DriveFileState::LeftOut,
                 file.why,
                 copy_to
             ],

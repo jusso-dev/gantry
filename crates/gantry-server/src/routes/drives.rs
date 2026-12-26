@@ -22,6 +22,8 @@ use crate::state::AppState;
 const MOST_AT_ONCE: usize = 500;
 const MOST_FILES: usize = 50_000;
 const MOST_IMPORTS: usize = 200;
+/// In a request that names all files of an import.
+pub const MOST_BYTES: usize = 64 << 20;
 const LONGEST_TEXT: usize = 500;
 const LONGEST_PATH: usize = 1_000;
 
@@ -224,13 +226,16 @@ pub struct SeenFile {
     pub size: u64,
     #[serde(default)]
     pub transfer_id: Option<String>,
-    /// Why it was not sent, if it was not.
+    /// Without a transfer: why it was left out, or could not be checked.
     #[serde(default)]
     pub why: String,
+    /// Whether it was left out on purpose. If not, somebody still has to check it.
+    #[serde(default)]
+    pub is_left_out: bool,
 }
 
 /// `POST /api/v4/drive/{id}/files`: note files that are on the drive, with the transfers that check
-/// them, or why they were left out.
+/// them, or why there is none.
 pub async fn note_files(
     State(state): State<AppState>,
     caller: CallerAuth,
@@ -288,7 +293,7 @@ fn note_file(
     let why: String = file.why.trim().chars().take(LONGEST_TEXT).collect();
     if transfer.is_none() && why.is_empty() {
         return Err(ApiError::BadRequest(format!(
-            "'{path}' needs a `transfer_id`, or `why` it was left out"
+            "'{path}' needs a `transfer_id`, or `why` it has none"
         )));
     }
     let state_of = |status: QuarantineStatus| match status {
@@ -301,11 +306,11 @@ fn note_file(
         copy_to: transfer
             .as_ref()
             .map(|transfer| place_for(&path, transfer.released_filename())),
-        state: transfer
-            .as_ref()
-            .map_or(DriveFileState::LeftOut, |transfer| {
-                state_of(transfer.status)
-            }),
+        state: match &transfer {
+            Some(transfer) => state_of(transfer.status),
+            None if file.is_left_out => DriveFileState::LeftOut,
+            None => DriveFileState::NotChecked,
+        },
         transfer_id: transfer.map(|transfer| transfer.id),
         path,
         size: file.size,

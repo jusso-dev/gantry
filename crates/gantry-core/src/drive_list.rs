@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::signing::{verify_bytes, AgencySigningKey};
 
-/// The folder on a drive with a folder for each import, which has these three files.
+/// The folder on a drive with a folder for each time that files were copied, which has these three.
 pub const LISTS: &str = "_gantry";
 pub const SUMS: &str = "SHA256SUMS";
 pub const SIGNATURE: &str = "SHA256SUMS.sig";
@@ -69,7 +69,9 @@ pub fn sign(key: &AgencySigningKey, about: &AboutImport) -> Result<SignedList> {
     if !is_safe_path(&about.import) || about.import.contains('/') {
         bail!("'{}' cannot be the name of a folder", about.import);
     }
-    let folder = format!("{LISTS}/{}", about.import);
+    // Whoever comes back for more files gets another list, and the one before stays valid.
+    let at = about.made_at.format("%Y%m%d-%H%M%S");
+    let folder = format!("{LISTS}/{} {at}", about.import);
     let text = serde_json::to_string_pretty(about)? + "\n";
     let mut sums = String::new();
     for file in &about.files {
@@ -296,7 +298,7 @@ mod tests {
             import: import.to_string(),
             label: "Field camera 3".to_string(),
             classification: "TLP:GREEN".to_string(),
-            made_at: Utc::now(),
+            made_at: "2026-12-26T10:00:00Z".parse().unwrap(),
             key_id: key.key_id().to_string(),
             files: listed.collect(),
         };
@@ -357,10 +359,13 @@ mod tests {
         let report = check(drive.path(), key.public_key_pem()).unwrap();
         assert!(!report.is_as_released());
         assert_eq!(report.bad_lists.len(), 1);
-        assert_eq!(report.added, ["_gantry/di-1/import.json", "a.txt"]);
+        assert_eq!(
+            report.added,
+            ["_gantry/di-1 20261226-100000/import.json", "a.txt"]
+        );
 
         // Somebody edits the list, or what it says about itself.
-        let sums = "_gantry/di-1/SHA256SUMS";
+        let sums = "_gantry/di-1 20261226-100000/SHA256SUMS";
         let list = std::fs::read_to_string(drive.path().join(sums)).unwrap();
         write(
             drive.path(),
@@ -370,9 +375,13 @@ mod tests {
         let report = check(drive.path(), other.public_key_pem()).unwrap();
         assert_eq!(report.bad_lists.len(), 1);
         write(drive.path(), sums, list.as_bytes());
-        write(drive.path(), "_gantry/di-1/import.json", b"{}");
+        write(
+            drive.path(),
+            "_gantry/di-1 20261226-100000/import.json",
+            b"{}",
+        );
         let report = check(drive.path(), other.public_key_pem()).unwrap();
-        assert!(report.bad_lists["_gantry/di-1"].contains("changed"));
+        assert!(report.bad_lists["_gantry/di-1 20261226-100000"].contains("changed"));
 
         // A drive without a list is not fine either.
         let empty = tempfile::tempdir().unwrap();

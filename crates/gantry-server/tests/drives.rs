@@ -80,7 +80,8 @@ async fn the_list_for_another_drive_has_what_was_released_and_nothing_else() {
         { "path": "2026/a: b/notes.html", "size": 30, "transfer_id": fine["id"] },
         { "path": "2026/a? b/notes.html", "size": 18, "transfer_id": twin["id"] },
         { "path": "plan.html", "size": 21, "transfer_id": held["id"] },
-        { "path": "empty.txt", "size": 0, "why": "It is empty" },
+        { "path": "empty.txt", "size": 0, "why": "It is empty", "is_left_out": true },
+        { "path": "torn.bin", "size": 9, "why": "It could not be read" },
     ]});
     let noted = done(&server, &ada, "post", &format!("drive/{id}/files"), files).await;
     let of = |field: &str| -> Vec<Value> {
@@ -91,7 +92,10 @@ async fn the_list_for_another_drive_has_what_was_released_and_nothing_else() {
             .map(|f| f[field].clone())
             .collect()
     };
-    assert_eq!(of("state"), ["released", "released", "held", "left_out"]);
+    assert_eq!(
+        of("state"),
+        ["released", "released", "held", "left_out", "not_checked"]
+    );
     // Two folders have the same name after it was cleaned.
     assert_eq!(of("copy_to")[0], "2026/a_ b/notes.html");
     assert_eq!(of("copy_to")[1], "2026/a_ b/notes (2).html");
@@ -167,7 +171,8 @@ async fn the_list_for_another_drive_has_what_was_released_and_nothing_else() {
 
     let whole = done(&server, &ada, "get", &format!("drive/{id}"), Value::Null).await;
     let counts = json!({
-        "files": 4, "released": 2, "held": 1, "rejected": 0, "left_out": 1, "gone": 0, "copied": 2,
+        "files": 5, "released": 2, "held": 1, "rejected": 0, "left_out": 1, "not_checked": 1,
+        "gone": 0, "copied": 2,
     });
     assert_eq!(whole["counts"], counts);
     assert!(whole["copied_at"].is_string());
