@@ -107,7 +107,7 @@ export function ReviewContent({
   }, [content, error, load]);
 
   /** Go to the next place with `what`, from the one that is shown on. */
-  const goTo = (kind: SecondLook, what: string, count: number) => {
+  const goTo = (kind: SecondLook | 'file', what: string, count: number) => {
     const all = [...(text.current?.querySelectorAll<HTMLElement>('mark') ?? [])];
     const places = all.filter((m) => m.dataset.kind === kind && m.dataset.what === what);
     const at = places.findIndex((m) => m.dataset.current !== undefined) + 1;
@@ -121,12 +121,14 @@ export function ReviewContent({
     next.dataset.current = '';
     next.focus({ preventScroll: true });
     next.scrollIntoView({ block: 'center' });
-    setPlace(`${what}: ${(at % places.length) + 1} of ${count.toLocaleString()}`);
+    setPlace(kind === 'file' ? what : `${what}: ${(at % places.length) + 1} of ${count.toLocaleString()}`);
   };
 
+  const files = content?.found.filter((f) => f.kind === 'file') ?? [];
   const isPlain =
     content &&
-    [content.found, content.labels, content.orders, content.hidden, content.not_read].every((of) => of.length === 0);
+    content.found.length === files.length &&
+    [content.labels, content.orders, content.hidden, content.not_read].every((of) => of.length === 0);
 
   return (
     <Modal open onClose={onClose} title={filename} subtitle={route} maxWidth="max-w-5xl">
@@ -148,19 +150,21 @@ export function ReviewContent({
               aria-label="Text of the file"
               className="relative px-5 py-4 max-h-[60vh] overflow-auto leading-5 whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] [unicode-bidi:plaintext] text-[var(--color-ink)]"
             >
-              {content.picture && (
-                <img
-                  src={content.picture}
-                  alt={`The picture ${filename}`}
-                  // Light and dark parts of a transparent picture can both be seen on this.
-                  className="mx-auto mb-4 max-w-full max-h-[50vh] object-contain bg-[repeating-conic-gradient(#c4c4c4_0_25%,#a8a8a8_0_50%)] bg-[length:16px_16px]"
-                />
-              )}
-              {content.pieces.length === 0 && (
+              {content.pieces.length === 0 && content.pictures.length === 0 && (
                 <p className="py-6 text-center text-[var(--color-muted)]">There is no text to show.</p>
               )}
               {content.pieces.map((piece, at) =>
-                piece.kind ? (
+                piece.kind === 'file' ? (
+                  <mark
+                    key={at}
+                    data-kind="file"
+                    data-what={piece.what}
+                    tabIndex={-1}
+                    className="rounded-[2px] px-1.5 py-0.5 font-semibold outline-none bg-[var(--color-paper-3)] text-[var(--color-ink)] data-current:bg-[var(--color-ink)] data-current:text-[var(--color-paper-2)]"
+                  >
+                    {piece.text}
+                  </mark>
+                ) : piece.kind ? (
                   <mark
                     key={at}
                     data-kind={piece.kind}
@@ -176,6 +180,17 @@ export function ReviewContent({
                   piece.text
                 )
               )}
+              {content.pictures.map((picture) => (
+                <figure key={picture.address} className="mt-5 first:mt-0">
+                  <figcaption className="mb-1.5 text-[11px] text-[var(--color-muted)]">{picture.place}</figcaption>
+                  <img
+                    src={picture.address}
+                    alt={`Picture in ${picture.place}`}
+                    // Light and dark parts of a transparent picture can both be seen on this.
+                    className="max-w-full max-h-[50vh] bg-[repeating-conic-gradient(#c4c4c4_0_25%,#a8a8a8_0_50%)] bg-[length:16px_16px]"
+                  />
+                </figure>
+              ))}
               <div ref={end} className="h-px" />
             </div>
             {error && <Failure why={error} onRetry={() => void load(content)} />}
@@ -186,7 +201,7 @@ export function ReviewContent({
               <span>
                 {content.next_offset !== null
                   ? `${content.next_offset.toLocaleString()} of ${content.characters.toLocaleString()} characters. The rest appears as you scroll.`
-                  : isAtEnd && 'You reached the end of the text.'}
+                  : isAtEnd && 'You reached the end.'}
               </span>
               <span className="text-[var(--color-ink-2)] [overflow-wrap:anywhere]">{place}</span>
             </div>
@@ -231,6 +246,24 @@ export function ReviewContent({
                 )
               );
             })}
+            {files.length > 0 && (
+              <Note title="Files">
+                <ul className="space-y-1 max-h-48 overflow-y-auto">
+                  {files.map((f) => (
+                    <li key={f.what}>
+                      <button
+                        type="button"
+                        title="Go to this file"
+                        onClick={() => goTo('file', f.what, 1)}
+                        className="text-left cursor-pointer text-[var(--color-ink-2)] hover:underline [overflow-wrap:anywhere]"
+                      >
+                        {f.what}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </Note>
+            )}
             <Lines title="Security labels" lines={content.labels} />
             <Lines
               title="Hidden text that was taken out"

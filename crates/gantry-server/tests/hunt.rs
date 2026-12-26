@@ -281,7 +281,7 @@ async fn files_in_a_transferred_archive_are_searched() {
     let (_, found) = hunt(&server, &ada, json!({ "rule": RULE })).await;
     assert_eq!(names(&found), ["outer.zip"]);
     let rule = &found["items"][0]["rules"][0];
-    assert_eq!(rule["inside"], "inner.zip › notes_list.txt", "{rule}");
+    assert_eq!(rule["inside"], "inner.zip › notes/list.txt", "{rule}");
     assert_eq!(
         rule["strings"][1]["before"],
         "see updates.cobalt.example. see "

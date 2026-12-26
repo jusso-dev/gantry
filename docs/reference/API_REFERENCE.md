@@ -5443,7 +5443,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 |---|---|---|
 | `sha256`, `size` | string, integer | Of the file that is shown |
 | `is_cleaned` | bool | Whether it is the cleaned file, or the one that was sent |
-| `pieces` | array | The text, cut where something was found: `{ text, kind?, what? }`. `kind` is `marking`, `word` (a word that the policy names; only administrators get these), or `sensitive`. |
+| `pieces` | array | The text, cut where something was found: `{ text, kind?, what? }`. `kind` is `marking`, `word` (a word that the policy names; only administrators get these), `sensitive`, or `file` (where a file of an archive starts). |
 | `characters`, `offset`, `next_offset` | integer | `next_offset` is null at the end |
 | `found` | array | What was found in the whole text: `{ kind, what, count }` |
 | `labels` | string[] | [Security labels](../SECURITY_LABELS.md) in the file |
@@ -5452,7 +5452,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 | `hidden_before` | string[] | The same for the file that was sent, if it was cleaned |
 | `not_read` | string[] | What a person may see and the text does not have, such as text in pictures |
 | `words_withheld` | bool | Whether the policy names words that the caller may not know |
-| `picture` | string, null | The file as a `data:` address, if it is a cleaned picture |
+| `pictures` | array | The pictures in the file, with the last part of the text: `{ place, address }`. Each was drawn again from its pixels, and `address` is a `data:` address. At most 40. |
 
 When the end was sent, the reviewer counts as having looked at this file. If the policy has `require_look_before_approval`, only then can they approve it.
 

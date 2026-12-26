@@ -835,11 +835,12 @@ export interface TransferContent {
   size: number;
   /** Whether this is the cleaned file, or the one that was sent. */
   is_cleaned: boolean;
-  pieces: Array<{ text: string; kind?: SecondLook; what?: string }>;
+  /** `file` is where a file of an archive starts. */
+  pieces: Array<{ text: string; kind?: SecondLook | 'file'; what?: string }>;
   characters: number;
   offset: number;
   next_offset: number | null;
-  found: Array<{ kind: SecondLook; what: string; count: number }>;
+  found: Array<{ kind: SecondLook | 'file'; what: string; count: number }>;
   labels: string[];
   orders: string[];
   /** Text in this file that nobody sees. */
@@ -849,8 +850,8 @@ export interface TransferContent {
   not_read: string[];
   /** Whether the policy names words that the caller may not know. */
   words_withheld: boolean;
-  /** The file itself, if it is a picture. */
-  picture: string | null;
+  /** The pictures in the file, once the last part of the text is there. */
+  pictures: Array<{ place: string; address: string }>;
 }
 
 /** How often a file went out, on its own or in others, by what the receivers got of it. */

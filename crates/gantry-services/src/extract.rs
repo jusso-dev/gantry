@@ -146,6 +146,8 @@ struct ExtractParams {
     max_extracted: usize,
     can_extract_more: bool,
     passwords: Vec<String>,
+    /// Between the folders in the name of a file. An analysis puts each file in the same folder.
+    between_folders: &'static str,
 }
 
 /// Extract-stage service unpacking ZIP, GZIP, TAR, TAR.GZ archives and embedded Base64/PE payloads.
@@ -158,7 +160,7 @@ impl ExtractService {
     }
 }
 
-fn sanitize_member_name(raw: &str) -> (String, bool) {
+fn sanitize_member_name(raw: &str, params: &ExtractParams) -> (String, bool) {
     let normalized = raw.replace('\\', "/");
     let mut traversal = normalized.starts_with('/');
     let mut parts = Vec::new();
@@ -175,7 +177,7 @@ fn sanitize_member_name(raw: &str) -> (String, bool) {
     let clean = if parts.is_empty() {
         "extracted_member.bin".to_string()
     } else {
-        parts.join("_")
+        parts.join(params.between_folders)
     };
     (clean, traversal)
 }
@@ -395,7 +397,7 @@ fn extract_pdf(
         if state.limit_reached(params.max_extracted) {
             break;
         }
-        let (name, _) = sanitize_member_name(&file.name);
+        let (name, _) = sanitize_member_name(&file.name, params);
         let description = format!("Attached to {}", params.file_name);
         record_extracted_member(state, out, params, name, file.bytes, description);
     }
@@ -465,7 +467,7 @@ fn extract_zip(
         };
 
         if (unix_mode.unwrap_or(0) & 0o170000) == 0o120000 {
-            let (safe_name, _) = sanitize_member_name(&raw_name);
+            let (safe_name, _) = sanitize_member_name(&raw_name, params);
             state.path_traversals.push(format!("symlink:{raw_name}"));
             state.push_row(MemberRow {
                 name: safe_name,
@@ -481,7 +483,7 @@ fn extract_zip(
             continue;
         }
 
-        let (safe_name, traversal) = sanitize_member_name(&raw_name);
+        let (safe_name, traversal) = sanitize_member_name(&raw_name, params);
         if traversal {
             state.path_traversals.push(raw_name.clone());
         }
@@ -671,7 +673,7 @@ fn extract_tar(
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "tar_symlink".to_string());
-            let (safe_name, _) = sanitize_member_name(&raw_name);
+            let (safe_name, _) = sanitize_member_name(&raw_name, params);
             state.path_traversals.push(format!("symlink:{raw_name}"));
             state.push_row(MemberRow {
                 name: safe_name,
@@ -690,7 +692,7 @@ fn extract_tar(
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "tar_member.bin".to_string());
-        let (safe_name, traversal) = sanitize_member_name(&raw_name);
+        let (safe_name, traversal) = sanitize_member_name(&raw_name, params);
         if traversal {
             state.path_traversals.push(raw_name);
         }
@@ -764,7 +766,8 @@ fn extract_ole2(
         if state.limit_reached(params.max_extracted) {
             break;
         }
-        let (name, _) = sanitize_member_name(stream.embedded.as_ref().unwrap_or(&stream.path));
+        let (name, _) =
+            sanitize_member_name(stream.embedded.as_ref().unwrap_or(&stream.path), params);
         let description = format!("Embedded in {}", params.file_name);
         record_extracted_member(state, out, params, name, stream.bytes, description);
     }
@@ -786,7 +789,7 @@ fn extract_iso(
         if state.limit_reached(params.max_extracted) {
             break;
         }
-        let (name, traversal) = sanitize_member_name(&file.path);
+        let (name, traversal) = sanitize_member_name(&file.path, params);
         if traversal {
             state.path_traversals.push(file.path);
         }
@@ -817,7 +820,7 @@ fn extract_rtf_objects(
         if state.limit_reached(params.max_extracted) {
             break;
         }
-        let (name, _) = sanitize_member_name(&file.name);
+        let (name, _) = sanitize_member_name(&file.name, params);
         let description = format!("Embedded in {}", params.file_name);
         record_extracted_member(state, out, params, name, file.bytes, description);
     }
@@ -1037,7 +1040,7 @@ fn extract_7z(
             ));
         }
         for (raw_name, bytes) in members {
-            let (safe_name, _) = sanitize_member_name(&raw_name);
+            let (safe_name, _) = sanitize_member_name(&raw_name, params);
             let desc = format!("Extracted from 7z archive ({})", params.file_name);
             record_extracted_member(state, out, params, safe_name, bytes, desc);
         }
@@ -1392,6 +1395,7 @@ impl ExtractService {
                 .clamp(1, MOST_INSIDE),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
+            between_folders: "_",
         };
         Ok(run_extract_blocking(&req.file_bytes, &params))
     }
@@ -1477,6 +1481,7 @@ impl GantryService for ExtractService {
                 .clamp(1, MOST_INSIDE),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
+            between_folders: "_",
         };
 
         tokio::task::spawn_blocking(move || run_extract_blocking(&file_bytes, &params))
@@ -1494,6 +1499,7 @@ pub fn files_inside(name: &str, bytes: &[u8]) -> (Vec<(String, Vec<u8>)>, bool) 
         max_extracted: MOST_INSIDE,
         can_extract_more: true,
         passwords: DEFAULT_PASSWORDS.iter().map(|p| p.to_string()).collect(),
+        between_folders: "/",
     };
     let out = run_extract_blocking(bytes, &params);
     let mut heuristics = out.sections.iter().filter_map(|s| s.heuristic.as_ref());

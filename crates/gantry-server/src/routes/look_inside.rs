@@ -8,7 +8,11 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use gantry_core::marking_detector::{inspect_file_markings_and_keywords, places_of_markings};
 use gantry_services::dlp::places_in_text;
-use gantry_services::{ai_instructions, safe_text, HiddenTextAnalyzerService};
+use gantry_services::picture_text::passing_over_pictures;
+use gantry_services::pictures_to_show::PicturesToShow;
+use gantry_services::{
+    ai_instructions, files_inside, safe_name, safe_text, HiddenTextAnalyzerService,
+};
 use gantry_store::BlobStore;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -27,8 +31,15 @@ const PAGE: usize = 10_000;
 const MOST_ORDERS: usize = 20;
 /// What finds sensitive data here. It is there on every server, and what it does with it does not matter.
 const DLP_POLICY: &str = "strict";
-/// Pictures up to this size are shown.
-const MOST_OF_A_PICTURE: usize = 8 * 1024 * 1024;
+const MOST_PICTURES: usize = 40;
+/// Files of an archive that are shown, how deep archives in archives go, and their bytes in total.
+const MOST_FILES: usize = 500;
+const MOST_NESTED: usize = 4;
+const MOST_UNPACKED: usize = 256 << 20;
+/// Hidden passages of all files.
+const MOST_HIDDEN: usize = 200;
+/// Lines about what is not shown.
+const MOST_NOT_READ: usize = 50;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Part {
@@ -55,6 +66,8 @@ pub enum Kind {
     /// A word that the policy names.
     Word,
     Sensitive,
+    /// Where a file of an archive starts. Its name follows.
+    File,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,8 +95,16 @@ pub struct Content {
     pub not_read: Vec<String>,
     /// Whether the policy names words, and the caller may not know which.
     pub words_withheld: bool,
-    /// The file itself, if it is a picture, as an address that a browser shows.
-    pub picture: Option<String>,
+    /// The pictures in the file, with the last part of the text. Each was drawn again from its pixels.
+    pub pictures: Vec<Picture>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Picture {
+    /// The file it is in, and the part of it.
+    pub place: String,
+    /// As an address that a browser shows.
+    pub address: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -138,25 +159,32 @@ pub async fn look_inside(
     let hash = sha256.clone();
     let work = move || {
         let markings = engine.markings();
-        let (text, mut not_read) = match safe_text(&bytes, &name) {
-            Ok(shown) => (shown.text, shown.not_read),
-            Err(why) => (String::new(), vec![why]),
-        };
-        let hidden = hidden_in(&bytes, &name);
-        let hidden_before = before.map(|before| hidden_in(&before, &name));
-        let report = inspect_file_markings_and_keywords(
-            &bytes, &name, &declared, &target, &policy, markings,
-        );
-        let purview = report.mip_labels.iter().filter(|label| label.enabled);
-        let purview = purview.map(|label| match &label.name {
-            Some(name) => format!("Microsoft Purview: {name}"),
-            None => format!("Microsoft Purview, without a name: {}", label.guid),
-        });
-        let labels = purview.chain(report.security_labels.iter().map(|l| l.title.clone()));
+        let shown = Shown::of(&bytes, &name);
+        let hidden_before = before.map(|before| Shown::of(&before, &name).hidden);
+        let mut labels: Vec<String> = Vec::new();
+        let whole = (name.clone(), bytes);
+        for (name, file) in shown.files.iter().chain([&whole]) {
+            let report = passing_over_pictures(|| {
+                inspect_file_markings_and_keywords(
+                    file, name, &declared, &target, &policy, markings,
+                )
+            });
+            let purview = report.mip_labels.iter().filter(|label| label.enabled);
+            let purview = purview.map(|label| match &label.name {
+                Some(name) => format!("Microsoft Purview: {name}"),
+                None => format!("Microsoft Purview, without a name: {}", label.guid),
+            });
+            for label in purview.chain(report.security_labels.iter().map(|l| l.title.clone())) {
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
 
-        let mut places: Vec<(Range<usize>, Kind, String)> = Vec::new();
+        let text = &shown.text;
+        let mut places = shown.headings.clone();
         places.extend(
-            places_of_markings(&text, markings)
+            places_of_markings(text, markings)
                 .into_iter()
                 .map(|(place, what)| (place, Kind::Marking, what)),
         );
@@ -170,23 +198,24 @@ pub async fn look_inside(
                 .build();
             for found in word_pattern
                 .iter()
-                .flat_map(|pattern| pattern.find_iter(&text))
+                .flat_map(|pattern| pattern.find_iter(text))
                 .take(200)
             {
                 places.push((found.range(), Kind::Word, word.to_string()));
             }
         }
         places.extend(
-            places_in_text(&text, &dlp)
+            places_in_text(text, &dlp)
                 .into_iter()
                 .map(|(place, what)| (place, Kind::Sensitive, what)),
         );
-        let picture = picture_address(&bytes, is_cleaned, &mut not_read);
-        let (pieces, found, characters) = in_pieces(&text, places, part.offset, PAGE);
+        let (pieces, found, characters) = in_pieces(text, places, part.offset, PAGE);
         let end = part.offset.saturating_add(PAGE);
+        let next_offset = (end < characters).then_some(end);
+        let (pictures, not_read) = shown.pictures(next_offset.is_none());
         let all_text = [text.as_str()]
             .into_iter()
-            .chain(hidden.iter().map(String::as_str))
+            .chain(shown.hidden.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("\n");
         let mut orders = ai_instructions::passages(&all_text, MOST_ORDERS + 1);
@@ -195,20 +224,20 @@ pub async fn look_inside(
         }
         Content {
             sha256: hash,
-            size: bytes.len(),
+            size: whole.1.len(),
             is_cleaned,
             pieces,
             characters,
             offset: part.offset,
-            next_offset: (end < characters).then_some(end),
+            next_offset,
             found,
-            labels: labels.collect(),
+            labels,
             orders,
-            hidden,
+            hidden: shown.hidden,
             hidden_before: hidden_before.unwrap_or_default(),
             not_read,
             words_withheld,
-            picture,
+            pictures,
         }
     };
     let content = tokio::task::spawn_blocking(work)
@@ -228,6 +257,154 @@ pub async fn look_inside(
             .note_look(&item.id, &caller.user.username, &sha256)?;
     }
     ok(content)
+}
+
+/// What a person can be shown of a file, or of each file in an archive.
+#[derive(Default)]
+struct Shown {
+    text: String,
+    /// Where each file of an archive starts.
+    headings: Vec<(Range<usize>, Kind, String)>,
+    /// The text that nobody sees.
+    hidden: Vec<String>,
+    /// What the text does not have, for each file.
+    not_read: Vec<Vec<String>>,
+    /// The files themselves, by their paths.
+    files: Vec<(String, Vec<u8>)>,
+    /// What was not opened at all.
+    left_out: Vec<String>,
+    is_archive: bool,
+    unpacked: usize,
+}
+
+impl Shown {
+    fn of(bytes: &[u8], name: &str) -> Self {
+        let mut shown = Self {
+            is_archive: is_archive(bytes, name),
+            ..Self::default()
+        };
+        shown.unfold(bytes, name, "", 0);
+        let files = std::mem::take(&mut shown.files);
+        for (at, (path, file)) in files.iter().enumerate() {
+            shown.read(at, path, file);
+        }
+        shown.files = files;
+        shown
+    }
+
+    /// Add the file, or those in it if it is an archive.
+    fn unfold(&mut self, bytes: &[u8], name: &str, folder: &str, nested: usize) {
+        let path = format!("{folder}{name}");
+        if !is_archive(bytes, name) {
+            self.files.push((path, bytes.to_vec()));
+            return;
+        }
+        if nested == MOST_NESTED {
+            self.left_out.push(format!("{path}: the files in it"));
+            return;
+        }
+        let (files, is_complete) = files_inside(name, bytes);
+        let mut is_complete = is_complete && !files.is_empty();
+        let folder = match nested {
+            0 => String::new(),
+            _ => format!("{path}/"),
+        };
+        for (inner, file) in files {
+            self.unpacked += file.len();
+            if self.files.len() == MOST_FILES || self.unpacked > MOST_UNPACKED {
+                is_complete = false;
+                break;
+            }
+            let inner = inner.split(['/', '\\']).filter(|part| !part.is_empty());
+            let inner: Vec<String> = inner.map(|part| safe_name(part, "file")).collect();
+            self.unfold(&file, &inner.join("/"), &folder, nested + 1);
+        }
+        if !is_complete {
+            self.left_out
+                .push(format!("{path}: some of the files in it"));
+        }
+    }
+
+    fn read(&mut self, at: usize, path: &str, file: &[u8]) {
+        if self.is_archive {
+            if !self.text.is_empty() {
+                self.text.push_str("\n\n");
+            }
+            let start = self.text.len();
+            self.text.push_str(&format!("File {}", at + 1));
+            let heading = start..self.text.len();
+            self.headings.push((heading, Kind::File, path.to_string()));
+            self.text.push_str(&format!(": {path}\n"));
+        }
+        self.not_read.push(match safe_text(file, path) {
+            Ok(shown) => {
+                self.text.push_str(&shown.text);
+                shown.not_read
+            }
+            Err(why) => vec![why],
+        });
+        let about = self.about(path);
+        for line in hidden_in(file, path) {
+            match self.hidden.len() {
+                0..MOST_HIDDEN => self.hidden.push(format!("{about}{line}")),
+                MOST_HIDDEN => self.hidden.push("… and more".to_string()),
+                _ => break,
+            }
+        }
+    }
+
+    /// What a line about a file starts with, if there is more than one.
+    fn about(&self, path: &str) -> String {
+        match self.is_archive {
+            true => format!("{path}: "),
+            false => String::new(),
+        }
+    }
+
+    /// The pictures, if they are shown now, and all that is not shown.
+    fn pictures(&self, is_now: bool) -> (Vec<Picture>, Vec<String>) {
+        let mut all = PicturesToShow::new(MOST_PICTURES);
+        let mut not_read = self.left_out.clone();
+        for ((path, file), about) in self.files.iter().zip(&self.not_read) {
+            let of_file = self.about(path);
+            let known = (all.pictures.len(), all.missing.len());
+            if is_now {
+                all.add_from(file, path);
+            }
+            let is_new = all.pictures.len() > known.0 || all.missing.len() > known.1;
+            for line in about {
+                let is_about_pictures = line.contains("picture") && !line.contains("charts");
+                let line = match is_about_pictures {
+                    // The reviewer sees them, or is told below which are missing.
+                    true if is_now && is_new => continue,
+                    true if !is_now => "Pictures, which follow the text",
+                    _ => line,
+                };
+                not_read.push(format!("{of_file}{line}"));
+            }
+        }
+        let missing = all.missing.iter();
+        not_read.extend(missing.map(|place| format!("A picture in {place}")));
+        if not_read.len() > MOST_NOT_READ {
+            let more = not_read.len() - MOST_NOT_READ;
+            not_read.truncate(MOST_NOT_READ);
+            not_read.push(format!("… and {more} more"));
+        }
+        let pictures = all.pictures.into_iter().map(|picture| Picture {
+            place: picture.place,
+            address: format!(
+                "data:{};base64,{}",
+                picture.kind,
+                STANDARD.encode(picture.file)
+            ),
+        });
+        (pictures.collect(), not_read)
+    }
+}
+
+fn is_archive(bytes: &[u8], name: &str) -> bool {
+    let kind = gantry_identify::identify_bytes_with_name(bytes, Some(name)).file_type;
+    kind.starts_with("archive/")
 }
 
 /// The text in a file that nobody sees. There can be a lot of it, and some is enough to decide.
@@ -254,27 +431,6 @@ fn hidden_in(bytes: &[u8], name: &str) -> Vec<String> {
         out.push(format!("… and {more} more"));
     }
     out
-}
-
-/// A cleaned picture as an address that a browser shows. One that was not cleaned is not shown.
-fn picture_address(bytes: &[u8], is_cleaned: bool, not_read: &mut Vec<String>) -> Option<String> {
-    let kind = gantry_identify::identify_bytes(bytes).file_type;
-    let is_shown = [
-        "image/png",
-        "image/jpeg",
-        "image/gif",
-        "image/webp",
-        "image/bmp",
-    ];
-    if !is_shown.contains(&&*kind) {
-        return None;
-    }
-    if !is_cleaned || bytes.len() > MOST_OF_A_PICTURE {
-        not_read
-            .push("The picture itself: it was not cleaned, or is too large to show".to_string());
-        return None;
-    }
-    Some(format!("data:{kind};base64,{}", STANDARD.encode(bytes)))
 }
 
 /// Cut `text` where something needs a second look, and take the part from `offset` characters on. Also

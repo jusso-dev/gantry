@@ -188,6 +188,59 @@ async fn an_unlocked_file_is_not_a_cleaned_one() {
     assert_eq!(content["sha256"], json!(item.unwrap().clean_sha256));
 }
 
+fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in files {
+        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(content).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn a_reviewer_sees_every_file_of_an_archive_and_its_pictures() {
+    let (server, admin) = ready().await;
+    let mut map = Cursor::new(Vec::new());
+    let pixels = image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([x as u8, y as u8, 9]));
+    pixels.write_to(&mut map, image::ImageFormat::Png).unwrap();
+    let map = map.into_inner();
+    let inner = zipped(&[(
+        "notes.txt",
+        b"Handling: TLP:GREEN. The convoy leaves at six.",
+    )]);
+    let archive = zipped(&[
+        ("plans/minutes.html", LETTER.as_bytes()),
+        ("plans/map.png", &map),
+        ("older.zip", &inner),
+    ]);
+    let id = transfer(&server, &admin, "plans.zip", &archive).await;
+    let path = format!("quarantine/{id}/content");
+    let (_, content) = call(&server, &admin, "get", &path, &Value::Null).await;
+    let pieces = content["pieces"].as_array().unwrap();
+    let text: String = pieces.iter().map(|p| p["text"].as_str().unwrap()).collect();
+    for part in [
+        "File 1: plans/minutes.html\nMinutes",
+        "File 2: plans/map.png",
+        "File 3: older.zip/notes.txt\nHandling: TLP:GREEN. The convoy",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in {text}");
+    }
+    let found = content["found"].as_array().unwrap();
+    let green = json!({ "kind": "marking", "what": "TLP:GREEN", "count": 2 });
+    assert!(found.contains(&green), "{found:?}");
+    let files = found.iter().filter(|f| f["kind"] == "file").count();
+    assert_eq!(files, 4, "the list that says what was cleaned is one too");
+    let hidden = json!(["plans/minutes.html: Nobody sees these few words here."]);
+    assert_eq!(content["hidden"], hidden);
+
+    let pictures = content["pictures"].as_array().unwrap();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0]["place"], "plans/map.png");
+    let address = pictures[0]["address"].as_str().unwrap();
+    assert!(address.starts_with("data:image/png;base64,"), "{address}");
+    assert_eq!(content["not_read"], json!([]));
+}
+
 #[tokio::test]
 async fn hidden_orders_for_an_ai_are_shown_as_such() {
     let (server, admin) = ready().await;

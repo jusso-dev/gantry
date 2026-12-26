@@ -1587,7 +1587,7 @@ function QuarantineQueueTab({
                       </button>
                       <span role="status" className="text-[11px] text-[var(--color-muted)]">
                         {seenContent
-                          ? 'You reached the end of the text.'
+                          ? 'You read it to the end.'
                           : mustLook
                             ? 'The policy asks for this before you approve.'
                             : 'The text as it would leave, with what needs a second look.'}
