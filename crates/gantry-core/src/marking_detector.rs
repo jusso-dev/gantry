@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
+use gantry_services::cdr::recording_notes;
 use gantry_services::data_uri::data_uris;
 use gantry_services::drawings::read_drawing;
 use gantry_services::office_text::{
@@ -829,6 +830,15 @@ fn extract_any_file(
         None => {}
     }
     let preceded = preceded_document(bytes);
+    let is_alone = preceded.pdf.is_none() && !preceded.is_zip;
+    if let Some(notes) = is_alone.then(|| recording_notes(bytes)).flatten() {
+        if depth == 0 {
+            *format_out = "recording".to_string();
+        }
+        // The pictures and the sound have no letters, and there is a lot of them.
+        push_raw_text(&notes, filename, depth, false, segments, warnings);
+        return;
+    }
     if let Some(pdf) = preceded.pdf {
         extract_pdf_segments(
             pdf,
@@ -986,12 +996,7 @@ fn extract_any_file(
         if depth == 0 {
             *format_out = if is_picture { "picture" } else { "text" }.to_string();
         }
-        if bytes.len() > MAX_PLAIN_TEXT_BYTES {
-            warnings.push(format!(
-                "'{filename}' has more text than can be inspected ({MAX_PLAIN_TEXT_BYTES} bytes); held for review"
-            ));
-        }
-        let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]);
+        let text = push_raw_text(bytes, filename, depth, is_picture, segments, warnings);
         extract_data_uris(
             &text,
             filename,
@@ -1001,31 +1006,53 @@ fn extract_any_file(
             warnings,
             unpack_budget,
         );
-        if holds_encrypted_text(&text) {
-            warnings.push(format!(
-                "'{filename}' could not be read for marking inspection: it holds an encrypted message"
-            ));
-        }
-        if !text.trim().is_empty() {
-            let source = if depth == 0 {
-                "body".to_string()
-            } else {
-                format!("zip:{filename}")
-            };
-            segments.extend(whole_card_lines(&text).map(|text| ExtractedSegment {
-                source: source.clone(),
-                text,
-            }));
-            // Windows programs and many other files keep text with two bytes for each letter.
-            if !is_picture && bytes.contains(&0) {
-                segments.push(ExtractedSegment {
-                    source: source.clone(),
-                    text: wide_runs(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]),
-                });
-            }
-            segments.push(ExtractedSegment { source, text });
-        }
     }
+}
+
+/// Add the letters in `bytes` as they are, and return them.
+fn push_raw_text(
+    bytes: &[u8],
+    filename: &str,
+    depth: usize,
+    is_picture: bool,
+    segments: &mut Vec<ExtractedSegment>,
+    warnings: &mut Vec<String>,
+) -> String {
+    if bytes.len() > MAX_PLAIN_TEXT_BYTES {
+        warnings.push(format!(
+            "'{filename}' has more text than can be inspected ({MAX_PLAIN_TEXT_BYTES} bytes); held for review"
+        ));
+    }
+    let bytes = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
+    let text = decode_text_utf8_or_utf16(bytes);
+    if holds_encrypted_text(&text) {
+        warnings.push(format!(
+            "'{filename}' could not be read for marking inspection: it holds an encrypted message"
+        ));
+    }
+    if !text.trim().is_empty() {
+        let source = if depth == 0 {
+            "body".to_string()
+        } else {
+            format!("zip:{filename}")
+        };
+        segments.extend(whole_card_lines(&text).map(|text| ExtractedSegment {
+            source: source.clone(),
+            text,
+        }));
+        // Windows programs and many other files keep text with two bytes for each letter.
+        if !is_picture && bytes.contains(&0) {
+            segments.push(ExtractedSegment {
+                source: source.clone(),
+                text: wide_runs(bytes),
+            });
+        }
+        segments.push(ExtractedSegment {
+            source,
+            text: text.clone(),
+        });
+    }
+    text
 }
 
 /// Read the files that a web page or a drawing holds as `data:` addresses.

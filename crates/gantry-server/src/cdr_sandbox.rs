@@ -35,11 +35,21 @@ use tokio::sync::Semaphore;
 use tracing::warn;
 
 const MAX_SANDBOX_META_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SANDBOX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+/// What a worker takes: the largest file that can be allowed, and what is around it.
+const MAX_SANDBOX_PAYLOAD_BYTES: usize = (crate::config::MOST_FILE_MIB as usize + 1) << 20;
 const MAX_SANDBOX_STDERR_BYTES: u64 = 64 * 1024;
 const MAX_CONCURRENT_CDR_WORKERS: usize = 8;
+
+/// The largest answer that is taken from a worker.
+fn largest_answer() -> usize {
+    (256 << 20).max(gantry_services::cdr::largest_file() / 4 * 5)
+}
+
+/// The memory for a worker: enough for a few copies of a large file.
 #[cfg(target_os = "linux")]
-const WORKER_RLIMIT_AS_BYTES: u64 = 512 * 1024 * 1024;
+fn worker_memory(file: usize) -> u64 {
+    (512 << 20).max((256 << 20) + 4 * file as u64)
+}
 
 static CDR_WORKER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -94,7 +104,7 @@ pub fn run_cdr_worker_stdio() -> anyhow::Result<()> {
     stdin.read_exact(&mut raw_bytes)?;
     drop(stdin);
 
-    apply_worker_rlimits(meta.policy.sys.timeout_secs)?;
+    apply_worker_rlimits(meta.policy.sys.timeout_secs, raw_bytes.len())?;
     crate::seccomp::apply_worker_seccomp()?;
 
     let effective_file_type = if meta.file_type.trim().is_empty() {
@@ -172,7 +182,7 @@ macro_rules! set_rlimit_capped {
 }
 
 #[cfg(unix)]
-fn apply_worker_rlimits(timeout_secs: u64) -> anyhow::Result<()> {
+fn apply_worker_rlimits(timeout_secs: u64, _file: usize) -> anyhow::Result<()> {
     // Disable core dumps so untrusted payload bytes are never written to disk on crash.
     set_rlimit_capped!(libc::RLIMIT_CORE, 0u64, "RLIMIT_CORE");
 
@@ -186,14 +196,14 @@ fn apply_worker_rlimits(timeout_secs: u64) -> anyhow::Result<()> {
     // Linux virtual memory cap (macOS dyld/allocator reserves >1 GiB virtual space at startup)
     #[cfg(target_os = "linux")]
     {
-        set_rlimit_capped!(libc::RLIMIT_AS, WORKER_RLIMIT_AS_BYTES, "RLIMIT_AS");
+        set_rlimit_capped!(libc::RLIMIT_AS, worker_memory(_file), "RLIMIT_AS");
     }
 
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn apply_worker_rlimits(_timeout_secs: u64) -> anyhow::Result<()> {
+fn apply_worker_rlimits(_timeout_secs: u64, _file: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -248,9 +258,10 @@ async fn read_bounded_worker_stdout(
                 StdoutReadError::EofOrIo(format!("failed reading sanitized length: {e}"))
             })?;
             let san_len = u32::from_be_bytes(san_len_buf) as usize;
-            if san_len > MAX_SANDBOX_PAYLOAD_BYTES {
+            if san_len > largest_answer() {
                 return Err(StdoutReadError::CapExceeded(format!(
-                    "invalid sanitized frame length: {san_len} (max {MAX_SANDBOX_PAYLOAD_BYTES})"
+                    "invalid sanitized frame length: {san_len} (max {})",
+                    largest_answer()
                 )));
             }
             let mut san_buf = vec![0u8; san_len];
@@ -304,6 +315,9 @@ pub async fn protect_bytes_with_isolation(
 ) -> anyhow::Result<(CdrAnalysisReport, Option<Vec<u8>>)> {
     let started = Instant::now();
     let timeout_secs = policy.sys.timeout_secs.clamp(1, 300);
+    // The worker does not know the settings of this server.
+    let mut policy = policy;
+    policy.sys.max_input_bytes = gantry_services::cdr::largest_input(&policy);
 
     // Bound concurrent CDR execution to prevent host PID / RAM / CPU exhaustion.
     let acquire_budget = Duration::from_secs(timeout_secs.min(10));
@@ -681,7 +695,7 @@ pub fn run_parser_worker_stdio() -> anyhow::Result<()> {
     stdin.read_exact(&mut raw_bytes)?;
     drop(stdin);
 
-    apply_worker_rlimits(meta.timeout_secs.clamp(5, 300))?;
+    apply_worker_rlimits(meta.timeout_secs.clamp(5, 300), raw_bytes.len())?;
     crate::seccomp::apply_worker_seccomp()?;
 
     let req = ServiceRequest {
@@ -984,7 +998,7 @@ impl<S: GantryService> GantryService for SandboxedParserService<S> {
 /// pure-Rust CDR executes cleanly under the active filter and optionally attempting a forbidden
 /// syscall (`open`, `socket`, `exec`) to verify kernel termination (`SIGSYS`).
 pub fn run_sandbox_selftest(probe: Option<&str>) -> anyhow::Result<()> {
-    apply_worker_rlimits(10)?;
+    apply_worker_rlimits(10, 0)?;
     crate::seccomp::apply_worker_seccomp()?;
 
     let sample = b"<html><body><p>ok</p><script>alert(1)</script></body></html>";

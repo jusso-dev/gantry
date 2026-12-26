@@ -32,7 +32,6 @@ use axum::routing::{delete, get, post, put};
 use axum::Router;
 
 use crate::state::AppState;
-use crate::MAX_BODY_SIZE_BYTES;
 
 /// Mount all Gantry REST v4, external worker v1, MCP, health, and WebSocket routes.
 ///
@@ -57,7 +56,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v4/cdr/policy/{name}/reset", post(cdr::reset_policy))
         .route(
             "/api/v4/cdr/protect",
-            post(cdr::protect).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(cdr::protect).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         // Unified Gatekeeper Profiles, Proactive DLP, SBOM/CVE, Open Threat Feeds & Intel
         .route("/api/v4/gatekeeper/profile", get(gatekeeper::list_profiles))
@@ -69,7 +68,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/gatekeeper/evaluate",
-            post(gatekeeper::evaluate).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(gatekeeper::evaluate).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route("/api/v4/dlp/policy", get(gatekeeper::list_dlp_policies))
         .route(
@@ -78,15 +77,15 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/dlp/scan",
-            post(gatekeeper::scan_dlp).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(gatekeeper::scan_dlp).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/sbom/assess",
-            post(gatekeeper::assess_sbom).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(gatekeeper::assess_sbom).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/feeds/import",
-            post(gatekeeper::import_feed).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(gatekeeper::import_feed).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/intel/metadefender/status",
@@ -164,7 +163,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/transfer/submit",
-            post(transfers::submit_transfer).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(transfers::submit_transfer).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/transfer/quarantine",
@@ -223,7 +222,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/diode/ingest",
-            post(transfers::ingest_diode_bundle).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(transfers::ingest_diode_bundle)
+                .layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/diode/channels",
@@ -233,12 +233,12 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/api/v4/gatekeeper/structured/validate",
             post(transfers::validate_structured_payload)
-                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+                .layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/gatekeeper/structured/sanitize",
             post(transfers::sanitize_structured_payload)
-                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+                .layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         // Watched Folder / Scheduled Transfer Connectors
         .route(
@@ -265,7 +265,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/public/share/{token}/upload",
-            post(transfers::public_share_upload).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(transfers::public_share_upload)
+                .layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/public/share/{token}/download",
@@ -306,11 +307,11 @@ pub fn api_router() -> Router<AppState> {
         // Submit, Fast-Path Ingress & Submissions
         .route(
             "/api/v4/submit",
-            post(submit::submit).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(submit::submit).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route(
             "/api/v4/ingest",
-            post(ingest::ingest).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(ingest::ingest).layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         .route("/api/v4/submission", get(submission::list_submissions))
         .route(
@@ -491,7 +492,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/service/file/{sha256}",
             get(worker::get_worker_file)
                 .put(worker::put_worker_file)
-                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+                .layer(DefaultBodyLimit::max(crate::upload_limit())),
         )
         // Built-in MCP JSON-RPC 2.0 Server
         .route("/api/v4/mcp", post(mcp::handle_mcp))

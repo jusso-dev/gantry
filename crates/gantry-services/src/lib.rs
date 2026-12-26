@@ -79,7 +79,8 @@ pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
     extract_mime_parts, file_name::safe_name, percent_encoded, preceded_document, protect_bytes,
-    CdrReport, CdrSanitizerService, DisarmedElement, MimePart, MimePartKind, Preceded,
+    recording_notes, CdrReport, CdrSanitizerService, DisarmedElement, MimePart, MimePartKind,
+    Preceded,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{

@@ -260,6 +260,26 @@ pub(super) fn clean(
     Ok(Some(out))
 }
 
+/// Where the samples of video and sound are.
+pub(super) fn places(file: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+    let top = parts(file, 0, true)?;
+    let mut moov = parts_of(needed(&top, b"moov")?)?;
+    let joined;
+    if moov.iter().any(|part| part.kind == *b"mvex") {
+        joined = fragments::join(&top, &moov)?;
+        moov = parts(&joined, 0, false)?;
+    }
+    let mut found = Vec::new();
+    for trak in moov.iter().filter(|part| part.kind == *b"trak") {
+        let mdia = parts_of(needed(&parts_of(*trak)?, b"mdia")?)?;
+        let handler = needed(&mdia, b"hdlr")?.body.get(8..12);
+        if matches!(handler, Some(b"vide" | b"soun")) {
+            found.extend(places_of(&mdia)?);
+        }
+    }
+    Ok(found)
+}
+
 fn parts_of(part: Part<'_>) -> Result<Vec<Part<'_>>, String> {
     parts(part.body, part.at, false)
 }

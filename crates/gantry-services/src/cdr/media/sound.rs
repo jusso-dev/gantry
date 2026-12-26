@@ -82,6 +82,42 @@ pub(super) fn clean_mp3(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>
     }
 }
 
+/// Where the frames are.
+pub(super) fn places_in_mp3(file: &[u8]) -> Vec<(usize, usize)> {
+    let (mut found, mut at): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+    while at < file.len() {
+        let left = &file[at..];
+        let size = match (tag(left), mp3_frame(left)) {
+            (Some(size), _) => size.max(1),
+            (None, Some(frame)) => {
+                match found.last_mut().filter(|(_, end)| *end == at) {
+                    Some((_, end)) => *end += frame.size,
+                    None => found.push((at, at + frame.size)),
+                }
+                frame.size
+            }
+            _ => 1,
+        };
+        at += size;
+    }
+    found
+}
+
+pub(super) fn places_in_wav(file: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let mut at = 12;
+    while let Some(head) = file.get(at..at + 8) {
+        let size = u32::from_le_bytes(head[4..].try_into().ok()?) as usize;
+        if &head[..4] == b"data" {
+            return Some(vec![(
+                at + 8,
+                (at + 8).saturating_add(size).min(file.len()),
+            )]);
+        }
+        at = at.checked_add(8 + size + size % 2)?;
+    }
+    None
+}
+
 pub(super) fn clean_wav(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>>, String> {
     let le16 = |data: &[u8], at: usize| be16(data, at).map(u16::swap_bytes);
     let le32 = |data: &[u8], at: usize| be32(data, at).map(u32::swap_bytes);

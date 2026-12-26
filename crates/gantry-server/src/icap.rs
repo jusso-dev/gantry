@@ -16,7 +16,7 @@ use gantry_models::{
     CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, ContainedFile, DirectionalPolicy,
     Passage,
 };
-use gantry_services::cdr::file_name;
+use gantry_services::cdr::{file_name, largest_input};
 use gantry_services::dlp::{scan_bytes_dlp, DlpPolicy};
 use gantry_services::picture_text::FileTimer;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,6 @@ use crate::icap_names::{has_filename_param, names_for_message, names_for_part, p
 use crate::icap_text::{is_markup, RequestText};
 use crate::look_back::{note_copy, note_passage};
 use crate::policies;
-use crate::MAX_BODY_SIZE_BYTES;
 
 const ICAP_ISTAG: &str = "\"GANTRY-0.1.0\"";
 const ICAP_SERVICE: &str = "Gantry CDR ICAP 0.1.0";
@@ -714,7 +713,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
 
     // 6. Enforce policy.sys.max_input_bytes BEFORE any file parsing, multipart unpacking, or
     //    worker execution so oversized payloads never reach in-process parsers or workers.
-    if body.len() > policy.sys.max_input_bytes {
+    if body.len() > largest_input(&policy) {
         let filename = names_for_message(
             effective_req_hdr.as_deref(),
             encapsulated.res_hdr.as_deref(),
@@ -732,7 +731,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             format!(
                 "Input size ({} bytes) exceeds policy limit ({} bytes)",
                 body.len(),
-                policy.sys.max_input_bytes
+                largest_input(&policy)
             ),
         );
         write_disallowed_response(writer, metrics, &report).await?;
@@ -1422,7 +1421,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             continue;
         }
 
-        if part.body.len() > policy.sys.max_input_bytes {
+        if part.body.len() > largest_input(&policy) {
             let fname = names.filename.clone();
             let report = build_icap_disallowed_report(
                 &policy.name,
@@ -1435,7 +1434,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
                     "Multipart part '{}' ({} bytes) exceeds policy limit ({} bytes)",
                     fname,
                     part.body.len(),
-                    policy.sys.max_input_bytes
+                    largest_input(&policy)
                 ),
             );
             write_disallowed_response(writer, metrics, &report).await?;
@@ -2322,7 +2321,7 @@ where
             break;
         }
 
-        if body.len().saturating_add(chunk_len) > MAX_BODY_SIZE_BYTES {
+        if body.len().saturating_add(chunk_len) > crate::upload_limit() {
             anyhow::bail!("ICAP encapsulated body exceeds maximum allowed size");
         }
 

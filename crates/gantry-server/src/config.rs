@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 
+/// The largest value of `--max-file-mib`.
+pub const MOST_FILE_MIB: u32 = 2048;
+
 /// Gantry server CLI & environment configuration.
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -71,6 +74,11 @@ pub struct ServerConfig {
     /// that people can be told if one turns out to be malicious later (`0` remembers nothing).
     #[arg(long, env = "GANTRY_LOOK_BACK_DAYS", default_value_t = crate::look_back::DEFAULT_LOOK_BACK_DAYS)]
     pub look_back_days: u32,
+
+    /// Largest file that is taken, in MiB (1 to 2048). Uploads, transfers, connectors, storage scans
+    /// and the ICAP gateway follow it. A server needs several times this in memory for each file.
+    #[arg(long, env = "GANTRY_MAX_FILE_MIB", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=MOST_FILE_MIB as i64))]
+    pub max_file_mib: u32,
 
     /// Minutes without activity before a person is signed out of the console (ISM-0428). A page
     /// refreshing itself does not count as activity. `0` sets no limit.

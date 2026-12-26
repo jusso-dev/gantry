@@ -64,7 +64,7 @@ pub(super) fn clean(
     if found.cannot.is_some() {
         return Ok(None);
     }
-    places(needed(&meta, b"iloc")?.body, &mut items)?;
+    pieces_of(needed(&meta, b"iloc")?.body, &mut items)?;
     if let Some(iref) = one(&meta, b"iref")? {
         references(iref, &mut items)?;
     }
@@ -247,6 +247,24 @@ pub(super) fn clean(
     Ok(Some(out))
 }
 
+/// Where the data of the pictures is.
+pub(super) fn places(file: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+    let top = parts(file, 0, true)?;
+    let meta = needed(&top, b"meta")?;
+    let meta = parts(meta.body.get(4..).unwrap_or_default(), meta.at + 4, false)?;
+    let mut items = kinds(needed(&meta, b"iinf")?, &mut Found::default())?;
+    pieces_of(needed(&meta, b"iloc")?.body, &mut items)?;
+    let is_picture = |item: &&Item| {
+        matches!(&item.kind, b"hvc1" | b"hev1" | b"av01" | b"avc1" | b"jpeg") && !item.is_in_index
+    };
+    let pieces = items
+        .values()
+        .filter(is_picture)
+        .flat_map(|item| &item.pieces);
+    let place = |(at, size): &(u64, u64)| (*at as usize, at.saturating_add(*size) as usize);
+    Ok(pieces.map(place).collect())
+}
+
 /// The items and what each is.
 fn kinds(iinf: Part, found: &mut Found) -> Result<BTreeMap<u32, Item>, String> {
     let head = if iinf.body.first() == Some(&0) { 6 } else { 8 };
@@ -288,7 +306,7 @@ fn kinds(iinf: Part, found: &mut Found) -> Result<BTreeMap<u32, Item>, String> {
 }
 
 /// Where the data of each item is.
-fn places(iloc: &[u8], items: &mut BTreeMap<u32, Item>) -> Result<(), String> {
+fn pieces_of(iloc: &[u8], items: &mut BTreeMap<u32, Item>) -> Result<(), String> {
     let mut reader = Reader(iloc);
     let version = reader.number(1)?;
     reader.number(3)?;

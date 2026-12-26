@@ -62,12 +62,10 @@ use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
 use crate::smtp_gateway::with_extension_of;
 use crate::state::{AppState, SecondFactorFor};
 
-const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 120;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub(crate) const MAX_CONNECTOR_SWEEP_FILES: usize = 32;
-const INLINE_SCAN_TIMEOUT_SECS: u64 = 30;
 /// A watched file must be this old before a scheduled sweep takes it, so a copy still in progress
 /// is left alone.
 const WATCHED_FILE_SETTLE_SECS: u64 = 5;
@@ -1619,7 +1617,7 @@ pub async fn submit_transfer(
         None
     };
 
-    let should_scan = run_scan.unwrap_or(effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
+    let should_scan = run_scan.unwrap_or(true);
     let scan = if should_scan {
         state
             .engine
@@ -1631,15 +1629,9 @@ pub async fn submit_transfer(
                 actor: user.username.clone(),
                 clearance: Some(user.classification.clone()),
                 scope: ScanScope::Full,
-                timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
+                timeout_secs: crate::seconds_to_scan(effective_bytes.len()),
             })
             .await
-    } else if effective_bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
-        ReleaseScan::not_run(format!(
-            "Payload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-            effective_bytes.len(),
-            DEFAULT_INLINE_SCAN_LIMIT_BYTES
-        ))
     } else {
         ReleaseScan::not_run(
             "Inline malware scan disabled by caller; held fail-closed for manual review",
@@ -3176,27 +3168,19 @@ async fn receive_share_upload(
     } else {
         None
     };
-    let scan = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
-        state
-            .engine
-            .scan_for_release(ReleaseScanRequest {
-                bytes: effective_bytes.clone(),
-                filename: final_filename.clone(),
-                source: format!("share:{}", share.id),
-                classification: share.classification.clone(),
-                actor: external_actor.clone(),
-                clearance: Some(state.markings().unrestricted().to_string()),
-                scope: ScanScope::Full,
-                timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
-            })
-            .await
-    } else {
-        ReleaseScan::not_run(format!(
-            "External upload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-            effective_bytes.len(),
-            DEFAULT_INLINE_SCAN_LIMIT_BYTES
-        ))
-    };
+    let scan = state
+        .engine
+        .scan_for_release(ReleaseScanRequest {
+            bytes: effective_bytes.clone(),
+            filename: final_filename.clone(),
+            source: format!("share:{}", share.id),
+            classification: share.classification.clone(),
+            actor: external_actor.clone(),
+            clearance: Some(state.markings().unrestricted().to_string()),
+            scope: ScanScope::Full,
+            timeout_secs: crate::seconds_to_scan(effective_bytes.len()),
+        })
+        .await;
 
     let mut gk_eval = evaluate_gatekeeper_isolated(
         &state,
@@ -4198,27 +4182,19 @@ async fn sweep_connector_locked(
             content_report.highest_detected_marking.as_deref(),
         );
 
-        let scan = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
-            state
-                .engine
-                .scan_for_release(ReleaseScanRequest {
-                    bytes: effective_bytes.clone(),
-                    filename: orig_name.clone(),
-                    source: connector_actor.clone(),
-                    classification: effective_src_cls.clone(),
-                    actor: connector_actor.clone(),
-                    clearance: Some(run.clearance.clone()),
-                    scope: ScanScope::Full,
-                    timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
-                })
-                .await
-        } else {
-            ReleaseScan::not_run(format!(
-                "Connector file ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-                effective_bytes.len(),
-                DEFAULT_INLINE_SCAN_LIMIT_BYTES
-            ))
-        };
+        let scan = state
+            .engine
+            .scan_for_release(ReleaseScanRequest {
+                bytes: effective_bytes.clone(),
+                filename: orig_name.clone(),
+                source: connector_actor.clone(),
+                classification: effective_src_cls.clone(),
+                actor: connector_actor.clone(),
+                clearance: Some(run.clearance.clone()),
+                scope: ScanScope::Full,
+                timeout_secs: crate::seconds_to_scan(effective_bytes.len()),
+            })
+            .await;
 
         let evaluated = evaluate_gatekeeper_isolated(
             state,
@@ -6698,7 +6674,7 @@ pub async fn ingest_diode_bundle(
             actor: admin.username.clone(),
             clearance: None,
             scope: ScanScope::LocalOnly,
-            timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
+            timeout_secs: crate::seconds_to_scan(effective_bytes.len()),
         })
         .await;
     // Scan before recording the sequence number. A recorded bundle is rejected as a replay, and a

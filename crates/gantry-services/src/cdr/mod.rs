@@ -9,6 +9,7 @@ mod html_svg;
 mod image;
 mod markdown;
 mod media;
+pub use media::recording_notes;
 mod model;
 mod odf;
 mod ole2;
@@ -37,6 +38,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::Read;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +50,28 @@ use gantry_models::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// The size in policies in which nobody chose another.
+const USUAL_INPUT: usize = 100 << 20;
+static LARGEST_FILE: AtomicUsize = AtomicUsize::new(USUAL_INPUT);
+
+/// Set the size up to which this server takes files.
+pub fn set_largest_file(bytes: usize) {
+    LARGEST_FILE.store(bytes, Ordering::Relaxed);
+}
+
+/// The size up to which this server takes files.
+pub fn largest_file() -> usize {
+    LARGEST_FILE.load(Ordering::Relaxed)
+}
+
+/// The size up to which a policy takes files. If nobody chose one, that is what the server takes.
+pub fn largest_input(policy: &CdrPolicy) -> usize {
+    match policy.sys.max_input_bytes {
+        USUAL_INPUT => largest_file(),
+        chosen => chosen,
+    }
+}
 
 use crate::hidden_orders::{hidden_orders, without_hidden_orders};
 use crate::qr_codes::shortened;
@@ -1357,7 +1381,7 @@ fn clean_with_matching_engine(
         );
     }
 
-    if bytes.len() > policy.sys.max_input_bytes {
+    if bytes.len() > largest_input(policy) {
         let mut collector = ReportCollector::new();
         collector.record_issue(
             9001,
@@ -1367,7 +1391,7 @@ fn clean_with_matching_engine(
             format!(
                 "Input size ({} bytes) exceeds policy limit ({} bytes)",
                 bytes.len(),
-                policy.sys.max_input_bytes
+                largest_input(policy)
             ),
             "high",
             ProcessingResultCode::StructuralLimitExceeded,

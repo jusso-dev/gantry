@@ -68,8 +68,15 @@ pub use tls::{load_http_tls_acceptor, load_smtp_tls_acceptor, RustlsTcpListener,
 /// Has the password that Gantry made for the first administrator, until they choose another.
 pub const BOOTSTRAP_PASSWORD_FILE: &str = "bootstrap-admin-password.txt";
 
-/// Maximum accepted HTTP request body / multipart upload size (100 MiB) on file-upload routes.
-pub const MAX_BODY_SIZE_BYTES: usize = 100 * 1024 * 1024;
+/// The largest request with a file: the file, and a little for what is around it.
+pub fn upload_limit() -> usize {
+    gantry_services::cdr::largest_file() + (1 << 20)
+}
+
+/// How long a malware scan before a release may take. Larger files take longer.
+pub fn seconds_to_scan(bytes: usize) -> u64 {
+    30 + bytes as u64 / (4 << 20)
+}
 /// Default global HTTP request body limit (1 MiB) for non-upload API endpoints.
 pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
@@ -228,7 +235,9 @@ async fn security_headers_and_csrf(
             120 + routes::ingest::MAX_INGEST_TIMEOUT_SECS,
         ))
     } else if path.starts_with("/api/") {
-        Some(Duration::from_secs(120))
+        // A file is scanned and cleaned before the answer.
+        let scan = seconds_to_scan(gantry_services::cdr::largest_file());
+        Some(Duration::from_secs(90 + scan))
     } else {
         None
     };

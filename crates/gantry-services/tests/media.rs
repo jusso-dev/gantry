@@ -316,3 +316,18 @@ fn damaged_files_do_no_harm() {
         }
     }
 }
+
+#[test]
+fn the_notes_are_all_but_the_pictures_and_the_sound() {
+    for name in &FILES[..8] {
+        let file = fixture(name);
+        let notes = gantry_services::recording_notes(&file).unwrap();
+        assert!(notes.len() < file.len(), "{name}");
+        let is_sound = *name == "voice.wav" || *name == "song.mp3";
+        assert!(!is_sound || notes.len() < 400, "{name}: {}", notes.len());
+    }
+    // Subtitles are between the pictures in the file, and are something that somebody wrote.
+    let notes = gantry_services::recording_notes(&fixture("camera.mp4")).unwrap();
+    assert!(has(&notes, b"Meet at the north gate") && has(&notes, b"Alex Example"));
+    assert!(gantry_services::recording_notes(b"plain text").is_none());
+}

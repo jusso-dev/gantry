@@ -130,6 +130,28 @@ pub(crate) fn kind_of(bytes: &[u8]) -> Option<Media> {
     }
 }
 
+/// Everything in a recording or a picture of a phone but the pictures and the sound: the part of it in
+/// which somebody can write. `None` if it is something else, or damaged.
+pub fn recording_notes(file: &[u8]) -> Option<Vec<u8>> {
+    let mut media = match kind_of(file)? {
+        Media::Film => mp4::places(file).ok()?,
+        Media::Picture => heif::places(file).ok()?,
+        Media::Mp3 => sound::places_in_mp3(file),
+        Media::Wav => sound::places_in_wav(file)?,
+    };
+    media.sort_unstable();
+    let (mut notes, mut at) = (Vec::new(), 0);
+    for (from, to) in media.into_iter().chain([(file.len(), file.len())]) {
+        if let Some(between) = file.get(at..from).filter(|between| !between.is_empty()) {
+            notes.extend(between);
+            // What is on both sides of a picture does not belong together.
+            notes.extend(b"\n\n\n\n");
+        }
+        at = at.max(to);
+    }
+    Some(notes)
+}
+
 impl Media {
     fn mime(self, bytes: &[u8]) -> &'static str {
         match self {

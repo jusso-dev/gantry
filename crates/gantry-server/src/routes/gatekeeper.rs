@@ -38,7 +38,6 @@ use crate::routes::transfers::refuse_if_connectors_use;
 use crate::scanners::ScannerSettings;
 use crate::state::AppState;
 
-const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FEED_IMPORT_ENTRIES: usize = 10_000;
 const DEFAULT_FEED_IMPORT_ENTRIES: usize = 5_000;
 const MAX_FEED_ERRORS: usize = 50;
@@ -329,22 +328,7 @@ pub async fn evaluate(
     let classification =
         state.declared_classification(&user, settings.classification.as_deref())?;
 
-    // Fail closed when payload > 10 MiB and run_scan is omitted so attackers cannot pad files
-    // past the inline limit to silently skip malware scanning (X-73c94dd098 / F-929ba0c5f9).
-    let should_scan = match settings.run_scan {
-        Some(explicit) => explicit,
-        None => {
-            if bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
-                return Err(ApiError::PayloadTooLarge(format!(
-                    "Payload size {} bytes exceeds default inline Gatekeeper scan limit ({DEFAULT_INLINE_SCAN_LIMIT_BYTES} bytes); pass run_scan=true to scan larger payloads",
-                    bytes.len()
-                )));
-            }
-            true
-        }
-    };
-
-    let scan = if should_scan {
+    let scan = if settings.run_scan.unwrap_or(true) {
         let request = ReleaseScanRequest {
             bytes: bytes.clone(),
             filename: final_filename.clone(),
@@ -353,7 +337,7 @@ pub async fn evaluate(
             actor: user.username.clone(),
             clearance: Some(user.classification.clone()),
             scope: ScanScope::Full,
-            timeout_secs: 30,
+            timeout_secs: crate::seconds_to_scan(bytes.len()),
         };
         Some(state.engine.scan_for_release(request).await)
     } else {
