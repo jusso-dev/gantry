@@ -45,7 +45,7 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   await other.goto(`/transfers?id=${transfer.id}`);
   await other.locator('#quarantine-justification').fill('Read it');
   await expect(other.getByText('The policy asks for this before you approve.')).toBeVisible();
-  const approve = other.getByRole('button', { name: 'Approve & release' });
+  const approve = other.getByRole('button', { name: 'Approve and release' });
   await approve.click();
   await other.getByRole('dialog').getByRole('button', { name: 'Approve and release' }).click();
   await expect(other.getByText('asks reviewers to look at the content')).toBeVisible();

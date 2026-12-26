@@ -212,9 +212,6 @@ export function HuntPage() {
         >
           Hunt
         </h1>
-        <p className="text-xs text-[var(--color-muted)] mt-1">
-          Try YARA rules on the files that Gantry still has, from submissions and transfers.
-        </p>
       </div>
 
       <section className="g-surface overflow-hidden" aria-labelledby="new-hunt">

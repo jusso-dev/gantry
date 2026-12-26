@@ -166,9 +166,6 @@ export function AccountPage() {
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
           Account & API keys
         </h1>
-        <p className="text-xs text-[var(--color-muted)] mt-0.5">
-          Profile, clearance, theme preference, and API credentials.
-        </p>
       </div>
 
       {/* Profile & Console Theme */}

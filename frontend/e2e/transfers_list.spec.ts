@@ -34,15 +34,15 @@ test('each click on Load older transfers adds some, until all are shown', async 
   await page.goto('/transfers');
 
   // All that wait are shown, though they do not fit in one page.
-  await expect(page.getByText('250 / 250 loaded')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'All 250' })).toBeVisible();
   const older = page.getByRole('button', { name: 'Load older transfers' });
   // The next page has only transfers that are shown already, so it goes on to the one after.
   await older.click();
-  await expect(page.getByText('300 / 300 loaded')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'All 300' })).toBeVisible();
   await older.click();
-  await expect(page.getByText('310 / 310', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'All 310' })).toBeVisible();
   await expect(older).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Refresh' }).click();
-  await expect(page.getByText('310 / 310', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'All 310' })).toBeVisible();
 });

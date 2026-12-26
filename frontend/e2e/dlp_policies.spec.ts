@@ -10,7 +10,7 @@ test.beforeEach(async ({ page }) => {
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page).not.toHaveURL(/\/login$/);
   await page.goto('/gatekeeper');
-  await page.getByRole('tab', { name: /DLP/ }).click();
+  await page.getByRole('tab', { name: 'Sensitive data' }).click();
 });
 
 const dialog = (page: Page) => page.getByRole('dialog');
@@ -34,7 +34,7 @@ test('a rule of my own finds what I described', async ({ page }) => {
   await expect(page.locator('#dlp-policy-select')).toHaveValue(name);
   await page.getByRole('textbox', { name: /text|sample/i }).last().fill('See docket CAB-20417.');
   await page.getByRole('button', { name: /^(Run|Scan)/ }).click();
-  await expect(page.getByText('CUSTOM-CABINET-DOCKET').first()).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'Cabinet docket' })).toBeVisible();
 
   await page.getByRole('button', { name: `Delete ${name}` }).click();
   await dialog(page).getByRole('button', { name: 'Delete policy' }).click();
@@ -49,8 +49,9 @@ test('a built-in policy can be changed and reset', async ({ page }) => {
   await dialog(page).getByLabel('Replace it with').fill('[removed]');
   await dialog(page).getByRole('button', { name: 'Save' }).click();
   await expect(dialog(page)).toHaveCount(0);
-  await expect(page.getByText('[removed]')).toBeVisible();
+  const strict = page.getByRole('row', { name: /^strict/ });
+  await expect(strict.getByRole('cell', { name: 'Redact' })).toBeVisible();
   await page.getByRole('button', { name: 'Reset strict' }).click();
   await dialog(page).getByRole('button', { name: 'Reset policy' }).click();
-  await expect(page.getByText('[removed]')).toHaveCount(0);
+  await expect(strict.getByRole('cell', { name: 'Redact' })).toHaveCount(0);
 });

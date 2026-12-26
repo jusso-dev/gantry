@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, Search } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { heuristicApi } from '../api/client';
+import { FilterInput } from '../components/FilterInput';
 import type { Heuristic } from '../api/types';
 import { useToast } from '../context/ToastContext';
-import { ScorePill } from '../components/VerdictBadge';
 
 export function HeuristicsPage() {
   const toast = useToast();
@@ -46,9 +46,6 @@ export function HeuristicsPage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             Detection heuristics
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Scoring rules, caps, ATT&CK mappings, and hit counts.
-          </p>
         </div>
         <button
           type="button"
@@ -60,33 +57,18 @@ export function HeuristicsPage() {
         </button>
       </div>
 
-      <div className="g-surface p-2.5">
-        <div className="relative max-w-md">
-          <Search
-            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
-            strokeWidth={1.75}
-          />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="Filter heuristics"
-            placeholder="Filter by heuristic ID, service, ATT&CK ID, or description…"
-            className="g-input pl-9!"
-          />
-        </div>
-      </div>
-
       <div className="g-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--color-rule)]">
+          <FilterInput label="Filter heuristics" placeholder="ID, name, service, or ATT&amp;CK technique" value={query} onChange={setQuery} />
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[680px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">ID</th>
+                <th className="px-4 py-2.5 font-medium">Name</th>
                 <th className="px-4 py-2.5 font-medium">Service</th>
-                <th className="px-4 py-2.5 font-medium">Name & description</th>
-                <th className="px-4 py-2.5 font-medium">Score</th>
-                <th className="px-4 py-2.5 font-medium text-right">Max</th>
+                <th className="px-4 py-2.5 font-medium text-right">Score</th>
                 <th className="px-4 py-2.5 font-medium">ATT&CK</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
               </tr>
@@ -94,38 +76,24 @@ export function HeuristicsPage() {
             <tbody className="divide-y divide-[var(--color-rule)]">
               {filtered.map((h) => (
                 <tr key={h.heur_id} className="g-row-hover">
-                  <td className="px-4 py-2.5 align-middle font-semibold text-[var(--color-accent)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
                     {h.heur_id}
                   </td>
-                  <td className="px-4 py-2.5 align-middle font-medium text-[var(--color-ink-2)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle">
+                    <div className="font-medium text-[var(--color-ink)]">{h.name}</div>
+                    <div className="text-[11px] text-[var(--color-muted)] mt-0.5">{h.description}</div>
+                  </td>
+                  <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
                     {h.service_name || h.heur_id.split('.')[0]}
                   </td>
-                  <td className="px-4 py-2.5 align-middle max-w-[260px] lg:max-w-md">
-                    <div className="font-semibold text-[var(--color-ink)]">{h.name}</div>
-                    <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
-                      {h.description}
-                    </div>
+                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                    {h.score}
+                    {!!h.max_score && h.max_score > h.score && (
+                      <span className="text-[var(--color-muted)]"> to {h.max_score}</span>
+                    )}
                   </td>
-                  <td className="px-4 py-2.5 align-middle whitespace-nowrap">
-                    <ScorePill score={h.score} />
-                  </td>
-                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
-                    {h.max_score ?? '—'}
-                  </td>
-                  <td className="px-4 py-2.5 align-middle">
-                    <div className="flex flex-wrap gap-1">
-                      {(h.attack_id ?? []).map((att) => (
-                        <span
-                          key={att}
-                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] text-[10px] font-medium"
-                        >
-                          {att}
-                        </span>
-                      ))}
-                      {(h.attack_id ?? []).length === 0 && (
-                        <span className="text-[var(--color-muted)]">—</span>
-                      )}
-                    </div>
+                  <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)]">
+                    {(h.attack_id ?? []).join(', ')}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                     {(h.stats?.count ?? 0).toLocaleString()}
@@ -134,8 +102,8 @@ export function HeuristicsPage() {
               ))}
               {!loading && filtered.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
-                    No heuristics registered or matching filter.
+                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--color-muted)]">
+                    No heuristic matches.
                   </td>
                 </tr>
               )}

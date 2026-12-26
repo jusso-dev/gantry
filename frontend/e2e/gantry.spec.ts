@@ -129,7 +129,7 @@ test.describe('Gantry E2E Workbench', () => {
 
     // Verify alert was generated and renders in /alerts
     await page.goto('/alerts');
-    await expect(page.getByRole('heading', { name: 'Alerts & triage' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible();
     await expect(page.getByText(/eicar-e2e\.com/i).first()).toBeVisible({ timeout: 15_000 });
   });
 
@@ -139,16 +139,15 @@ test.describe('Gantry E2E Workbench', () => {
     await expect(page.getByRole('heading', { name: 'Gatekeeper' })).toBeVisible();
     await expect(page.getByRole('tab', { name: /Profiles/i })).toBeVisible();
 
-    // Run evaluation with preloaded sample
-    await page.getByRole('button', { name: /Run evaluation/i }).click();
-    await expect(page.getByText(/Stage/i).first()).toBeVisible({ timeout: 15_000 });
+    // Check the text that is there already
+    await page.getByRole('button', { name: 'Check file' }).click();
+    await expect(page.getByRole('rowheader', { name: 'Threat score' })).toBeVisible({ timeout: 15_000 });
 
-    // Switch through DLP, SBOM & CVEs, and Threat feeds tabs
-    await page.getByRole('tab', { name: /DLP/i }).click();
+    await page.getByRole('tab', { name: 'Sensitive data' }).click();
     await expect(page.getByText(/DLP policies/i).first()).toBeVisible();
 
-    await page.getByRole('tab', { name: /SBOM & CVEs/i }).click();
-    await expect(page.getByText(/SBOM/i).first()).toBeVisible();
+    await page.getByRole('tab', { name: 'Vulnerabilities' }).click();
+    await expect(page.getByText('Drop a lock file')).toBeVisible();
 
     await page.getByRole('tab', { name: /Threat feeds/i }).click();
     await expect(page.getByText(/feed/i).first()).toBeVisible();

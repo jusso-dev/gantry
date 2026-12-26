@@ -33,7 +33,7 @@ test('an administrator makes somebody an approver, and later closes the account'
   // Giving somebody more access signs nobody out, so nothing is asked.
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(row).toContainText('Robin Reviewer');
-  await expect(row.getByText('approver', { exact: true })).toBeVisible();
+  await expect(row.getByText('Approver', { exact: true })).toBeVisible();
   // The roles that the dialog does not show are still there.
   const saved = await page.request.get(`/api/v4/user/${name}`);
   expect((await saved.json()).api_response.roles).toContain('submission_view');

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { workflowApi } from '../api/client';
 import type { AlertPriority, AlertStatus, Workflow } from '../api/types';
-import { formatRelativeTime } from '../lib/format';
+import { formatRelativeTime, inWords } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
@@ -143,11 +143,8 @@ export function WorkflowsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
-            Alert triage workflows
+            Workflows
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Automated alert labeling, priority, status, and retroactive runs.
-          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -176,12 +173,15 @@ export function WorkflowsPage() {
           <table className="w-full min-w-[640px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2.5 font-medium">Name & query</th>
-                <th className="px-4 py-2.5 font-medium">Actions applied</th>
-                <th className="px-4 py-2.5 font-medium">State</th>
+                <th className="px-4 py-2.5 font-medium">Name</th>
+                <th className="px-4 py-2.5 font-medium">What it does</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
                 <th className="px-4 py-2.5 font-medium text-right">Last seen</th>
-                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Controls</th>}
+                {isAdmin && (
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -190,48 +190,26 @@ export function WorkflowsPage() {
                 return (
                   <tr key={id} className="g-row-hover">
                     <td className="px-4 py-3 align-middle max-w-md">
-                      <div className="font-semibold text-[var(--color-ink)]">{wf.name}</div>
-                      <code className="text-[11px] font-mono text-[var(--color-accent)] break-all">
+                      <div className="font-medium text-[var(--color-ink)]">
+                        {wf.name}
+                        {!wf.enabled && (
+                          <span className="ml-3 font-normal text-[var(--verdict-suspicious)]">Paused</span>
+                        )}
+                      </div>
+                      <code className="text-[11px] font-mono text-[var(--color-muted)] break-all">
                         {wf.query}
                       </code>
                     </td>
-                    <td className="px-4 py-3 align-middle">
-                      <div className="flex flex-wrap gap-1">
-                        {wf.priority && (
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-medium">
-                            P:{wf.priority}
-                          </span>
-                        )}
-                        {wf.status && (
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] text-[10px] font-medium">
-                            S:{wf.status}
-                          </span>
-                        )}
-                        {(wf.labels ?? []).map((l) => (
-                          <span
-                            key={l}
-                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
-                          >
-                            {l}
-                          </span>
+                    <td className="px-4 py-3 align-middle text-[var(--color-ink-2)]">
+                      {[
+                        wf.priority && `Priority ${inWords(wf.priority)}`,
+                        wf.status && `Status ${inWords(wf.status)}`,
+                        wf.labels?.length && `Labels ${wf.labels.join(', ')}`,
+                      ]
+                        .filter(Boolean)
+                        .map((action) => (
+                          <div key={String(action)}>{action}</div>
                         ))}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 align-middle whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
-                          wf.enabled
-                            ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                            : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
-                        }`}
-                      >
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            wf.enabled ? 'bg-[var(--verdict-safe)]' : 'bg-[var(--color-rule-strong)]'
-                          }`}
-                        />
-                        {wf.enabled ? 'Active' : 'Paused'}
-                      </span>
                     </td>
                     <td className="px-4 py-3 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                       {(wf.hit_count ?? 0).toLocaleString()}
@@ -246,11 +224,9 @@ export function WorkflowsPage() {
                           type="button"
                           disabled={runningId === id}
                           onClick={() => void handleRunRetroactive(wf)}
-                          title="Run Retroactively against existing alerts"
                           className="g-btn-secondary h-7! px-2.5! text-[11px]!"
                         >
-                          <Play className="w-3 h-3 text-[var(--color-accent)]" strokeWidth={1.75} />
-                          {runningId === id ? 'Running…' : 'Run retroactively'}
+                          {runningId === id ? 'Running…' : 'Run on existing alerts'}
                         </button>
                         <button
                           type="button"
@@ -279,10 +255,10 @@ export function WorkflowsPage() {
               {!loading && items.length === 0 && (
                 <tr>
                   <td
-                    colSpan={isAdmin ? 6 : 5}
+                    colSpan={isAdmin ? 5 : 4}
                     className="px-4 py-12 text-center text-[var(--color-muted)]"
                   >
-                    No triage workflows configured.
+                    A workflow sets the status, priority, or labels of new alerts that match a query.
                   </td>
                 </tr>
               )}

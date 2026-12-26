@@ -54,7 +54,7 @@ function exactTime(iso: string): string {
 function OutcomeBadge({ outcome }: { outcome: string }) {
   return (
     <span
-      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${outcomeClass(outcome)}`}
+      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${outcomeClass(outcome)}`}
     >
       {outcome}
     </span>

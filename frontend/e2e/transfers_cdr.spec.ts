@@ -175,11 +175,11 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     await expect(page.getByRole('heading', { name: 'Transfers' })).toBeVisible();
 
     await page.getByRole('tab', { name: /Policies & submit/i }).click();
-    await expect(page.getByRole('heading', { name: 'Submit transfer' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Send a file' })).toBeVisible();
 
-    const policySelect = page.locator('label:has-text("Directional policy") + select').first();
-    const srcClsSelect = page.locator('label:has-text("Source classification") + select').first();
-    const dstClsSelect = page.locator('label:has-text("Target classification") + select').first();
+    const policySelect = page.locator('label:has-text("Transfer policy") + select').first();
+    const srcClsSelect = page.locator('label:has-text("Marking of the file") + select').first();
+    const dstClsSelect = page.locator('label:has-text("Marking where it goes") + select').first();
 
     // 1a. L2H transfer: lowCls -> highCls under ui-assurance-l2h -> auto-released!
     await page.locator('input[type="file"]').setInputFiles({
@@ -190,8 +190,8 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     await policySelect.selectOption('ui-assurance-l2h');
     await srcClsSelect.selectOption(lowCls);
     await dstClsSelect.selectOption(highCls);
-    await page.getByRole('button', { name: 'Submit transfer' }).click();
-    await expect(page.getByText(/Approved & released|released/i).first()).toBeVisible({
+    await page.getByRole('button', { name: 'Send file' }).click();
+    await expect(page.getByRole('region', { name: 'Outcome' }).getByText('Released')).toBeVisible({
       timeout: 20_000,
     });
 
@@ -204,8 +204,8 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     await policySelect.selectOption('ui-assurance-h2l');
     await srcClsSelect.selectOption(highCls);
     await dstClsSelect.selectOption(lowCls);
-    await page.getByRole('button', { name: 'Submit transfer' }).click();
-    await expect(page.getByText(/Pending review|quarantine/i).first()).toBeVisible({
+    await page.getByRole('button', { name: 'Send file' }).click();
+    await expect(page.getByRole('region', { name: 'Outcome' }).getByText('Held for review')).toBeVisible({
       timeout: 20_000,
     });
 
@@ -215,10 +215,9 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     await page.getByText(h2lFilename).first().click();
 
     await expect(
-      page.getByText(/Separation of duties: submitter cannot self-approve/i)
+      page.getByText('You sent this file, so somebody else has to approve it.')
     ).toBeVisible();
-    await expect(page.getByRole('button', { name: /Approve & release/i })).toBeDisabled();
-    await expect(page.locator('#quarantine-justification')).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Approve and release' })).toHaveCount(0);
 
     // 3. Sign out and sign in as independent Approver -> approve & release -> download clean SVG!
     await signOut(page);
@@ -233,18 +232,18 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     await page
       .locator('#quarantine-justification')
       .fill('Independent high-assurance H2L browser review completed');
-    await page.getByRole('button', { name: /Approve & release/i }).click();
+    await page.getByRole('button', { name: 'Approve and release' }).click();
     const question = page.getByRole('dialog', { name: 'Release this file?' });
     await expect(question).toContainText('cannot be called back');
     await question.getByRole('button', { name: 'Approve and release' }).click();
 
-    await expect(page.getByRole('button', { name: /Download released file/i })).toBeVisible({
+    await expect(page.getByRole('button', { name: `Download ${h2lFilename}` })).toBeVisible({
       timeout: 15_000,
     });
 
     // Verify downloaded clean SVG via UI has zero script/onload
     const dlPromise = page.waitForEvent('download');
-    await page.getByRole('button', { name: /Download released file/i }).click();
+    await page.getByRole('button', { name: `Download ${h2lFilename}` }).click();
     const dl = await dlPromise;
     const dlStream = await dl.createReadStream();
     expect(dlStream).not.toBeNull();

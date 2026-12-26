@@ -165,10 +165,6 @@ export function ThreatPlatforms() {
           <h2 id="threat-platforms" className="text-[13px] font-semibold text-[var(--color-ink)]">
             Threat intelligence platforms
           </h2>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Indicators from OpenCTI, MISP, and TAXII 2.1 servers go to the badlist, and off it when they are
-            withdrawn.
-          </p>
         </div>
         <button type="button" onClick={() => setEditing('new')} className="g-btn-primary h-8">
           <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />

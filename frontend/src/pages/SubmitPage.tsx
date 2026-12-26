@@ -186,9 +186,6 @@ export function SubmitPage() {
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
           Submit
         </h1>
-        <p className="text-xs text-[var(--color-muted)] mt-0.5">
-          Upload files or submit a URL, SHA-256 hash, or snippet.
-        </p>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">

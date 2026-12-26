@@ -27,11 +27,11 @@ test('a word that a policy names holds a file', async ({ page }) => {
   await dialog(page).getByRole('button', { name: 'Create policy' }).click();
   await expect(dialog(page)).toHaveCount(0);
 
-  await page.getByRole('combobox', { name: 'Directional policy' }).selectOption(name);
+  await page.getByRole('combobox', { name: 'Transfer policy' }).selectOption(name);
   await page.getByRole('button', { name: 'Paste text' }).click();
   await page.getByLabel('Text to transfer').fill('Minutes of PROJECT  wattle, Tuesday');
-  await page.getByRole('button', { name: 'Submit transfer' }).click();
-  await expect(page.getByText(/dirty.word|restricted keyword/i).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Send file' }).click();
+  await expect(page.getByText('Has a word on the list')).toBeVisible();
 
   await page.getByRole('button', { name: `Delete ${name}` }).click();
   await dialog(page).getByRole('button', { name: 'Delete policy' }).click();

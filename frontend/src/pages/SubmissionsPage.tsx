@@ -11,13 +11,14 @@ import {
 } from 'lucide-react';
 import { submissionApi } from '../api/client';
 import type { Submission } from '../api/types';
-import { deletedMessage, formatRelativeTime, formatTimestamp } from '../lib/format';
+import { deletedMessage, formatRelativeTime, formatTimestamp, submissionName } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { ConfirmModal } from '../components/Modal';
-import { ScorePill, SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
+import { SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
 import { useLiveReload } from '../hooks/useLiveReload';
+import { useUrlValue } from '../hooks/useUrlValue';
 
 type VerdictFilter = 'all' | 'malicious' | 'suspicious' | 'info' | 'safe';
 
@@ -40,9 +41,9 @@ export function SubmissionsPage() {
   const [items, setItems] = useState<Submission[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
-  const [searchInput, setSearchInput] = useState('');
-  const [activeQuery, setActiveQuery] = useState('');
-  const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>('all');
+  const [activeQuery, setActiveQuery] = useUrlValue('q');
+  const [searchInput, setSearchInput] = useState(activeQuery);
+  const [verdictFilter, setVerdictFilter] = useUrlValue('verdict', 'all');
   const [loading, setLoading] = useState(true);
   const [deleteTargetSid, setDeleteTargetSid] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -108,14 +109,11 @@ export function SubmissionsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Submissions
           </h1>
-          <p className="text-xs tabular-nums text-[var(--color-muted)] mt-1">
-            {total.toLocaleString()} submissions
-          </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <button
@@ -150,7 +148,7 @@ export function SubmissionsPage() {
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               aria-label="Filter submissions"
-              placeholder="Filter by filename, SID, hash, submitter…"
+              placeholder="Name, hash, or submitter"
               className="g-input h-8 pl-8 text-xs"
             />
           </form>
@@ -189,13 +187,13 @@ export function SubmissionsPage() {
             <thead className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
               <tr>
                 <th className="px-4 py-2.5 font-medium">Verdict</th>
-                <th className="px-4 py-2.5 font-medium">Score</th>
-                <th className="px-4 py-2.5 font-medium">Description / sample</th>
-                <th className="px-4 py-2.5 font-medium text-right">Files</th>
+                <th className="px-4 py-2.5 font-medium">Name</th>
+                <th className="px-4 py-2.5 font-medium">Submitter</th>
                 <th className="px-4 py-2.5 font-medium">Classification</th>
-                <th className="px-4 py-2.5 font-medium">State</th>
                 <th className="px-4 py-2.5 font-medium text-right">Submitted</th>
-                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                <th className="px-4 py-2.5">
+                  <span className="sr-only">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -206,32 +204,25 @@ export function SubmissionsPage() {
                   className="g-row-hover cursor-pointer"
                 >
                   <td className="px-4 py-2.5 whitespace-nowrap">
-                    <VerdictBadge score={sub.max_score} showScore={false} />
-                  </td>
-                  <td className="px-4 py-2.5 whitespace-nowrap">
-                    <ScorePill score={sub.max_score} />
+                    <VerdictBadge score={sub.max_score} compact />
                   </td>
                   <td className="px-4 py-2.5 max-w-md">
-                    <Link
-                      to={`/submission/${sub.sid}`}
-                      onClick={(e) => e.stopPropagation()}
-                      className="block font-medium text-[var(--color-ink)] truncate hover:underline"
-                    >
-                      {sub.params?.description || sub.files?.[0]?.name || sub.sid}
-                    </Link>
-                    <div className="text-[10px] text-[var(--color-muted)] flex items-center gap-2 truncate">
-                      <span className="font-mono">{sub.sid}</span>
-                      {sub.params?.submitter && <span>· {sub.params.submitter}</span>}
+                    <div className="flex items-center gap-3">
+                      <Link
+                        to={`/submission/${sub.sid}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="font-medium text-[var(--color-ink)] truncate hover:underline"
+                      >
+                        {submissionName(sub)}
+                      </Link>
+                      <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
-                    {sub.file_count}
+                  <td className="px-4 py-2.5 text-[var(--color-ink-2)] whitespace-nowrap">
+                    {sub.params?.submitter}
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
                     <ClassificationBadge classification={sub.classification} size="xs" />
-                  </td>
-                  <td className="px-4 py-2.5 whitespace-nowrap">
-                    <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                   </td>
                   <td
                     className="px-4 py-2.5 text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap"
@@ -268,7 +259,7 @@ export function SubmissionsPage() {
               {!loading && items.length === 0 && (
                 <tr>
                   <td
-                    colSpan={8}
+                    colSpan={6}
                     className="px-4 py-12 text-center text-xs text-[var(--color-muted)]"
                   >
                     No matching submissions found.
@@ -282,8 +273,7 @@ export function SubmissionsPage() {
         {/* Pagination Footer */}
         <div className="flex items-center justify-between px-4 py-2.5 border-t border-[var(--color-rule)] text-xs">
           <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-            Page <span className="text-[var(--color-ink)] font-semibold">{currentPage}</span> of{' '}
-            <span className="text-[var(--color-ink)] font-semibold">{totalPages}</span> ({total.toLocaleString()} total)
+            Page {currentPage} of {totalPages}, {total.toLocaleString()} submissions
           </span>
           <div className="flex items-center gap-1.5">
             <button
@@ -310,7 +300,7 @@ export function SubmissionsPage() {
         open={deleteTargetSid !== null}
         onClose={() => setDeleteTargetSid(null)}
         onConfirm={confirmDelete}
-        title="Delete Submission"
+        title="Delete submission"
         confirmLabel={deleting ? 'Deleting…' : 'Delete submission'}
         busy={deleting}
         message={

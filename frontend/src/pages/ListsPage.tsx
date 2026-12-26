@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { listApi } from '../api/client';
+import { FilterInput } from '../components/FilterInput';
 import type { ListEntry } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
@@ -140,11 +141,6 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             {title}
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            {isBadlist
-              ? 'Known-malicious hashes and IOCs triggering immediate malicious verdicts.'
-              : 'Known-benign hashes and IOCs suppressing false positives.'}
-          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -168,34 +164,23 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
         </div>
       </div>
 
-      <div className="g-surface p-2.5">
-        <div className="relative max-w-md">
-          <Search
-            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
-            strokeWidth={1.75}
-          />
-          <input
-            type="text"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            aria-label="Filter"
-            placeholder="Filter by hash, tag type, or value…"
-            className="g-input pl-9!"
-          />
-        </div>
-      </div>
-
       <div className="g-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--color-rule)]">
+          <FilterInput label="Filter" placeholder="Hash, tag, or value" value={filter} onChange={setFilter} />
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[640px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Enabled</th>
-                <th className="px-4 py-2.5 font-medium">Type</th>
-                <th className="px-4 py-2.5 font-medium">Indicator (hash / tag)</th>
-                <th className="px-4 py-2.5 font-medium">Sources & reason</th>
+                <th className="px-4 py-2.5 font-medium">Hash or tag</th>
+                <th className="px-4 py-2.5 font-medium">Reason</th>
                 <th className="px-4 py-2.5 font-medium text-right">Added</th>
-                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Actions</th>}
+                {isAdmin && (
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -234,11 +219,6 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                         />
                       </button>
                     </td>
-                    <td className="px-4 py-2.5 align-middle uppercase text-[10px] font-medium whitespace-nowrap">
-                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]">
-                        {kindType}
-                      </span>
-                    </td>
                     <td
                       className={`px-4 py-2.5 align-middle text-[var(--color-ink)] max-w-md truncate ${
                         kindType === 'tag' ? '' : 'font-mono'
@@ -251,7 +231,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                       className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] max-w-xs truncate"
                       title={reasons || undefined}
                     >
-                      {reasons || '—'}
+                      {reasons}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(entry.added)}
@@ -275,10 +255,14 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
               {!loading && filtered.length === 0 && (
                 <tr>
                   <td
-                    colSpan={isAdmin ? 6 : 5}
+                    colSpan={isAdmin ? 5 : 4}
                     className="px-4 py-12 text-center text-[var(--color-muted)]"
                   >
-                    No {kind} entries found.
+                    {items.length > 0
+                      ? 'No entry matches.'
+                      : isBadlist
+                        ? 'A file with a hash on this list is malicious, whatever the scanners say.'
+                        : 'A file with a hash on this list is safe, whatever the scanners say.'}
                   </td>
                 </tr>
               )}
@@ -290,7 +274,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={`Add ${title} Entry`}
+        title={`Add to ${title.toLowerCase()}`}
         footer={
           <>
             <button

@@ -1,31 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Crosshair, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Crosshair, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { signatureApi } from '../api/client';
+import { FilterInput } from '../components/FilterInput';
 import type { Signature, SignatureStatus } from '../api/types';
-import { formatRelativeTime } from '../lib/format';
+import { formatRelativeTime, inWords } from '../lib/format';
 import type { RuleHandover, SignatureDraft } from '../lib/huntDraft';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
 import { Field } from '../components/Field';
 
-const STATUS_CYCLE: Record<SignatureStatus, SignatureStatus> = {
-  DEPLOYED: 'NOISY',
-  NOISY: 'DISABLED',
-  DISABLED: 'DEPLOYED',
-};
-
-function sigStatusClass(status: SignatureStatus): string {
-  switch (status) {
-    case 'DEPLOYED':
-      return 'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]';
-    case 'NOISY':
-      return 'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border-[var(--verdict-suspicious-rule)]';
-    case 'DISABLED':
-      return 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]';
-  }
-}
+const STATUSES: SignatureStatus[] = ['DEPLOYED', 'NOISY', 'DISABLED'];
 
 const DEFAULT_YARA = `rule Custom_Suspicious_Rule {
     meta:
@@ -144,12 +130,11 @@ export function SignaturesPage() {
     }
   };
 
-  const handleCycleStatus = async (sig: Signature) => {
-    const next = STATUS_CYCLE[sig.status] ?? 'DEPLOYED';
+  const changeStatus = async (sig: Signature, next: SignatureStatus) => {
     try {
       await signatureApi.changeStatus(sig.id, next);
       setItems((prev) => prev.map((s) => (s.id === sig.id ? { ...s, status: next } : s)));
-      toast.success(`${sig.name} -> ${next}`);
+      toast.success(`${sig.name}: ${inWords(next)}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to change status');
     }
@@ -177,9 +162,6 @@ export function SignaturesPage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             YARA signatures
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Manage detection rules, deployment status, and custom YARA.
-          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -203,73 +185,53 @@ export function SignaturesPage() {
         </div>
       </div>
 
-      <div className="g-surface p-2.5">
-        <div className="relative max-w-md">
-          <Search
-            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
-            strokeWidth={1.75}
-          />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="Filter signatures"
-            placeholder="Filter signatures by name, source, status…"
-            className="g-input pl-9!"
-          />
-        </div>
-      </div>
-
       <div className="g-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--color-rule)]">
+          <FilterInput label="Filter signatures" placeholder="Name, source, or status" value={query} onChange={setQuery} />
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[680px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Rule</th>
                 <th className="px-4 py-2.5 font-medium">Status</th>
-                <th className="px-4 py-2.5 font-medium">Rule name</th>
                 <th className="px-4 py-2.5 font-medium">Source</th>
-                <th className="px-4 py-2.5 font-medium">Type</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
                 <th className="px-4 py-2.5 font-medium text-right">Modified</th>
-                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Actions</th>}
+                {isAdmin && (
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
               {items.map((sig) => (
                 <tr key={sig.id} className="g-row-hover">
+                  <td className="px-4 py-2.5 align-middle">
+                    <div className="font-medium text-[var(--color-ink)]">{sig.name}</div>
+                    <div className="text-[11px] text-[var(--color-muted)] mt-0.5">{sig.description}</div>
+                  </td>
                   <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     {isAdmin ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleCycleStatus(sig)}
-                        title="Click to cycle DEPLOYED -> NOISY -> DISABLED"
-                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold cursor-pointer transition-opacity duration-[140ms] hover:opacity-80 ${sigStatusClass(sig.status)}`}
+                      <select
+                        value={sig.status}
+                        onChange={(e) => void changeStatus(sig, e.target.value as SignatureStatus)}
+                        aria-label={`Status of ${sig.name}`}
+                        className="g-input h-7! w-auto! text-xs"
                       >
-                        {sig.status}
-                      </button>
+                        {STATUSES.map((status) => (
+                          <option key={status} value={status}>
+                            {inWords(status)}
+                          </option>
+                        ))}
+                      </select>
                     ) : (
-                      <span
-                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${sigStatusClass(sig.status)}`}
-                      >
-                        {sig.status}
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5 align-middle">
-                    <div className="font-semibold text-[var(--color-ink)]">
-                      {sig.name}
-                    </div>
-                    {sig.description && (
-                      <div className="text-[11px] text-[var(--color-muted)] truncate max-w-[260px] xl:max-w-sm 2xl:max-w-md mt-0.5">
-                        {sig.description}
-                      </div>
+                      inWords(sig.status)
                     )}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
-                    {sig.source}
-                  </td>
-                  <td className="px-4 py-2.5 align-middle uppercase text-[11px] text-[var(--color-muted)] whitespace-nowrap">
-                    {sig.sig_type || sig.type || 'yara'}
+                    {sig.source === 'gantry_builtin' ? 'Built-in' : sig.source}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                     {(sig.stats?.count ?? 0).toLocaleString()}
@@ -323,7 +285,7 @@ export function SignaturesPage() {
               {!loading && items.length === 0 && (
                 <tr>
                   <td
-                    colSpan={isAdmin ? 7 : 6}
+                    colSpan={isAdmin ? 6 : 5}
                     className="px-4 py-12 text-center text-[var(--color-muted)]"
                   >
                     {isAdmin

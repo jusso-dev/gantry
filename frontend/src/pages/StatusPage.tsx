@@ -474,9 +474,6 @@ export function StatusPage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             System status
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Runtime health, datastore inventory, SIEM sinks, and endpoints.
-          </p>
         </div>
         <button
           type="button"
@@ -510,7 +507,7 @@ export function StatusPage() {
           </div>
           <div className="mt-1 flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-[var(--verdict-safe)] shrink-0" />
-            <span className="text-lg font-bold uppercase text-[var(--verdict-safe)]">
+            <span className="text-lg font-bold text-[var(--verdict-safe)]">
               {status?.status || 'ONLINE'}
             </span>
           </div>
@@ -566,7 +563,7 @@ export function StatusPage() {
                     : 'bg-[var(--verdict-suspicious)]'
               }`}
             />
-            <span className="text-sm font-bold uppercase text-[var(--color-ink)] truncate">
+            <span className="text-sm font-bold text-[var(--color-ink)] truncate">
               {status?.sandbox_mode?.includes('seccomp-bpf')
                 ? 'SECCOMP-BPF'
                 : status?.sandbox_mode?.startsWith('out-of-process')
@@ -599,7 +596,7 @@ export function StatusPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
                 icap?.enabled
                   ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
                   : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
@@ -805,9 +802,6 @@ export function StatusPage() {
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
               Antivirus &amp; threat intelligence engines
             </h2>
-            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Live configuration &amp; reachability matrix — distinguishes active scanners from unconfigured no-op services.
-            </p>
           </div>
           <div className="flex items-center gap-2">
             {avHealth?.summary && (
@@ -883,7 +877,7 @@ export function StatusPage() {
                           {badgeMeta.label}
                         </span>
                         {eng.fail_closed && (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold uppercase">
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold">
                             Fail-Closed
                           </span>
                         )}
@@ -950,9 +944,6 @@ export function StatusPage() {
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
               Microsoft Defender for Endpoint (MDE)
             </h2>
-            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              On-prem mdatp/MpCmdRun engine, geo-pinned cloud reputation, and closed-loop indicator blocking.
-            </p>
           </div>
           <span className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)]">
             <span
@@ -1112,9 +1103,6 @@ export function StatusPage() {
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
               SIEM / Sentinel output sinks
             </h2>
-            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Forward verdicts, alerts, and, if chosen, the audit log to Sentinel, Syslog, Elastic, or webhooks.
-            </p>
           </div>
           {isAdmin ? (
             <button

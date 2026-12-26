@@ -6,14 +6,14 @@ import {
   ExternalLink,
   Plus,
   RefreshCw,
-  Search,
   UserCheck,
   X,
   Download,
 } from 'lucide-react';
 import { alertApi } from '../api/client';
-import type { Alert, AlertPriority, AlertStatistics, AlertStatus } from '../api/types';
-import { bytesToSize, formatRelativeTime, formatTimestamp } from '../lib/format';
+import { FilterInput } from '../components/FilterInput';
+import type { Alert, AlertPriority, AlertStatus } from '../api/types';
+import { bytesToSize, formatRelativeTime, formatTimestamp, inWords } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
@@ -23,37 +23,16 @@ import { Field } from '../components/Field';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../hooks/useConfirm';
 import { useLiveReload } from '../hooks/useLiveReload';
+import { useUrlValue } from '../hooks/useUrlValue';
 
 const STATUSES: AlertStatus[] = ['ASSESS', 'TRIAGED', 'MALICIOUS', 'NON-MALICIOUS'];
 const PRIORITIES: AlertPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
 
-function priorityBadgeClass(p?: string | null): string {
-  switch (p) {
-    case 'CRITICAL':
-      return 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]';
-    case 'HIGH':
-      return 'bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] border-[var(--verdict-malicious-rule)]';
-    case 'MEDIUM':
-      return 'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border-[var(--verdict-suspicious-rule)]';
-    case 'LOW':
-      return 'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]';
-    default:
-      return 'bg-[var(--color-paper-inset)] text-[var(--color-muted)] border-[var(--color-rule)]';
-  }
-}
-
-function statusBadgeClass(s?: string | null): string {
-  switch (s) {
-    case 'MALICIOUS':
-      return 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]';
-    case 'NON-MALICIOUS':
-      return 'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]';
-    case 'TRIAGED':
-      return 'bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] border-[var(--verdict-info-rule)]';
-    default:
-      return 'bg-[var(--color-paper-3)] text-[var(--color-ink-2)] border-[var(--color-rule-strong)]';
-  }
-}
+/** Only what cannot wait stands out. */
+const priorityClass = (priority?: string | null) =>
+  priority === 'CRITICAL' || priority === 'HIGH'
+    ? 'font-medium text-[var(--verdict-critical)]'
+    : 'text-[var(--color-ink-2)]';
 
 function getMaliciousVotes(a: Alert): string[] {
   if (Array.isArray(a.verdict_malicious)) return a.verdict_malicious;
@@ -78,16 +57,14 @@ export function AlertsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [total, setTotal] = useState(0);
-  const [stats, setStats] = useState<AlertStatistics | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Filters
-  const [queryInput, setQueryInput] = useState('');
-  const [q, setQ] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [priorityFilter, setPriorityFilter] = useState('');
-  const [verdictFilter, setVerdictFilter] = useState('');
+  const [q, setQ] = useUrlValue('q');
+  const [queryInput, setQueryInput] = useState(q);
+  const [statusFilter, setStatusFilter] = useUrlValue('status');
+  const [priorityFilter, setPriorityFilter] = useUrlValue('priority');
+  const [verdictFilter, setVerdictFilter] = useUrlValue('verdict');
 
   // Selection & Batch
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -100,25 +77,15 @@ export function AlertsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [listRes, statsRes] = await Promise.allSettled([
-        alertApi.list({
-          q: q || undefined,
-          status: statusFilter || undefined,
-          priority: priorityFilter || undefined,
-          verdict: verdictFilter || undefined,
-          rows: 50,
-          offset: 0,
-        }),
-        alertApi.statistics(),
-      ]);
-
-      if (listRes.status === 'fulfilled') {
-        setAlerts(listRes.value.items ?? []);
-        setTotal(listRes.value.total ?? (listRes.value.items?.length ?? 0));
-      }
-      if (statsRes.status === 'fulfilled') {
-        setStats(statsRes.value);
-      }
+      const found = await alertApi.list({
+        q: q || undefined,
+        status: statusFilter || undefined,
+        priority: priorityFilter || undefined,
+        verdict: verdictFilter || undefined,
+        rows: 50,
+        offset: 0,
+      });
+      setAlerts(found.items ?? []);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load alerts');
     } finally {
@@ -199,7 +166,7 @@ export function AlertsPage() {
   const handleSetPriority = async (alertId: string, priority: AlertPriority) => {
     try {
       await alertApi.setPriority(alertId, priority);
-      toast.success(`Priority updated to ${priority}`);
+      toast.success(`Priority: ${inWords(priority)}`);
       await refreshActiveAlert(alertId);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to update priority');
@@ -272,20 +239,13 @@ export function AlertsPage() {
     }
   };
 
-  const statusEntries = Object.entries(stats?.by_status ?? {});
-  const priorityEntries = Object.entries(stats?.by_priority ?? {});
-  const verdictEntries = Object.entries(stats?.by_verdict ?? {});
-
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
-            Alerts & triage
+            Alerts
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Review escalated detections, verdicts, and alert queues.
-          </p>
         </div>
         <button
           type="button"
@@ -295,143 +255,6 @@ export function AlertsPage() {
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
           Refresh
         </button>
-      </div>
-
-      {/* Compact Hairline-Divided Alert Telemetry Strip */}
-      <div className="g-surface grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
-        <div className="md:col-span-2 px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Total
-          </div>
-          <div className="text-2xl font-bold tabular-nums text-[var(--color-ink)] mt-0.5">
-            {(stats?.total ?? total).toLocaleString()}
-          </div>
-        </div>
-
-        <div className="md:col-span-4 px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            By status
-          </div>
-          <div className="flex flex-wrap gap-1.5 mt-1.5">
-            {statusEntries.map(([k, v]) => (
-              <span
-                key={k}
-                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-ink-2)]"
-              >
-                <span>{k}</span>
-                <span className="font-semibold text-[var(--color-ink)]">{v}</span>
-              </span>
-            ))}
-            {statusEntries.length === 0 && (
-              <span className="text-xs text-[var(--color-muted)]">—</span>
-            )}
-          </div>
-        </div>
-
-        <div className="md:col-span-3 px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            By priority
-          </div>
-          <div className="flex flex-wrap gap-1.5 mt-1.5">
-            {priorityEntries.map(([k, v]) => (
-              <span
-                key={k}
-                className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-medium tabular-nums ${priorityBadgeClass(k)}`}
-              >
-                <span>{k}</span>
-                <span className="font-semibold">{v}</span>
-              </span>
-            ))}
-            {priorityEntries.length === 0 && (
-              <span className="text-xs text-[var(--color-muted)]">—</span>
-            )}
-          </div>
-        </div>
-
-        <div className="md:col-span-3 px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            By verdict
-          </div>
-          <div className="flex flex-wrap gap-1.5 mt-1.5">
-            {verdictEntries.map(([k, v]) => (
-              <span
-                key={k}
-                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-ink-2)]"
-              >
-                <span className="uppercase">{k}</span>
-                <span className="font-semibold text-[var(--color-ink)]">{v}</span>
-              </span>
-            ))}
-            {verdictEntries.length === 0 && (
-              <span className="text-xs text-[var(--color-muted)]">—</span>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Filter Controls */}
-      <div className="g-surface p-2.5 flex flex-wrap items-center gap-2">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            setQ(queryInput.trim());
-          }}
-          className="relative flex-1 min-w-[220px]"
-        >
-          <Search
-            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
-            strokeWidth={1.75}
-          />
-          <input
-            type="text"
-            value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
-            aria-label="Filter alerts"
-            placeholder="Filter alerts (filename, hash, IOC, label)…"
-            className="g-input pl-9!"
-          />
-        </form>
-
-        <select
-          aria-label="Status"
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="g-input w-auto! min-w-[136px] text-xs"
-        >
-          <option value="">All Statuses</option>
-          {STATUSES.map((s) => (
-            <option key={s} value={s}>
-              {s}
-            </option>
-          ))}
-        </select>
-
-        <select
-          aria-label="Priority"
-          value={priorityFilter}
-          onChange={(e) => setPriorityFilter(e.target.value)}
-          className="g-input w-auto! min-w-[136px] text-xs"
-        >
-          <option value="">All Priorities</option>
-          {PRIORITIES.map((p) => (
-            <option key={p} value={p}>
-              {p}
-            </option>
-          ))}
-        </select>
-
-        <select
-          aria-label="Verdict"
-          value={verdictFilter}
-          onChange={(e) => setVerdictFilter(e.target.value)}
-          className="g-input w-auto! min-w-[130px] text-xs"
-        >
-          <option value="">All Verdicts</option>
-          <option value="malicious">Malicious</option>
-          <option value="suspicious">Suspicious</option>
-          <option value="info">Info</option>
-          <option value="safe">Safe</option>
-        </select>
       </div>
 
       {/* Inline Batch Action Bar */}
@@ -449,10 +272,10 @@ export function AlertsPage() {
             }}
             className="g-input h-8! w-auto! text-xs"
           >
-            <option value="">Set Status…</option>
+            <option value="">Set status…</option>
             {STATUSES.map((s) => (
               <option key={s} value={s}>
-                {s}
+                {inWords(s)}
               </option>
             ))}
           </select>
@@ -465,10 +288,10 @@ export function AlertsPage() {
             }}
             className="g-input h-8! w-auto! text-xs"
           >
-            <option value="">Set Priority…</option>
+            <option value="">Set priority…</option>
             {PRIORITIES.map((p) => (
               <option key={p} value={p}>
-                {p}
+                {inWords(p)}
               </option>
             ))}
           </select>
@@ -511,6 +334,60 @@ export function AlertsPage() {
 
       {/* Alerts Ledger Table */}
       <div className="g-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--color-rule)] flex flex-wrap items-center gap-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setQ(queryInput.trim());
+            }}
+            className="contents"
+          >
+            <FilterInput
+              label="Filter alerts"
+              placeholder="Name, hash, indicator, or label"
+              value={queryInput}
+              onChange={setQueryInput}
+            />
+          </form>
+          <select
+            aria-label="Status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="g-input h-8! w-auto! text-xs ml-auto"
+          >
+            <option value="">Any status</option>
+            {STATUSES.map((s) => (
+              <option key={s} value={s}>
+                {inWords(s)}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Priority"
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}
+            className="g-input h-8! w-auto! text-xs"
+          >
+            <option value="">Any priority</option>
+            {PRIORITIES.map((p) => (
+              <option key={p} value={p}>
+                {inWords(p)}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Verdict"
+            value={verdictFilter}
+            onChange={(e) => setVerdictFilter(e.target.value)}
+            className="g-input h-8! w-auto! text-xs"
+          >
+            <option value="">Any verdict</option>
+            <option value="malicious">Malicious</option>
+            <option value="suspicious">Suspicious</option>
+            <option value="info">Info</option>
+            <option value="safe">Safe</option>
+          </select>
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[700px] text-xs text-left border-collapse">
             <thead>
@@ -525,7 +402,7 @@ export function AlertsPage() {
                   />
                 </th>
                 <th className="px-3 py-2.5 font-medium">Verdict</th>
-                <th className="px-3 py-2.5 font-medium">Sample & labels</th>
+                <th className="px-3 py-2.5 font-medium">Name</th>
                 <th className="px-3 py-2.5 font-medium">Priority</th>
                 <th className="px-3 py-2.5 font-medium">Status</th>
                 <th className="px-3 py-2.5 font-medium">Owner</th>
@@ -569,14 +446,11 @@ export function AlertsPage() {
                           e.stopPropagation();
                           setActiveAlert(al);
                         }}
-                        className="block max-w-full font-semibold text-left text-[var(--color-ink)] truncate cursor-pointer hover:underline"
+                        className="block max-w-full font-medium text-left text-[var(--color-ink)] truncate cursor-pointer hover:underline"
                       >
                         {al.file?.name || al.alert_id}
                       </button>
                       <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                        <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                          {al.file?.sha256?.slice(0, 14)}
-                        </span>
                         {(al.labels ?? []).slice(0, 4).map((lbl) => (
                           <span
                             key={lbl}
@@ -588,21 +462,13 @@ export function AlertsPage() {
                       </div>
                     </td>
                     <td className="px-3 py-2.5 align-middle whitespace-nowrap">
-                      <span
-                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${priorityBadgeClass(al.priority)}`}
-                      >
-                        {al.priority || 'UNSET'}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2.5 align-middle whitespace-nowrap">
-                      <span
-                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${statusBadgeClass(al.status)}`}
-                      >
-                        {al.status || 'ASSESS'}
-                      </span>
+                      <span className={priorityClass(al.priority)}>{inWords(al.priority)}</span>
                     </td>
                     <td className="px-3 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
-                      {al.owner || '—'}
+                      {inWords(al.status || 'ASSESS')}
+                    </td>
+                    <td className="px-3 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
+                      {al.owner}
                     </td>
                     <td className="px-3 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(al.reporting_ts || al.ts)}
@@ -626,7 +492,7 @@ export function AlertsPage() {
       <SlideOver
         open={activeAlert !== null}
         onClose={closeDrawer}
-        title={activeAlert?.file?.name || 'Alert Details'}
+        title={activeAlert?.file?.name || 'Alert'}
         subtitle={activeAlert?.alert_id}
         headerExtra={
           activeAlert && (
@@ -679,7 +545,7 @@ export function AlertsPage() {
                     {!activeAlert.status && <option value="">Not set</option>}
                     {STATUSES.map((s) => (
                       <option key={s} value={s}>
-                        {s}
+                        {inWords(s)}
                       </option>
                     ))}
                   </select>
@@ -695,7 +561,7 @@ export function AlertsPage() {
                     {!activeAlert.priority && <option value="">Not set</option>}
                     {PRIORITIES.map((p) => (
                       <option key={p} value={p}>
-                        {p}
+                        {inWords(p)}
                       </option>
                     ))}
                   </select>
@@ -704,7 +570,7 @@ export function AlertsPage() {
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <span className="text-[11px] font-medium text-[var(--color-muted)] mr-auto">
-                  Analyst verdict vote
+                  Your verdict
                 </span>
                 <button
                   type="button"
@@ -720,7 +586,7 @@ export function AlertsPage() {
                   className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-safe-rule)] whitespace-nowrap"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  Non-Malicious ({getNonMaliciousVotes(activeAlert).length})
+                  Not malicious ({getNonMaliciousVotes(activeAlert).length})
                 </button>
               </div>
             </section>
@@ -761,7 +627,8 @@ export function AlertsPage() {
                   type="text"
                   value={newLabel}
                   onChange={(e) => setNewLabel(e.target.value)}
-                  placeholder="Add label (e.g. PHISHING, RANSOMWARE)…"
+                  placeholder="PHISHING"
+                  aria-label="Label"
                   className="g-input flex-1 text-xs"
                 />
                 <button type="submit" className="g-btn-primary">
@@ -774,15 +641,15 @@ export function AlertsPage() {
             {/* Section 3: File Hashes & Info */}
             <section className="py-5 space-y-2.5">
               <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                File hashes & metadata
+                File
               </h3>
               <div className="g-surface-inset divide-y divide-[var(--color-rule)]">
                 <div className="flex items-center justify-between gap-2 px-3 py-2">
                   <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                    Type / size
+                    Type and size
                   </span>
                   <span className="text-[11px] font-medium tabular-nums text-[var(--color-ink)]">
-                    {activeAlert.file?.file_type || activeAlert.file?.type || 'unknown'} ·{' '}
+                    {activeAlert.file?.file_type || activeAlert.file?.type || 'unknown'},{' '}
                     {bytesToSize(activeAlert.file?.size)}
                   </span>
                 </div>
@@ -790,8 +657,8 @@ export function AlertsPage() {
                   (h) =>
                     activeAlert.file?.[h] && (
                       <div key={h} className="flex items-center justify-between gap-2 px-3 py-2">
-                        <span className="text-[10px] font-semibold uppercase text-[var(--color-muted)] shrink-0">
-                          {h}
+                        <span className="text-[10px] font-semibold text-[var(--color-muted)] shrink-0">
+                          {{ sha256: 'SHA-256', sha1: 'SHA-1', md5: 'MD5' }[h]}
                         </span>
                         <span className="font-mono text-[11px] text-[var(--color-ink)] truncate flex-1 text-right">
                           {activeAlert.file[h]}
@@ -807,27 +674,21 @@ export function AlertsPage() {
             {activeAlert.al && (
               <section className="py-5 space-y-3">
                 <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                  Indicators & detections
+                  Indicators
                 </h3>
                 {(
                   [
                     {
                       label: 'Attribution',
                       items: activeAlert.al.attrib,
-                      chipClass:
-                        'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]',
                     },
                     {
                       label: 'YARA',
                       items: activeAlert.al.yara,
-                      chipClass:
-                        'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]',
                     },
                     {
                       label: 'AV / Signatures',
                       items: activeAlert.al.av,
-                      chipClass:
-                        'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]',
                     },
                     {
                       label: 'MITRE ATT&CK',
@@ -835,20 +696,14 @@ export function AlertsPage() {
                         ...(activeAlert.attack_patterns ?? []),
                         ...(activeAlert.al.attack ?? []),
                       ],
-                      chipClass:
-                        'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
                     },
                     {
                       label: 'Heuristics',
                       items: activeAlert.heuristics,
-                      chipClass:
-                        'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
                     },
                     {
                       label: 'Behaviors',
                       items: activeAlert.al.behavior,
-                      chipClass:
-                        'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]',
                     },
                     {
                       label: 'Domains',
@@ -857,8 +712,6 @@ export function AlertsPage() {
                         ...(activeAlert.al.domain_static ?? []),
                         ...(activeAlert.al.domain_dynamic ?? []),
                       ],
-                      chipClass:
-                        'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink)]',
                     },
                     {
                       label: 'IP Addresses',
@@ -867,8 +720,6 @@ export function AlertsPage() {
                         ...(activeAlert.al.ip_static ?? []),
                         ...(activeAlert.al.ip_dynamic ?? []),
                       ],
-                      chipClass:
-                        'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink)]',
                     },
                     {
                       label: 'URLs / URIs',
@@ -877,10 +728,8 @@ export function AlertsPage() {
                         ...(activeAlert.al.uri_static ?? []),
                         ...(activeAlert.al.uri_dynamic ?? []),
                       ],
-                      chipClass:
-                        'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink)]',
                     },
-                  ] as Array<{ label: string; items?: string[]; chipClass: string }>
+                  ] as Array<{ label: string; items?: string[] }>
                 )
                   .filter((g) => g.items && g.items.length > 0)
                   .map((group) => (
@@ -892,7 +741,7 @@ export function AlertsPage() {
                         {Array.from(new Set(group.items)).map((val) => (
                           <span
                             key={val}
-                            className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[11px] break-all ${group.chipClass}`}
+                            className="px-2 py-0.5 rounded-[var(--radius-xs)] bg-[var(--color-paper-inset)] text-[11px] text-[var(--color-ink)] break-all"
                           >
                             {val}
                           </span>

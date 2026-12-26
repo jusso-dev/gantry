@@ -120,9 +120,6 @@ export function ServicesPage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             Analysis services
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Staged execution order: FILTER → EXTRACT → CORE → SECONDARY → POST.
-          </p>
         </div>
         <div className="flex items-center gap-3">
           {services.length > 0 && (
@@ -184,7 +181,6 @@ export function ServicesPage() {
                 <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
                   Stage {group.stageNumber}
                 </span>
-                <span className="text-[var(--color-rule-strong)]">·</span>
                 <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
                   {group.stage}
                 </h2>
@@ -219,7 +215,7 @@ export function ServicesPage() {
                           {svc.is_external && (
                             <span
                               title="External worker service"
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold uppercase"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold"
                             >
                               <Globe className="w-3 h-3" strokeWidth={1.75} />
                               Ext
@@ -349,7 +345,7 @@ export function ServicesPage() {
                             {svc.is_external && (
                               <span
                                 title="External worker service"
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold uppercase"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold"
                               >
                                 <Globe className="w-3 h-3" strokeWidth={1.75} />
                                 Ext
@@ -398,7 +394,6 @@ export function ServicesPage() {
                             >
                               {svc.accepts || '.*'}
                             </span>
-                            <span className="text-[var(--color-rule-strong)]">·</span>
                             <span className="tabular-nums text-[var(--color-muted)] shrink-0">
                               {svc.timeout}s
                             </span>

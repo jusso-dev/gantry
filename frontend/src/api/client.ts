@@ -2,7 +2,6 @@ import type {
   AddSinkPayload,
   Alert,
   AlertPriority,
-  AlertStatistics,
   AlertStatus,
   AnalysisError,
   AnalysisResult,
@@ -307,7 +306,6 @@ export const alertApi = {
     } = {}
   ) => apiRequest<PaginatedResponse<Alert>>(`/api/v4/alert/${buildQuery(params)}`),
   get: (alertId: string) => apiRequest<Alert>(`/api/v4/alert/${encodeURIComponent(alertId)}/`),
-  statistics: () => apiRequest<AlertStatistics>('/api/v4/alert/statistics/'),
   addLabels: (alertId: string, labels: string[]) =>
     apiRequest<{ success: boolean }>(`/api/v4/alert/label/${encodeURIComponent(alertId)}/`, {
       method: 'POST',

@@ -4,9 +4,6 @@ import {
   Ban,
   CheckCircle2,
   Download,
-  Edit3,
-  Eye,
-  EyeOff,
   Loader2,
   Lock,
   Plus,
@@ -14,7 +11,6 @@ import {
   Save,
   Search,
   ShieldCheck,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -22,11 +18,12 @@ import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices, getTlpStyle } from '../lib/classification';
-import { bytesToSize, downloadJsonFile, formatRelativeTime } from '../lib/format';
+import { bytesToSize, downloadJsonFile } from '../lib/format';
 import { Field } from '../components/Field';
 import { DlpPolicyDialog } from '../components/DlpPolicyDialog';
 import { ThreatPlatforms } from '../components/ThreatPlatforms';
 import { useConfirm } from '../hooks/useConfirm';
+import { useUrlValue } from '../hooks/useUrlValue';
 import { BUILTIN_DLP_POLICIES } from '../lib/dlpPolicy';
 import type { DlpAction, DlpCategory, DlpPolicy, DlpSeverity } from '../lib/dlpPolicy';
 
@@ -34,7 +31,6 @@ import type { DlpAction, DlpCategory, DlpPolicy, DlpSeverity } from '../lib/dlpP
 // Local Types (100% aligned with gantry-models & gantry-services contracts)
 // ============================================================================
 
-type WorkbenchTab = 'profiles' | 'dlp' | 'sbom' | 'feeds';
 
 type GatekeeperAction = 'allow' | 'sanitize' | 'quarantine' | 'block';
 type EncryptedArchiveAction = 'allow' | 'quarantine' | 'block';
@@ -208,12 +204,12 @@ interface IocReputationResult {
 
 const STAGE_ORDER = ['true_type', 'malware_scan', 'proactive_dlp', 'deep_cdr', 'vuln_sbom'] as const;
 
-const STAGE_LABELS: Record<string, { title: string; subtitle: string }> = {
-  true_type: { title: 'True file type', subtitle: 'Magic header vs extension' },
-  malware_scan: { title: 'Threat score', subtitle: 'Local engines and archive check' },
-  proactive_dlp: { title: 'DLP', subtitle: 'Secrets, financial, and PII' },
-  deep_cdr: { title: 'CDR', subtitle: 'Structural disarm and rebuild' },
-  vuln_sbom: { title: 'SBOM & CVEs', subtitle: 'Offline OSV package check' },
+const STAGE_LABELS: Record<string, string> = {
+  true_type: 'File type',
+  malware_scan: 'Threat score',
+  proactive_dlp: 'Sensitive data',
+  deep_cdr: 'Cleaning',
+  vuln_sbom: 'Vulnerabilities',
 };
 
 const FEED_KIND_META: Record<
@@ -780,11 +776,8 @@ function GatekeeperProfilesTab({
         <div className="g-panel-header flex-wrap">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Channel profiles
+              Profiles
             </h2>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              Policies combining file type, threat score, DLP, CDR, and CVE checks.
-            </p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -813,7 +806,7 @@ function GatekeeperProfilesTab({
           </div>
         </div>
 
-        <div className="p-4">
+        <div className="overflow-x-auto">
           {loadingProfiles && profiles.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
@@ -824,135 +817,84 @@ function GatekeeperProfilesTab({
               No profiles returned by the server.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-              {profiles.map((profile) => {
-                const isSelected = evalProfileName === profile.name;
-                const metaParts = [formatSnakeLabel(profile.channel)];
-                if (profile.is_builtin) metaParts.push('Built-in');
-                if (profile.cdr_watermark) metaParts.push('Watermark');
-                return (
-                  <div
-                    key={profile.name}
-                    className={`rounded-[var(--radius-sm)] border p-3.5 flex flex-col justify-between gap-3 transition-colors duration-[var(--dur-short)] ${
-                      isSelected
-                        ? 'border-[var(--color-ink)] bg-[var(--color-accent-soft)]'
-                        : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:border-[var(--color-rule-strong)]'
-                    }`}
-                  >
-                    <div className="space-y-2.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-[13px] font-semibold text-[var(--color-ink)] font-mono truncate">
-                            {profile.name}
-                          </div>
-                          <p className="text-[11px] text-[var(--color-muted)] mt-0.5 truncate">
-                            {metaParts.join(' · ')}
-                          </p>
-                        </div>
-
-                        {isAdmin && (
-                          <div className="flex items-center gap-0.5 shrink-0">
+            <table className="w-full min-w-[820px] text-xs text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                  <th className="px-4 py-2.5 font-medium">Name</th>
+                  <th className="px-4 py-2.5 font-medium">Wrong file type</th>
+                  <th className="px-4 py-2.5 font-medium">Threat score from</th>
+                  <th className="px-4 py-2.5 font-medium">Sensitive data</th>
+                  <th className="px-4 py-2.5 font-medium">Vulnerabilities</th>
+                  <th className="px-4 py-2.5 font-medium">Locked archives</th>
+                  <th className="px-4 py-2.5 font-medium">Cleaned with</th>
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--color-rule)] text-[var(--color-ink-2)]">
+                {profiles.map((profile) => (
+                  <tr key={profile.name} className="g-row-hover">
+                    <td className="px-4 py-2.5">
+                      <span
+                        className="font-medium text-[var(--color-ink)]"
+                        title={profile.description || undefined}
+                      >
+                        {profile.name}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {!profile.verify_true_type ? 'Allow' : profile.block_on_type_mismatch ? 'Block' : 'Warn'}
+                    </td>
+                    <td className="px-4 py-2.5 tabular-nums">
+                      {profile.max_threat_score}: {formatSnakeLabel(profile.on_threat_action)}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {profile.dlp_mode === 'policy'
+                        ? `As ${profile.dlp_policy_name} says`
+                        : formatSnakeLabel(profile.dlp_mode)}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {profile.cve_gate === 'none' ? 'Allow' : `Block from ${profile.cve_gate}`}
+                    </td>
+                    <td className="px-4 py-2.5">{formatSnakeLabel(profile.encrypted_archive_action)}</td>
+                    <td className="px-4 py-2.5">
+                      {profile.cdr_enabled ? (
+                        profile.cdr_policy_name
+                      ) : (
+                        <span className="text-[var(--verdict-critical)]">Not cleaned</span>
+                      )}
+                      {profile.cdr_watermark && ', watermark'}
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      {isAdmin && (
+                        <div className="inline-flex items-center gap-1.5">
+                          {!profile.is_builtin && profile.name !== 'default' && (
                             <button
                               type="button"
-                              onClick={() => openEditEditor(profile)}
-                              className="g-btn-ghost h-7 px-1.5"
-                              title={`Edit ${profile.name}`}
-                              aria-label={`Edit ${profile.name}`}
+                              onClick={() => void handleDeleteProfile(profile)}
+                              disabled={deletingName === profile.name}
+                              aria-label={`Delete ${profile.name}`}
+                              className="g-btn-ghost h-7 px-2 text-[11px]"
                             >
-                              <Edit3 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                              Delete
                             </button>
-                            {!profile.is_builtin && profile.name !== 'default' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteProfile(profile)}
-                                disabled={deletingName === profile.name}
-                                className="g-btn-ghost h-7 px-1.5 text-[var(--verdict-critical)] hover:bg-[var(--verdict-critical-bg)]"
-                                title={`Delete ${profile.name}`}
-                                aria-label={`Delete ${profile.name}`}
-                              >
-                                {deletingName === profile.name ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                                ) : (
-                                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      {profile.description && (
-                        <p className="text-xs text-[var(--color-ink-2)] leading-relaxed line-clamp-2">
-                          {profile.description}
-                        </p>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openEditEditor(profile)}
+                            aria-label={`Edit ${profile.name}`}
+                            className="g-btn-secondary h-7 px-2.5 text-[11px]"
+                          >
+                            Edit
+                          </button>
+                        </div>
                       )}
-
-                      <dl className="grid grid-cols-2 gap-x-3 gap-y-2 pt-2.5 border-t border-[var(--color-rule)] text-xs">
-                        <div>
-                          <dt className="text-[11px] text-[var(--color-muted)]">File type</dt>
-                          <dd className="font-medium text-[var(--color-ink)]">
-                            {!profile.verify_true_type
-                              ? 'Off'
-                              : profile.block_on_type_mismatch
-                                ? 'Block mismatch'
-                                : 'Warn'}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className="text-[11px] text-[var(--color-muted)]">Score cap</dt>
-                          <dd className="font-medium tabular-nums text-[var(--color-ink)]">
-                            &lt; {profile.max_threat_score}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className="text-[11px] text-[var(--color-muted)]">DLP</dt>
-                          <dd>
-                            <StatusIndicator
-                              label={profile.dlp_mode === 'policy' ? 'By policy' : formatSnakeLabel(profile.dlp_mode)}
-                              tone={getActionTone(profile.dlp_mode)}
-                            />
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className="text-[11px] text-[var(--color-muted)]">CDR</dt>
-                          <dd className="font-medium text-[var(--color-ink)] truncate">
-                            {profile.cdr_enabled ? profile.cdr_policy_name : 'Off'}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className="text-[11px] text-[var(--color-muted)]">CVE gate</dt>
-                          <dd>
-                            <StatusIndicator
-                              label={formatSnakeLabel(profile.cve_gate)}
-                              tone={getSeverityTone(profile.cve_gate === 'none' ? '' : profile.cve_gate)}
-                            />
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className="text-[11px] text-[var(--color-muted)]">Encrypted / Threat</dt>
-                          <dd className="font-medium text-[var(--color-ink-2)]">
-                            {formatSnakeLabel(profile.encrypted_archive_action)} /{' '}
-                            {formatSnakeLabel(profile.on_threat_action)}
-                          </dd>
-                        </div>
-                      </dl>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setEvalProfileName(profile.name)}
-                      className={`w-full py-1.5 px-2.5 rounded-[var(--radius-sm)] border text-xs font-medium transition-colors duration-[var(--dur-short)] cursor-pointer ${
-                        isSelected
-                          ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
-                          : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-ink)] hover:bg-[var(--color-paper-3)]'
-                      }`}
-                    >
-                      {isSelected ? 'Selected in test bench' : 'Use in test bench'}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </div>
 
@@ -1230,11 +1172,8 @@ function GatekeeperProfilesTab({
         <div className="g-panel-header flex-wrap">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Evaluation test bench
+              Try a file
             </h2>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              Test a file or pasted payload against file type, threat score, DLP, CDR, and CVE checks.
-            </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -1274,7 +1213,7 @@ function GatekeeperProfilesTab({
                     : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                Paste sample
+                Paste text
               </button>
               <button
                 type="button"
@@ -1291,7 +1230,6 @@ function GatekeeperProfilesTab({
 
             {inputMode === 'paste' && (
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[var(--color-muted)]">Presets:</span>
                 {SYNTHETIC_GATEKEEPER_SAMPLES.map((sample) => (
                   <button
                     key={sample.label}
@@ -1323,8 +1261,7 @@ function GatekeeperProfilesTab({
                   type="text"
                   value={evalFilename}
                   onChange={(e) => setEvalFilename(e.target.value)}
-                  placeholder="invoice.pdf, report.csv, email.eml"
-                  className="g-input h-8 w-64 font-mono text-xs"
+                  className="g-input h-8 w-64 text-xs"
                 />
               </div>
               <textarea
@@ -1332,7 +1269,6 @@ function GatekeeperProfilesTab({
                 value={evalText}
                 onChange={(e) => setEvalText(e.target.value)}
                 aria-label="Sample text"
-                placeholder="Paste sample text, CSV, HTML, email headers, or lockfile manifest..."
                 className="g-textarea font-mono text-xs"
               />
             </div>
@@ -1342,12 +1278,7 @@ function GatekeeperProfilesTab({
                 <Upload className="w-4 h-4 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
                 <div className="min-w-0">
                   <p className="text-xs font-medium text-[var(--color-ink)] truncate">
-                    {evalFile ? evalFile.name : 'Choose a file to evaluate'}
-                  </p>
-                  <p className="text-[11px] text-[var(--color-muted)] tabular-nums">
-                    {evalFile
-                      ? `${bytesToSize(evalFile.size)} · Ready for evaluation`
-                      : 'PDF, Office, CSV, RTF, EML, HTML, SVG, images, ZIP, lockfiles, or binaries'}
+                    {evalFile ? evalFile.name : 'No file chosen'}
                   </p>
                 </div>
               </div>
@@ -1378,10 +1309,7 @@ function GatekeeperProfilesTab({
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <p className="text-[11px] text-[var(--color-muted)]">
-              Evaluates locally via <code className="font-mono">POST /api/v4/gatekeeper/evaluate</code>.
-            </p>
+          <div>
             <button
               type="button"
               onClick={() => void handleRunEvaluation()}
@@ -1393,7 +1321,7 @@ function GatekeeperProfilesTab({
               ) : (
                 <ShieldCheck className="w-4 h-4" strokeWidth={1.75} />
               )}
-              {evaluating ? 'Evaluating...' : 'Run evaluation'}
+              {evaluating ? 'Checking…' : 'Check file'}
             </button>
           </div>
 
@@ -1425,14 +1353,7 @@ function GatekeeperProfilesTab({
                         {verdictMeta.headline}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--color-ink-2)] tabular-nums">
-                      <span>
-                        Profile{' '}
-                        <strong className="font-mono font-medium text-[var(--color-ink)]">
-                          {evalResult.decision.profile_name}
-                        </strong>
-                      </span>
-                      <span className="text-[var(--color-rule-strong)]">·</span>
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[var(--color-ink-2)] tabular-nums">
                       <span>
                         Type{' '}
                         <strong className="font-mono font-medium text-[var(--color-ink)]">
@@ -1440,31 +1361,30 @@ function GatekeeperProfilesTab({
                         </strong>
                         {evalResult.decision.true_type.mismatch && (
                           <span className="ml-1 text-[var(--verdict-critical)] font-medium">
-                            (mismatch)
+                            not what its name says
                           </span>
                         )}
                       </span>
-                      <span className="text-[var(--color-rule-strong)]">·</span>
                       <span>
                         Threat score{' '}
                         <strong className="font-medium text-[var(--color-ink)]">
                           {evalResult.decision.threat_score}
                         </strong>
                       </span>
-                      <span className="text-[var(--color-rule-strong)]">·</span>
                       <span>
-                        DLP matches{' '}
+                        Sensitive data{' '}
                         <strong className="font-medium text-[var(--color-ink)]">
                           {evalResult.decision.dlp_matches}
                         </strong>
                       </span>
-                      <span className="text-[var(--color-rule-strong)]">·</span>
-                      <span>
-                        CVEs{' '}
-                        <strong className="font-medium text-[var(--color-ink)]">
-                          {evalResult.decision.cve_count}
-                        </strong>
-                      </span>
+                      {evalResult.decision.cve_count > 0 && (
+                        <span>
+                          Vulnerabilities{' '}
+                          <strong className="font-medium text-[var(--color-ink)]">
+                            {evalResult.decision.cve_count}
+                          </strong>
+                        </span>
+                      )}
                     </div>
 
                     {evalResult.decision.blocked_reasons.length > 0 && (
@@ -1494,41 +1414,27 @@ function GatekeeperProfilesTab({
                 )}
               </div>
 
-              {/* Stage Results Strip */}
-              <div>
-                <h3 className="text-xs font-semibold text-[var(--color-ink)] mb-2">
-                  Stage results
-                </h3>
-                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-1 md:grid-cols-5 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
-                  {STAGE_ORDER.map((stageKey, index) => {
+              <table className="w-full text-xs text-left">
+                <tbody className="divide-y divide-[var(--color-rule)]">
+                  {STAGE_ORDER.map((stageKey) => {
                     const outcome = stageOutcomesByKey.get(stageKey);
-                    const meta = STAGE_LABELS[stageKey];
-                    const status = outcome?.status ?? 'skipped';
                     return (
-                      <div key={stageKey} className="p-3 flex flex-col justify-between gap-2">
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="font-mono tabular-nums text-[var(--color-muted)]">
-                              0{index + 1}
-                            </span>
-                            <StatusIndicator
-                              label={formatSnakeLabel(status)}
-                              tone={getActionTone(status)}
-                            />
-                          </div>
-                          <p className="text-xs font-semibold text-[var(--color-ink)]">
-                            {meta.title}
-                          </p>
-                          <p className="text-[11px] text-[var(--color-muted)]">{meta.subtitle}</p>
-                        </div>
-                        <p className="text-[11px] text-[var(--color-ink-2)] leading-snug pt-2 border-t border-[var(--color-rule)]">
-                          {outcome?.detail || 'No detail emitted.'}
-                        </p>
-                      </div>
+                      <tr key={stageKey} className="align-top">
+                        <th className="py-2 pr-6 font-medium whitespace-nowrap text-[var(--color-ink)]">
+                          {STAGE_LABELS[stageKey]}
+                        </th>
+                        <td className="py-2 pr-6 whitespace-nowrap">
+                          <StatusIndicator
+                            label={formatSnakeLabel(outcome?.status ?? 'skipped')}
+                            tone={getActionTone(outcome?.status ?? 'skipped')}
+                          />
+                        </td>
+                        <td className="w-full py-2 text-[var(--color-ink-2)]">{outcome?.detail}</td>
+                      </tr>
                     );
                   })}
-                </div>
-              </div>
+                </tbody>
+              </table>
             </div>
           )}
         </div>
@@ -1704,9 +1610,6 @@ function ProactiveDlpTab({
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
               DLP policies
             </h2>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              Raw secrets, card numbers, AU TFN/Medicare, and US SSN values are masked before storage or display.
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1731,7 +1634,7 @@ function ProactiveDlpTab({
           </div>
         </div>
 
-        <div className="p-4">
+        <div className="overflow-x-auto">
           {loadingPolicies && policies.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
@@ -1740,7 +1643,7 @@ function ProactiveDlpTab({
           ) : loadError ? (
             <div
               role="alert"
-              className="flex items-center justify-between gap-3 text-xs text-[var(--verdict-critical)]"
+              className="flex items-center justify-between gap-3 p-4 text-xs text-[var(--verdict-critical)]"
             >
               <span>The DLP policies could not be loaded: {loadError}</span>
               <button type="button" onClick={() => void onRefreshPolicies()} className="g-btn-secondary h-8">
@@ -1748,117 +1651,73 @@ function ProactiveDlpTab({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {policies.map((policy) => {
-                const active = selectedPolicy === policy.name;
-                return (
-                  <div
-                    key={policy.name}
-                    className={`flex flex-col rounded-[var(--radius-sm)] border transition-colors duration-[var(--dur-short)] ${
-                      active
-                        ? 'border-[var(--color-ink)] bg-[var(--color-accent-soft)]'
-                        : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:border-[var(--color-rule-strong)]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setSelectedPolicy(policy.name)}
-                      className="flex-1 text-left p-3.5 space-y-2.5 cursor-pointer"
-                    >
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="min-w-0 break-words text-[13px] font-semibold font-mono text-[var(--color-ink)]">
-                          {policy.name}
-                        </span>
-                        <span className="font-mono text-[11px] text-[var(--color-muted)] truncate">
-                          {policy.redaction_marker || '[REDACTED]'}
-                        </span>
-                      </div>
-
+            <table className="w-full min-w-[720px] text-xs text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                  <th className="px-4 py-2.5 font-medium">Name</th>
+                  <th className="px-4 py-2.5 font-medium">Keys and passwords</th>
+                  <th className="px-4 py-2.5 font-medium">Card and bank numbers</th>
+                  <th className="px-4 py-2.5 font-medium">Government IDs</th>
+                  <th className="px-4 py-2.5 font-medium">Personal data</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Own rules</th>
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--color-rule)] text-[var(--color-ink-2)]">
+                {policies.map((policy) => (
+                  <tr key={policy.name} className="g-row-hover">
+                    <td className="px-4 py-2.5">
+                      <span
+                        className="font-medium text-[var(--color-ink)]"
+                        title={policy.description || undefined}
+                      >
+                        {policy.name}
+                      </span>
                       {!policy.enabled && (
-                        <p className="text-xs font-medium text-[var(--verdict-critical)]">
+                        <div className="text-[var(--verdict-critical)]">
                           Off: nothing is looked for where it is used.
-                        </p>
+                        </div>
                       )}
-
-                      {policy.description && (
-                        <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
-                          {policy.description}
-                        </p>
+                    </td>
+                    {[
+                      policy.secrets_action,
+                      policy.financial_action,
+                      policy.gov_id_action,
+                      policy.pii_action,
+                    ].map((action, column) => (
+                      <td key={column} className="px-4 py-2.5">
+                        {formatSnakeLabel(action)}
+                      </td>
+                    ))}
+                    <td className="px-4 py-2.5 text-right tabular-nums">{policy.custom_rules?.length || ''}</td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      {isAdmin && (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void removePolicy(policy.name)}
+                            aria-label={`${BUILTIN_DLP_POLICIES.includes(policy.name) ? 'Reset' : 'Delete'} ${policy.name}`}
+                            className="g-btn-ghost h-7 px-2 text-[11px]"
+                          >
+                            {BUILTIN_DLP_POLICIES.includes(policy.name) ? 'Reset' : 'Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditing(policy)}
+                            aria-label={`Edit ${policy.name}`}
+                            className="g-btn-secondary h-7 px-2.5 text-[11px]"
+                          >
+                            Edit
+                          </button>
+                        </div>
                       )}
-
-                      <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-2.5 border-t border-[var(--color-rule)] text-xs">
-                        <div className="flex items-center justify-between gap-1">
-                          <dt className="text-[var(--color-muted)]">Secrets</dt>
-                          <dd>
-                            <StatusIndicator
-                              label={formatSnakeLabel(policy.secrets_action)}
-                              tone={getActionTone(policy.secrets_action)}
-                            />
-                          </dd>
-                        </div>
-                        <div className="flex items-center justify-between gap-1">
-                          <dt className="text-[var(--color-muted)]">Financial</dt>
-                          <dd>
-                            <StatusIndicator
-                              label={formatSnakeLabel(policy.financial_action)}
-                              tone={getActionTone(policy.financial_action)}
-                            />
-                          </dd>
-                        </div>
-                        <div className="flex items-center justify-between gap-1">
-                          <dt className="text-[var(--color-muted)]" title="AU TFN / Medicare / US SSN">
-                            Gov IDs
-                          </dt>
-                          <dd>
-                            <StatusIndicator
-                              label={formatSnakeLabel(policy.gov_id_action)}
-                              tone={getActionTone(policy.gov_id_action)}
-                            />
-                          </dd>
-                        </div>
-                        <div className="flex items-center justify-between gap-1">
-                          <dt className="text-[var(--color-muted)]">PII</dt>
-                          <dd>
-                            <StatusIndicator
-                              label={formatSnakeLabel(policy.pii_action)}
-                              tone={getActionTone(policy.pii_action)}
-                            />
-                          </dd>
-                        </div>
-                      </dl>
-
-                      <div className="flex items-center justify-between text-[11px] text-[var(--color-muted)] pt-1 tabular-nums">
-                        <span>Custom rules: {policy.custom_rules?.length ?? 0}</span>
-                        <span className={active ? 'text-[var(--color-ink)] font-medium' : ''}>
-                          {active ? 'Selected' : 'Select'}
-                        </span>
-                      </div>
-                    </button>
-                    {isAdmin && (
-                      <div className="flex items-center justify-end gap-1.5 px-3.5 pb-3">
-                        <button
-                          type="button"
-                          onClick={() => void removePolicy(policy.name)}
-                          aria-label={`${BUILTIN_DLP_POLICIES.includes(policy.name) ? 'Reset' : 'Delete'} ${policy.name}`}
-                          className="g-btn-ghost h-7 px-2 text-[11px]"
-                        >
-                          {BUILTIN_DLP_POLICIES.includes(policy.name) ? 'Reset' : 'Delete'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditing(policy)}
-                          aria-label={`Edit ${policy.name}`}
-                          className="g-btn-secondary h-7 px-2.5 text-[11px]"
-                        >
-                          Edit
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </div>
       </section>
@@ -1868,11 +1727,8 @@ function ProactiveDlpTab({
         <div className="g-panel-header flex-wrap">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Scan and redact
+              Look for sensitive data
             </h2>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              Inspect plain text, CSV, HTML, DOCX, XLSX, or PDF files and optionally download redacted output.
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
@@ -1897,14 +1753,14 @@ function ProactiveDlpTab({
               </select>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--color-ink)] cursor-pointer select-none px-2.5 h-8 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)]">
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink)] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={inlineRedact}
                 onChange={(e) => setInlineRedact(e.target.checked)}
                 className="rounded border-[var(--color-rule-strong)]"
               />
-              Inline redact
+              Black out what is found
             </label>
           </div>
         </div>
@@ -1964,8 +1820,7 @@ function ProactiveDlpTab({
                   type="text"
                   value={filename}
                   onChange={(e) => setFilename(e.target.value)}
-                  placeholder="customer-export.csv"
-                  className="g-input h-8 w-64 font-mono text-xs"
+                  className="g-input h-8 w-64 text-xs"
                 />
               </div>
               <textarea
@@ -1973,7 +1828,6 @@ function ProactiveDlpTab({
                 value={sampleText}
                 onChange={(e) => setSampleText(e.target.value)}
                 aria-label="Text to scan"
-                placeholder="Paste text, CSV, HTML, or logs to scan for secrets, PANs, Gov IDs, and PII..."
                 className="g-textarea font-mono text-xs"
               />
             </div>
@@ -1983,12 +1837,7 @@ function ProactiveDlpTab({
                 <Upload className="w-4 h-4 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
                 <div className="min-w-0">
                   <p className="text-xs font-medium text-[var(--color-ink)] truncate">
-                    {uploadFile ? uploadFile.name : 'Select a document to scan'}
-                  </p>
-                  <p className="text-[11px] text-[var(--color-muted)] tabular-nums">
-                    {uploadFile
-                      ? bytesToSize(uploadFile.size)
-                      : 'Supports .txt, .csv, .html, .docx, .xlsx, .pdf'}
+                    {uploadFile ? uploadFile.name : 'No file chosen'}
                   </p>
                 </div>
               </div>
@@ -2032,7 +1881,7 @@ function ProactiveDlpTab({
               ) : (
                 <Search className="w-4 h-4" strokeWidth={1.75} />
               )}
-              {scanning ? 'Scanning...' : inlineRedact ? 'Scan & redact' : 'Scan content'}
+              {scanning ? 'Scanning…' : 'Scan'}
             </button>
           </div>
 
@@ -2045,87 +1894,45 @@ function ProactiveDlpTab({
 
           {scanResult && (
             <div className="space-y-4 pt-4 border-t border-[var(--color-rule)]">
-              {/* Flat Hairline Summary Strip */}
-              <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
-                <div className="p-3">
-                  <p className="text-[11px] text-[var(--color-muted)]">Total matches</p>
-                  <p className="mt-1 text-lg font-semibold tabular-nums text-[var(--color-ink)]">
-                    {scanResult.report.total_matches}
-                  </p>
-                </div>
-
-                <div className="p-3">
-                  <p className="text-[11px] text-[var(--color-muted)]">Highest severity</p>
-                  <div className="mt-1.5 text-xs">
-                    <StatusIndicator
-                      label={formatSnakeLabel(scanResult.report.highest_severity || 'none')}
-                      tone={getSeverityTone(scanResult.report.highest_severity)}
-                    />
-                  </div>
-                </div>
-
-                <div className="p-3">
-                  <p className="text-[11px] text-[var(--color-muted)]">Enforcement</p>
-                  <div className="mt-1.5 flex items-center gap-2 flex-wrap text-xs">
-                    <StatusIndicator
-                      label={scanResult.report.blocked ? 'Blocked' : 'Permitted'}
-                      tone={getActionTone(scanResult.report.blocked ? 'block' : 'allow')}
-                    />
-                    {scanResult.report.redacted && (
-                      <>
-                        <span className="text-[var(--color-rule-strong)]">·</span>
-                        <StatusIndicator
-                          label="Redacted"
-                          tone={getActionTone('redacted')}
-                        />
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="p-3 flex flex-col justify-between gap-1.5">
-                  <p className="text-[11px] text-[var(--color-muted)]">Redacted output</p>
-                  {scanResult.redacted_base64 ? (
-                    <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  {scanResult.report.total_matches === 0
+                    ? 'Nothing found'
+                    : `${scanResult.report.total_matches} found`}
+                  {scanResult.report.blocked && (
+                    <span className="text-[var(--verdict-critical)]">, and the file is blocked</span>
+                  )}
+                </p>
+                {scanResult.redacted_base64 && (
+                  <div className="flex items-center gap-1.5">
+                    {redactedPreviewText !== null && (
                       <button
                         type="button"
-                        onClick={() =>
-                          downloadBase64File(
-                            scanResult.redacted_base64 ?? '',
-                            scanResult.filename || `redacted_${filename}`
-                          )
-                        }
-                        className="g-btn-primary h-7 px-2.5 text-[11px]"
+                        onClick={() => setShowRedactedPreview((prev) => !prev)}
+                        className="g-btn-ghost h-8"
                       >
-                        <Download className="w-3 h-3" strokeWidth={1.75} />
-                        Download
+                        {showRedactedPreview ? 'Hide result' : 'Show result'}
                       </button>
-                      {redactedPreviewText !== null && (
-                        <button
-                          type="button"
-                          onClick={() => setShowRedactedPreview((prev) => !prev)}
-                          className="g-btn-secondary h-7 px-2 text-[11px]"
-                        >
-                          {showRedactedPreview ? (
-                            <EyeOff className="w-3 h-3" strokeWidth={1.75} />
-                          ) : (
-                            <Eye className="w-3 h-3" strokeWidth={1.75} />
-                          )}
-                          {showRedactedPreview ? 'Hide' : 'Preview'}
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <span className="text-xs text-[var(--color-muted)]">None</span>
-                  )}
-                </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadBase64File(
+                          scanResult.redacted_base64 ?? '',
+                          scanResult.filename || `redacted_${filename}`
+                        )
+                      }
+                      className="g-btn-secondary h-8"
+                    >
+                      <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      Download
+                    </button>
+                  </div>
+                )}
               </div>
 
               {showRedactedPreview && redactedPreviewText !== null && (
                 <div className="space-y-1.5">
-                  <p className="text-xs font-medium text-[var(--color-ink)]">
-                    Redacted UTF-8 preview
-                  </p>
                   <pre className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-3 text-xs font-mono text-[var(--color-ink)] whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
                     {redactedPreviewText}
                   </pre>
@@ -2133,34 +1940,18 @@ function ProactiveDlpTab({
               )}
 
               {/* Masked Findings Table */}
-              <div className="pt-2 border-t border-[var(--color-rule)]">
-                <div className="flex items-center justify-between gap-2 pb-2.5">
-                  <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                    Masked findings{' '}
-                    <span className="font-normal text-[var(--color-muted)] tabular-nums">
-                      ({scanResult.report.findings.length})
-                    </span>
-                  </h3>
-                  <span className="text-xs text-[var(--color-muted)]">
-                    Policy: <code className="font-mono text-[var(--color-ink-2)]">{scanResult.report.policy_name}</code>
-                  </span>
-                </div>
-
-                {scanResult.report.findings.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-[var(--color-muted)]">
-                    No sensitive patterns matched under this policy.
-                  </div>
-                ) : (
+              <div>
+                {scanResult.report.findings.length > 0 && (
                   <div className="overflow-x-auto border-t border-[var(--color-rule)]">
                     <table className="w-full text-xs text-left border-collapse">
                       <thead>
                         <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                          <th className="px-3 py-2 font-medium whitespace-nowrap">Rule ID</th>
+                          <th className="px-3 py-2 font-medium whitespace-nowrap">Rule</th>
                           <th className="px-3 py-2 font-medium whitespace-nowrap">Category</th>
                           <th className="px-3 py-2 font-medium whitespace-nowrap">Severity</th>
                           <th className="px-3 py-2 font-medium whitespace-nowrap">Action</th>
-                          <th className="px-3 py-2 font-medium">Location</th>
-                          <th className="px-3 py-2 font-medium">Masked preview</th>
+                          <th className="px-3 py-2 font-medium">Where</th>
+                          <th className="px-3 py-2 font-medium">Match</th>
                           <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Count</th>
                         </tr>
                       </thead>
@@ -2171,14 +1962,9 @@ function ProactiveDlpTab({
                             className="g-row-hover"
                           >
                             <td className="px-3 py-2.5 whitespace-nowrap">
-                              <div className="font-mono font-medium text-[var(--color-ink)]">
-                                {finding.rule_id}
-                              </div>
-                              {finding.rule_name && (
-                                <div className="text-[11px] text-[var(--color-muted)]">
-                                  {finding.rule_name}
-                                </div>
-                              )}
+                              <span className="text-[var(--color-ink)]" title={finding.rule_id}>
+                                {finding.rule_name || finding.rule_id}
+                              </span>
                             </td>
                             <td className="px-3 py-2.5 whitespace-nowrap text-[var(--color-ink-2)]">
                               {formatSnakeLabel(finding.category)}
@@ -2202,7 +1988,7 @@ function ProactiveDlpTab({
                               {finding.masked_match}
                             </td>
                             <td className="px-3 py-2.5 text-right tabular-nums font-medium text-[var(--color-ink)] whitespace-nowrap">
-                              ×{finding.count}
+                              {finding.count}
                             </td>
                           </tr>
                         ))}
@@ -2302,22 +2088,14 @@ function SbomVulnTab() {
     );
   }, [report, componentSearch]);
 
-  const ecosystemCount = useMemo(() => {
-    if (!report) return 0;
-    return new Set(report.components.map((c) => c.ecosystem)).size;
-  }, [report]);
-
   return (
     <div className="space-y-5">
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header flex-wrap">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              SBOM and vulnerability scanner
+              List the packages in a file, and their known vulnerabilities
             </h2>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              Extract components and generate CycloneDX 1.5 manifests from lockfiles, archives (.zip/.jar/.tar.gz), and PE binaries (.exe/.dll).
-            </p>
           </div>
 
           <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5">
@@ -2376,10 +2154,7 @@ function SbomVulnTab() {
               <p className="text-xs font-medium text-[var(--color-ink)] tabular-nums">
                 {selectedFile
                   ? `${selectedFile.name} (${bytesToSize(selectedFile.size)})`
-                  : 'Drop a lockfile, archive, or Windows PE binary here'}
-              </p>
-              <p className="text-[11px] text-[var(--color-muted)] mt-1">
-                Cargo.lock · package-lock.json · requirements.txt · pom.xml · go.mod · composer.lock · .zip / .jar / .tar.gz · .exe / .dll
+                  : 'Drop a lock file, an archive, or a Windows program here'}
               </p>
               <div className="mt-3 flex items-center justify-center gap-2">
                 <button
@@ -2409,7 +2184,7 @@ function SbomVulnTab() {
                     htmlFor="sbom-manifest-name"
                     className="text-[11px] font-medium text-[var(--color-muted)]"
                   >
-                    Manifest filename
+                    Filename
                   </label>
                   <input
                     id="sbom-manifest-name"
@@ -2420,7 +2195,6 @@ function SbomVulnTab() {
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-[var(--color-muted)]">Samples:</span>
                   {SYNTHETIC_SBOM_SAMPLES.map((s) => (
                     <button
                       key={s.label}
@@ -2429,7 +2203,7 @@ function SbomVulnTab() {
                         setManifestName(s.filename);
                         setManifestText(s.content);
                       }}
-                      className="g-btn-secondary h-7 px-2 text-[11px] font-mono"
+                      className="g-btn-secondary h-7 px-2 text-[11px]"
                     >
                       {s.label}
                     </button>
@@ -2440,16 +2214,13 @@ function SbomVulnTab() {
                 rows={6}
                 value={manifestText}
                 onChange={(e) => setManifestText(e.target.value)}
-                placeholder="Paste Cargo.lock, package-lock.json, requirements.txt, pom.xml, go.mod, or composer.lock..."
+                aria-label="Lock file"
                 className="g-textarea font-mono text-xs"
               />
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <p className="text-[11px] text-[var(--color-muted)]">
-              Matches packages against the local offline OSV advisory database.
-            </p>
+          <div>
             <button
               type="button"
               onClick={() => void handleAssess()}
@@ -2461,7 +2232,7 @@ function SbomVulnTab() {
               ) : (
                 <Search className="w-4 h-4" strokeWidth={1.75} />
               )}
-              {assessing ? 'Assessing...' : 'Assess SBOM & CVEs'}
+              {assessing ? 'Checking…' : 'Check file'}
             </button>
           </div>
 
@@ -2476,75 +2247,30 @@ function SbomVulnTab() {
 
       {report && (
         <div className="space-y-5">
-          {/* Flat Hairline Summary Strip + CycloneDX Export */}
-          <div className="g-surface overflow-hidden grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)]">
-            <div className="p-3.5">
-              <p className="text-[11px] text-[var(--color-muted)]">Components</p>
-              <p className="mt-1 text-lg font-semibold tabular-nums text-[var(--color-ink)]">
-                {report.components.length}
-              </p>
-            </div>
-            <div className="p-3.5">
-              <p className="text-[11px] text-[var(--color-muted)]">Matched CVEs</p>
-              <p
-                className={`mt-1 text-lg font-semibold tabular-nums ${
-                  report.vulnerabilities.length > 0
-                    ? 'text-[var(--verdict-critical)]'
-                    : 'text-[var(--verdict-safe)]'
-                }`}
-              >
-                {report.vulnerabilities.length}
-              </p>
-            </div>
-            <div className="p-3.5">
-              <p className="text-[11px] text-[var(--color-muted)]">Highest severity</p>
-              <div className="mt-1.5 text-xs">
-                <StatusIndicator
-                  label={formatSnakeLabel(report.highest_severity || 'none')}
-                  tone={getSeverityTone(report.highest_severity)}
-                />
-              </div>
-            </div>
-            <div className="p-3.5">
-              <p className="text-[11px] text-[var(--color-muted)]">Ecosystems</p>
-              <p className="mt-1 text-lg font-semibold tabular-nums text-[var(--color-ink)]">
-                {ecosystemCount}
-              </p>
-            </div>
-            <div className="col-span-2 lg:col-span-1 p-3.5 flex items-center justify-center">
-              <button
-                type="button"
-                onClick={() => downloadJsonFile('sbom.cdx.json', report.cyclonedx_json)}
-                className="g-btn-primary w-full"
-              >
-                <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                CycloneDX 1.5 JSON
-              </button>
-            </div>
-          </div>
-
           {/* Vulnerabilities Table */}
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header">
-              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Vulnerabilities{' '}
-                <span className="font-normal text-[var(--color-muted)] tabular-nums">
-                  ({report.vulnerabilities.length})
-                </span>
-              </h3>
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">Vulnerabilities</h3>
+              <button
+                type="button"
+                onClick={() => downloadJsonFile('sbom.cdx.json', report.cyclonedx_json)}
+                className="g-btn-secondary h-8"
+              >
+                <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+                Download as CycloneDX
+              </button>
             </div>
 
             {report.vulnerabilities.length === 0 ? (
-              <div className="px-4 py-6 text-xs text-[var(--verdict-safe)] flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                No known CVEs matched against the extracted components.
+              <div className="px-4 py-6 text-xs text-[var(--color-ink-2)]">
+                None of the packages has a known vulnerability.
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left border-collapse">
                   <thead>
                     <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                      <th className="px-4 py-2 font-medium whitespace-nowrap">Advisory ID</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Advisory</th>
                       <th className="px-4 py-2 font-medium whitespace-nowrap">Severity</th>
                       <th className="px-4 py-2 font-medium whitespace-nowrap">Package</th>
                       <th className="px-4 py-2 font-medium whitespace-nowrap">Installed</th>
@@ -2596,16 +2322,14 @@ function SbomVulnTab() {
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header flex-wrap">
               <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Components{' '}
-                <span className="font-normal text-[var(--color-muted)] tabular-nums">
-                  ({filteredComponents.length} of {report.components.length})
-                </span>
+                Packages
               </h3>
               <input
                 type="search"
                 value={componentSearch}
                 onChange={(e) => setComponentSearch(e.target.value)}
-                placeholder="Filter package, ecosystem, or PURL..."
+                aria-label="Filter packages"
+                placeholder="Package"
                 className="g-input h-8 w-64 text-xs"
               />
             </div>
@@ -2852,41 +2576,34 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
   return (
     <div className="space-y-5">
       {/* MetaDefender Cloud Quota */}
+      {(mdError || mdStatus?.configured) && (
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header flex-wrap">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              MetaDefender Cloud quota
+              MetaDefender Cloud
             </h2>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              Optional cloud enrichment status. Local scanning operates independently when unconfigured.
-            </p>
           </div>
 
           <div className="flex items-center gap-3 flex-wrap">
             {mdStatus && (
-              <div className="flex items-center gap-2 text-xs text-[var(--color-muted)] flex-wrap">
+              <div className="flex items-center gap-4 text-xs text-[var(--color-muted)] flex-wrap">
                 <StatusIndicator
                   label={
-                    !mdStatus.configured
-                      ? 'Not configured'
-                      : mdStatus.reachable
+                    mdStatus.reachable
                         ? 'Connected'
                         : mdStatus.license_type === 'unknown'
                           ? 'Configured'
                           : 'Unreachable'
                   }
                   tone={
-                    !mdStatus.configured
-                      ? { dot: 'var(--color-muted)', text: 'text-[var(--color-muted)]' }
-                      : mdStatus.reachable
+                    mdStatus.reachable
                         ? { dot: 'var(--verdict-safe)', text: 'text-[var(--verdict-safe)]' }
                         : { dot: 'var(--verdict-suspicious)', text: 'text-[var(--verdict-suspicious)]' }
                   }
                 />
                 {mdStatus.configured && (
                   <>
-                    <span className="text-[var(--color-rule-strong)]">·</span>
                     <span>
                       Tier: {mdStatus.license_type || (mdStatus.paid_user ? 'commercial' : 'community')}
                     </span>
@@ -2894,7 +2611,6 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                 )}
                 {mdStatus.configured && mdStatus.enforce_private_scan && (
                   <>
-                    <span className="text-[var(--color-rule-strong)]">·</span>
                     <span className="inline-flex items-center gap-1 text-[var(--color-teal)]">
                       <Lock className="w-3 h-3" strokeWidth={1.75} />
                       Private scan
@@ -2926,11 +2642,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
             </div>
           ) : mdError ? (
             <p className="text-xs text-[var(--color-ink-2)]">
-              MetaDefender status unavailable ({mdError}). Local engines, badlist, YARA, and offline OSV checks remain active.
-            </p>
-          ) : mdStatus && !mdStatus.configured ? (
-            <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
-              No MetaDefender Cloud API key is configured. Gatekeeper profiles, DLP, CDR, SBOM/CVE checks, local badlist lookups, and threat feed imports run locally without external requests.
+              MetaDefender Cloud does not answer: {mdError}
             </p>
           ) : mdStatus ? (
             <div className="space-y-3">
@@ -2946,28 +2658,11 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                 <QuotaBar label="Feed" bucket={mdStatus.feed} />
                 <QuotaBar label="Threat intel search" bucket={mdStatus.threat_intel_search} />
               </div>
-              <div className="flex items-center justify-between text-xs text-[var(--color-muted)] flex-wrap gap-2 tabular-nums">
-                <span>
-                  Interval:{' '}
-                  <strong className="font-medium text-[var(--color-ink-2)]">
-                    {mdStatus.time_interval || 'daily'}
-                  </strong>
-                  {mdStatus.max_upload_file_size_mb > 0 && (
-                    <>
-                      {' '}
-                      · Max cloud upload:{' '}
-                      <strong className="font-medium text-[var(--color-ink-2)]">
-                        {mdStatus.max_upload_file_size_mb} MB
-                      </strong>
-                    </>
-                  )}
-                </span>
-                <span>Checked {formatRelativeTime(mdStatus.checked_at)}</span>
-              </div>
             </div>
           ) : null}
         </div>
       </section>
+      )}
 
       {isAdmin && <ThreatPlatforms />}
 
@@ -2978,25 +2673,16 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
           <div className="g-panel-header">
             <div>
               <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Threat feed importer
+                Import a threat feed
               </h2>
-              <p className="text-xs text-[var(--color-muted)] mt-0.5">
-                Import MalwareBazaar, ThreatFox, YARA rulesets, or OSV advisories into the local datastore.
-              </p>
             </div>
-            <span className="text-[11px] text-[var(--color-muted)] shrink-0">Admin only</span>
           </div>
 
           <div className="p-4 flex-1 flex flex-col gap-4">
             {!isAdmin ? (
               <div className="flex items-start gap-2.5 text-xs text-[var(--color-ink-2)]">
                 <Lock className="w-4 h-4 text-[var(--color-muted)] shrink-0 mt-0.5" strokeWidth={1.75} />
-                <div>
-                  <p className="font-medium text-[var(--color-ink)]">Administrator access required</p>
-                  <p className="mt-0.5 text-[var(--color-muted)]">
-                    Importing badlist hashes, ThreatFox IOCs, YARA rulesets, and OSV advisory bundles modifies system-wide detection tables.
-                  </p>
-                </div>
+                <p>Only administrators can import feeds.</p>
               </div>
             ) : (
               <form onSubmit={(e) => void handleImportFeed(e)} className="space-y-3.5">
@@ -3006,7 +2692,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       htmlFor="feed-kind"
                       className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                     >
-                      Feed format
+                      Format
                     </label>
                     <select
                       id="feed-kind"
@@ -3027,15 +2713,14 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       htmlFor="feed-source"
                       className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                     >
-                      Source label
+                      Source
                     </label>
                     <input
                       id="feed-source"
                       type="text"
                       value={feedSource}
                       onChange={(e) => setFeedSource(e.target.value)}
-                      placeholder="e.g. abuse.ch-malwarebazaar"
-                      className="g-input font-mono text-xs"
+                      className="g-input text-xs"
                     />
                   </div>
                 </div>
@@ -3046,7 +2731,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       htmlFor="feed-content"
                       className="text-[11px] font-medium text-[var(--color-muted)]"
                     >
-                      Feed payload
+                      Content
                     </label>
                     <div>
                       <input
@@ -3076,7 +2761,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   />
                 </div>
 
-                <div className="flex items-center justify-end">
+                <div>
                   <button
                     type="submit"
                     disabled={importingFeed}
@@ -3087,7 +2772,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                     ) : (
                       <Upload className="w-4 h-4" strokeWidth={1.75} />
                     )}
-                    {importingFeed ? 'Importing...' : 'Import feed'}
+                    {importingFeed ? 'Importing…' : 'Import feed'}
                   </button>
                 </div>
               </form>
@@ -3101,40 +2786,11 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
 
             {syncSummary && (
               <div className="pt-4 border-t border-[var(--color-rule)] space-y-3">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-[var(--color-ink)]">
-                    Import summary · <span className="font-mono font-medium">{syncSummary.source}</span>
-                  </span>
-                  <span className="text-[11px] text-[var(--color-muted)] tabular-nums">
-                    {formatRelativeTime(syncSummary.synced_at)}
-                  </span>
-                </div>
-                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-3 divide-x divide-[var(--color-rule)]">
-                  <div className="p-2.5">
-                    <div className="text-[11px] text-[var(--color-muted)]">Imported</div>
-                    <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--verdict-safe)]">
-                      {syncSummary.imported}
-                    </div>
-                  </div>
-                  <div className="p-2.5">
-                    <div className="text-[11px] text-[var(--color-muted)]">Skipped</div>
-                    <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--color-ink)]">
-                      {syncSummary.skipped}
-                    </div>
-                  </div>
-                  <div className="p-2.5">
-                    <div className="text-[11px] text-[var(--color-muted)]">Errors</div>
-                    <div
-                      className={`mt-0.5 text-base font-semibold tabular-nums ${
-                        syncSummary.errors.length > 0
-                          ? 'text-[var(--verdict-critical)]'
-                          : 'text-[var(--color-ink)]'
-                      }`}
-                    >
-                      {syncSummary.errors.length}
-                    </div>
-                  </div>
-                </div>
+                <p role="status" className="text-xs text-[var(--color-ink)] tabular-nums">
+                  {syncSummary.imported} imported from {syncSummary.source}
+                  {syncSummary.skipped > 0 && `, ${syncSummary.skipped} skipped`}
+                  {syncSummary.errors.length > 0 && `, ${syncSummary.errors.length} with an error`}.
+                </p>
                 {syncSummary.errors.length > 0 && (
                   <ul className="text-[11px] text-[var(--verdict-critical)] space-y-1 max-h-28 overflow-y-auto list-disc pl-4 font-mono">
                     {syncSummary.errors.map((errLine, idx) => (
@@ -3152,11 +2808,8 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
           <div className="g-panel-header">
             <div>
               <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                IOC reputation lookup
+                Look up an indicator
               </h2>
-              <p className="text-xs text-[var(--color-muted)] mt-0.5">
-                Queries local badlist and cache first, then outside services if they are set up.
-              </p>
             </div>
           </div>
 
@@ -3165,7 +2818,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <div id="ioc-type" className="text-[11px] font-medium text-[var(--color-ink-2)] mb-1">
-                    Indicator type
+                    Kind
                   </div>
                   <div
                     role="group"
@@ -3178,13 +2831,13 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                         type="button"
                         aria-pressed={iocType === t}
                         onClick={() => setIocType(t)}
-                        className={`py-1.5 rounded-[var(--radius-xs)] text-[11px] font-medium uppercase transition-colors cursor-pointer ${
+                        className={`py-1.5 rounded-[var(--radius-xs)] text-[11px] font-medium transition-colors cursor-pointer ${
                           iocType === t
                             ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)]'
                             : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                         }`}
                       >
-                        {t}
+                        {{ ip: 'IP', domain: 'Domain', url: 'URL', hash: 'Hash' }[t]}
                       </button>
                     ))}
                   </div>
@@ -3234,7 +2887,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   htmlFor="ioc-value"
                   className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                 >
-                  Indicator value
+                  Indicator
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -3248,14 +2901,14 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   <button
                     type="submit"
                     disabled={lookingUpIoc}
-                    className="g-btn-primary shrink-0"
+                    className="g-btn-secondary h-9 shrink-0"
                   >
                     {lookingUpIoc ? (
                       <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
                     ) : (
                       <Search className="w-4 h-4" strokeWidth={1.75} />
                     )}
-                    Check reputation
+                    Look up
                   </button>
                 </div>
               </div>
@@ -3269,51 +2922,27 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
 
             {iocResult && (
               <div className="pt-4 border-t border-[var(--color-rule)] space-y-3">
-                <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <div className="min-w-0 space-y-1.5">
-                    <div className="flex items-center gap-2 flex-wrap text-xs">
-                      <StatusIndicator
-                        label={formatSnakeLabel(iocResult.verdict)}
-                        tone={getActionTone(iocResult.verdict)}
-                      />
-                      <span className="text-[var(--color-rule-strong)]">·</span>
-                      <span className="text-[var(--color-ink-2)]">
-                        Provider: <span className="font-mono">{iocResult.provider}</span>
-                      </span>
-                    </div>
-                    <p className="font-mono text-xs font-medium text-[var(--color-ink)] break-all">
-                      [{iocResult.ioc_type.toUpperCase()}] {iocResult.value}
-                    </p>
-                  </div>
-
-                  <div className="text-right shrink-0">
-                    <p className="text-[11px] text-[var(--color-muted)]">Detections</p>
-                    <p className="text-base font-semibold tabular-nums text-[var(--color-ink)]">
-                      {iocResult.detected_by} / {iocResult.total_sources}
-                    </p>
-                  </div>
+                <div className="space-y-1 text-xs">
+                  <StatusIndicator
+                    label={formatSnakeLabel(iocResult.verdict)}
+                    tone={getActionTone(iocResult.verdict)}
+                  />
+                  <p className="font-mono text-[var(--color-ink)] break-all">{iocResult.value}</p>
+                  <p className="text-[var(--color-ink-2)] tabular-nums">
+                    {iocResult.detected_by} of {iocResult.total_sources} sources know it as malicious
+                    {iocResult.provider && ` (${iocResult.provider})`}.
+                  </p>
                 </div>
 
                 {summaryReason && (
-                  <p className="text-xs text-[var(--color-ink-2)] border-t border-[var(--color-rule)] pt-2.5">
+                  <p className="text-xs text-[var(--color-ink-2)]">
                     {summaryReason}
                   </p>
                 )}
 
-                <div className="pt-2.5 border-t border-[var(--color-rule)]">
-                  <p className="text-[11px] font-medium text-[var(--color-muted)] mb-1">
-                    Categories
-                  </p>
-                  {iocResult.categories.length > 0 ? (
-                    <p className="text-xs text-[var(--color-ink)]">
-                      {iocResult.categories.join(' · ')}
-                    </p>
-                  ) : (
-                    <span className="text-xs text-[var(--color-muted)]">
-                      No threat categories reported.
-                    </span>
-                  )}
-                </div>
+                {iocResult.categories.length > 0 && (
+                  <p className="text-xs text-[var(--color-ink-2)]">{iocResult.categories.join(', ')}</p>
+                )}
               </div>
             )}
           </div>
@@ -3331,7 +2960,7 @@ export function GatekeeperPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
 
-  const [activeTab, setActiveTab] = useState<WorkbenchTab>('profiles');
+  const [activeTab, setActiveTab] = useUrlValue('tab', 'profiles');
 
   const [profiles, setProfiles] = useState<GatekeeperProfile[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
@@ -3380,24 +3009,18 @@ export function GatekeeperPage() {
     void loadDlpPolicies();
   }, [loadProfiles, loadDlpPolicies]);
 
-  const tabs: Array<{
-    id: WorkbenchTab;
-    label: string;
-    count?: number;
-  }> = [
+  const tabs = [
     {
       id: 'profiles',
       label: 'Profiles',
-      count: profiles.length > 0 ? profiles.length : undefined,
     },
     {
       id: 'dlp',
-      label: 'DLP',
-      count: dlpPolicies.length > 0 ? dlpPolicies.length : undefined,
+      label: 'Sensitive data',
     },
     {
       id: 'sbom',
-      label: 'SBOM & CVEs',
+      label: 'Vulnerabilities',
     },
     {
       id: 'feeds',
@@ -3412,9 +3035,6 @@ export function GatekeeperPage() {
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
           Gatekeeper
         </h1>
-        <p className="text-xs text-[var(--color-muted)] mt-0.5">
-          Channel profiles, DLP rules, SBOM inspection, and threat feeds.
-        </p>
       </div>
 
       {/* 4-Tab Switcher */}
@@ -3435,9 +3055,6 @@ export function GatekeeperPage() {
               className="g-tab"
             >
               <span>{tab.label}</span>
-              {tab.count !== undefined && (
-                <span className="g-tab-count">{tab.count}</span>
-              )}
             </button>
           );
         })}

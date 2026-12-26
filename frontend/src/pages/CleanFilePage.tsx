@@ -235,9 +235,6 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
           <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
             Archive manifest
           </h3>
-          <p className="text-xs text-[var(--color-muted)]">
-            Rebuilt entries, path normalisations, and blocked members.
-          </p>
         </div>
         <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
           <span className="text-[var(--color-muted)]">{rebuilt.length} rebuilt</span>
@@ -353,9 +350,6 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
           <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
             Archive members
           </h3>
-          <p className="text-xs text-[var(--color-muted)]">
-            Recursive reconstruction results per archive entry.
-          </p>
         </div>
         <span className="text-xs tabular-nums text-[var(--color-muted)] shrink-0">
           {members.length} files
@@ -586,9 +580,6 @@ export function CleanFilePage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Clean file
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Strip active content and rebuild files by policy.
-          </p>
         </div>
 
         <Link to="/manage/policies" className="g-btn-secondary shrink-0">
@@ -864,7 +855,6 @@ export function CleanFilePage() {
                     />
                     {outcomeMeta.label}
                   </span>
-                  <span className="text-[var(--color-rule-strong)]">·</span>
                   <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
                     {outcomeMeta.headline}
                   </h2>

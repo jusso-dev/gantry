@@ -145,7 +145,7 @@ function ServiceResultCard({
 
           {norm.extracted.length > 0 && (
             <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
-              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold text-[var(--color-muted)]">
                 Extracted Files ({norm.extracted.length})
               </div>
               <div className="divide-y divide-[var(--color-rule)]">
@@ -176,7 +176,7 @@ function ServiceResultCard({
 
           {norm.supplementary.length > 0 && (
             <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
-              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold text-[var(--color-muted)]">
                 Supplementary Artifacts ({norm.supplementary.length})
               </div>
               <div className="divide-y divide-[var(--color-rule)]">
@@ -478,7 +478,7 @@ export function FileInspector({
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-1.5 px-4 py-3 bg-[var(--color-paper-inset)] text-xs">
           {hashRows.map((row) => (
             <div key={row.label} className="flex items-center justify-between gap-2 min-w-0">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+              <span className="text-[10px] font-semibold text-[var(--color-muted)] w-14 shrink-0">
                 {row.label}
               </span>
               <span className="font-mono text-[11px] text-[var(--color-ink)] truncate flex-1">
@@ -488,7 +488,7 @@ export function FileInspector({
             </div>
           ))}
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+            <span className="text-[10px] font-semibold text-[var(--color-muted)] w-14 shrink-0">
               Size
             </span>
             <span className="text-[11px] font-medium tabular-nums text-[var(--color-ink)] flex-1">
@@ -496,7 +496,7 @@ export function FileInspector({
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+            <span className="text-[10px] font-semibold text-[var(--color-muted)] w-14 shrink-0">
               Entropy
             </span>
             <div className="flex-1 min-w-0">
@@ -693,7 +693,7 @@ export function FileInspector({
           ) : (
             <div className="overflow-auto max-h-[540px] bg-[var(--color-paper-inset)]">
               <table className="w-full text-xs text-left border-collapse">
-                <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
+                <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] text-[var(--color-muted)]">
                   <tr>
                     <th className="px-3 py-2 w-24 font-medium">Offset</th>
                     <th className="px-3 py-2 w-20 font-medium">Enc</th>
@@ -706,7 +706,7 @@ export function FileInspector({
                       <td className="px-3 py-1 text-[var(--color-muted)] tabular-nums whitespace-nowrap">
                         0x{s.offset.toString(16).padStart(6, '0')}
                       </td>
-                      <td className="px-3 py-1 text-[var(--color-muted)] uppercase text-[10px] whitespace-nowrap">
+                      <td className="px-3 py-1 text-[var(--color-muted)] text-[10px] whitespace-nowrap">
                         {s.encoding}
                       </td>
                       <td className="px-3 py-1 text-[var(--color-ink)] break-all">
@@ -940,7 +940,7 @@ export function FileInspector({
             <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
               <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center">
                 <div className="px-4 py-3 min-w-0">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                  <div className="text-[10px] font-semibold text-[var(--color-muted)]">
                     Source
                   </div>
                   <div
@@ -959,7 +959,7 @@ export function FileInspector({
                 </div>
 
                 <div className="px-4 py-3 min-w-0 border-t sm:border-t-0 sm:border-l border-[var(--color-rule)]">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                  <div className="text-[10px] font-semibold text-[var(--color-muted)]">
                     Reconstructed
                   </div>
                   <div
@@ -1033,7 +1033,7 @@ export function FileInspector({
             {cdrReport.disarmed_items.length > 0 ? (
               <div className="rounded-[4px] border border-[var(--color-rule)] overflow-hidden">
                 <div
-                  className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider"
+                  className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-semibold"
                   style={{
                     color: cdrDisallowed ? 'var(--verdict-critical)' : 'var(--color-muted)',
                   }}
@@ -1044,7 +1044,7 @@ export function FileInspector({
                 </div>
                 <div className="overflow-x-auto max-h-[300px]">
                   <table className="w-full text-xs text-left border-collapse">
-                    <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
+                    <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] text-[var(--color-muted)]">
                       <tr>
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Code</th>
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Severity</th>
@@ -1067,7 +1067,7 @@ export function FileInspector({
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap">
                               <span
-                                className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] border text-[10px] font-semibold uppercase"
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] border text-[10px] font-semibold"
                                 style={{
                                   color: sev.fg,
                                   backgroundColor: sev.bg,

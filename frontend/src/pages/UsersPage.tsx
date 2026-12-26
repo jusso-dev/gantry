@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pencil, Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
+import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { userApi } from '../api/client';
 import type { User } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
-import { TRANSFER_ROLES, hasRole, rolesInWords } from '../lib/roles';
+import { rolesInWords } from '../lib/roles';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
@@ -68,11 +68,11 @@ export function UsersPage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             Users
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            {currentUser?.second_factor_missing
-              ? 'Sign in with a second factor to change accounts.'
-              : 'Manage operator accounts, roles, and clearance levels.'}
-          </p>
+          {currentUser?.second_factor_missing && (
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Sign in with a second factor to change accounts.
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -101,12 +101,14 @@ export function UsersPage() {
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Username</th>
-                <th className="px-4 py-2.5 font-medium">Name & email</th>
+                <th className="px-4 py-2.5 font-medium">Name</th>
                 <th className="px-4 py-2.5 font-medium">Clearance</th>
                 <th className="px-4 py-2.5 font-medium">Roles</th>
-                <th className="px-4 py-2.5 font-medium">Status</th>
-                <th className="px-4 py-2.5 font-medium text-right">Last login</th>
-                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                <th className="px-4 py-2.5 font-medium">Signs in with</th>
+                <th className="px-4 py-2.5 font-medium text-right">Last sign-in</th>
+                <th className="px-4 py-2.5">
+                  <span className="sr-only">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -114,57 +116,22 @@ export function UsersPage() {
                 <tr key={u.username} className="g-row-hover">
                   <td className="px-4 py-2.5 align-middle font-semibold text-[var(--color-ink)] whitespace-nowrap">
                     {u.username}
+                    {!u.is_active && (
+                      <span className="ml-3 font-normal text-[var(--verdict-critical)]">Disabled</span>
+                    )}
                   </td>
                   <td className="px-4 py-2.5 align-middle">
-                    <div className="font-medium text-[var(--color-ink)]">{u.name}</div>
-                    <div className="text-[11px] text-[var(--color-muted)]">{u.email || '—'}</div>
+                    <div className="text-[var(--color-ink)]">{u.name}</div>
+                    {u.email && <div className="text-[11px] text-[var(--color-muted)]">{u.email}</div>}
                   </td>
                   <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <ClassificationBadge classification={u.classification} size="xs" />
                   </td>
-                  <td className="px-4 py-2.5 align-middle">
-                    <div className="flex flex-wrap gap-1" title={(u.roles ?? []).join(', ')}>
-                      {u.is_admin && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)] text-[10px] font-semibold">
-                          <Shield className="w-2.5 h-2.5" strokeWidth={1.75} />
-                          admin
-                        </span>
-                      )}
-                      {TRANSFER_ROLES.filter(({ role }) => hasRole(u.roles, role)).map(({ role }) => (
-                        <span
-                          key={role}
-                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
-                        >
-                          {role}
-                        </span>
-                      ))}
-                      {rolesInWords(u) === 'Analyst' && (
-                        <span className="text-[var(--color-muted)]">Analyst</span>
-                      )}
-                    </div>
+                  <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)]" title={(u.roles ?? []).join(', ')}>
+                    {rolesInWords(u)}
                   </td>
-                  <td className="px-4 py-2.5 align-middle whitespace-nowrap">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
-                        u.is_active
-                          ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                          : 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          u.is_active ? 'bg-[var(--verdict-safe)]' : 'bg-[var(--verdict-critical)]'
-                        }`}
-                      />
-                      {u.is_active ? 'Active' : 'Disabled'}
-                    </span>
-                    <div className="mt-0.5 text-[10px] text-[var(--color-muted)]">
-                      {u.single_sign_on
-                        ? 'Single sign-on'
-                        : u.mfa_enabled
-                          ? 'Two-factor on'
-                          : 'Password only'}
-                    </div>
+                  <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
+                    {u.single_sign_on ? 'Single sign-on' : u.mfa_enabled ? 'Password and code' : 'Password only'}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {u.last_login ? formatRelativeTime(u.last_login) : 'Never'}

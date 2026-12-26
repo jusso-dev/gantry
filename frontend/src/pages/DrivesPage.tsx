@@ -79,9 +79,6 @@ export function DrivesPage() {
     <div className="space-y-5">
       <div>
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">Drives</h1>
-        <p className="text-xs text-[var(--color-muted)] mt-1">
-          Check every file on a USB drive, memory card, or disc, and copy what was released to another drive.
-        </p>
       </div>
 
       {!id && (
@@ -250,7 +247,6 @@ function CheckForm({ onStart }: { onStart: (started: DriveImport, from: Source) 
           <h2 id="check-drive" className="text-[13px] font-semibold text-[var(--color-ink)]">
             Check a drive
           </h2>
-          <p className="text-[11px] text-[var(--color-muted)]">Nothing is written to it.</p>
         </div>
       </div>
       <form onSubmit={(e) => void submit(e)} className="p-4 space-y-4">

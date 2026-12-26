@@ -359,7 +359,7 @@ function RiskBadge({ risk }: { risk: RiskLevel | string }) {
 
   return (
     <span
-      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase tracking-[0.04em] ${cls}`}
+      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${cls}`}
     >
       {risk}
     </span>
@@ -838,9 +838,6 @@ export function PoliciesPage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
             CDR policies
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Per-format sanitization rules and engine resource limits.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -928,7 +925,7 @@ export function PoliciesPage() {
                         {pol.name}
                       </span>
                       <span
-                        className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[9px] font-semibold uppercase tracking-[0.04em] shrink-0 ${
+                        className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[9px] font-semibold shrink-0 ${
                           builtin
                             ? 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
                             : 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
@@ -960,14 +957,14 @@ export function PoliciesPage() {
                     <h2 className="text-base font-bold text-[var(--color-ink)]">
                       {draft.name}
                     </h2>
-                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold uppercase text-[var(--color-ink-2)]">
+                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold text-[var(--color-ink-2)]">
                       {isBuiltin ? 'Built-in Policy' : 'Custom Policy'}
                     </span>
                     <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-muted)]">
                       Schema v{draft.schema_version ?? 1}
                     </span>
                     {dirty && (
-                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold uppercase text-[var(--verdict-suspicious)]">
+                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold text-[var(--verdict-suspicious)]">
                         Unsaved Changes
                       </span>
                     )}
@@ -1155,9 +1152,6 @@ export function PoliciesPage() {
                   <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
                     Archives (ZIP)
                   </h2>
-                  <p className="text-[11px] text-[var(--color-muted)]">
-                    Recursive unpacking limits, Zip Slip containment, manifest generation, and nested member rules.
-                  </p>
                 </div>
                 <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
                   10 controls
@@ -1433,9 +1427,6 @@ export function PoliciesPage() {
                   <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
                     Engine resource limits
                   </h2>
-                  <p className="text-[11px] text-[var(--color-muted)]">
-                    Parser guardrails protecting worker threads against zip bombs, stream inflation, object floods, and stalls.
-                  </p>
                 </div>
                 <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
                   5 limits
@@ -1717,7 +1708,7 @@ export function PoliciesPage() {
                           {entry.code}
                         </td>
                         <td className="px-3.5 py-2 whitespace-nowrap">
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium uppercase text-[var(--color-ink-2)]">
+                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium text-[var(--color-ink-2)]">
                             {entry.category}
                           </span>
                         </td>

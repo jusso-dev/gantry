@@ -306,7 +306,7 @@ export function SectionBodyRenderer({
                 {cols.map((col) => (
                   <th
                     key={col}
-                    className="px-3 py-2 text-[10px] uppercase tracking-wider font-medium text-[var(--color-muted)] whitespace-nowrap"
+                    className="px-3 py-2 text-[10px] font-medium text-[var(--color-muted)] whitespace-nowrap"
                   >
                     {toTitleCase(col)}
                   </th>
@@ -419,7 +419,7 @@ export function SectionBodyRenderer({
                   {displayLabel}
                 </span>
                 {!safeHttp && (
-                  <span className="shrink-0 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--verdict-critical)]">
+                  <span className="shrink-0 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold text-[var(--verdict-critical)]">
                     Blocked Scheme
                   </span>
                 )}
@@ -612,7 +612,7 @@ export function ResultSectionRenderer({
             {section.title_text}
           </span>
         </div>
-        <span className="text-[10px] font-medium uppercase tracking-wider text-[var(--color-muted)] shrink-0">
+        <span className="text-[10px] font-medium text-[var(--color-muted)] shrink-0">
           {section.body_format}
         </span>
       </button>
@@ -648,7 +648,6 @@ export function ResultSectionRenderer({
                     {section.heuristic.score}
                   </span>
                   <span className="text-[var(--color-ink)]">{section.heuristic.heur_id}</span>
-                  <span className="text-[var(--color-muted)]">·</span>
                   <span>{section.heuristic.name}</span>
                 </button>
               )}

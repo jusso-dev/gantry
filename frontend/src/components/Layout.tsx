@@ -162,16 +162,7 @@ export function Layout() {
     navigate(trimmed ? `/search?q=${encodeURIComponent(trimmed)}` : '/search');
   };
 
-  const wsMeta =
-    wsStatus === 'open'
-      ? { label: 'Live', dot: 'bg-[var(--verdict-safe)]', text: 'text-[var(--color-ink-2)]' }
-      : wsStatus === 'connecting' || wsStatus === 'reconnecting'
-        ? {
-            label: 'Syncing',
-            dot: 'bg-[var(--verdict-suspicious)]',
-            text: 'text-[var(--verdict-suspicious)]',
-          }
-        : { label: 'Offline', dot: 'bg-[var(--color-muted)]', text: 'text-[var(--color-muted)]' };
+  const isCutOff = wsStatus === 'reconnecting' || wsStatus === 'closed';
 
   return (
     <div className="min-h-screen flex bg-[var(--color-paper)] text-[var(--color-ink)] overflow-x-clip">
@@ -228,7 +219,7 @@ export function Layout() {
         </div>
 
         {/* Navigation Groups */}
-        <nav className="flex-1 overflow-y-auto py-3 px-2 space-y-5">
+        <nav className="flex-1 overflow-y-auto py-2 px-2 space-y-3">
           {NAV_SECTIONS.map((section) => {
             const visibleItems = section.items.filter(
               (item) => user?.is_admin || (!item.adminOnly && (isReviewer || !item.reviewersOnly))
@@ -251,7 +242,7 @@ export function Layout() {
                       onClick={() => setMobileOpen(false)}
                       title={collapsed ? item.label : undefined}
                       className={({ isActive }) =>
-                        `relative flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-[6px] text-[13px] whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
+                        `relative flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-[5px] text-[13px] whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
                           isActive
                             ? 'bg-[var(--color-rail-surface)] text-[var(--color-ink)] font-medium'
                             : 'text-[var(--color-rail-muted)] hover:bg-[var(--color-paper-3)] hover:text-[var(--color-ink)] font-normal'
@@ -280,17 +271,14 @@ export function Layout() {
 
         {/* Bottom Rail Utility Row */}
         <div className="p-2 border-t border-[var(--color-rail-rule)] shrink-0 space-y-1">
-          {!collapsed && (
+          {!collapsed && isCutOff && (
             <Link
               to="/status"
-              title={`Event stream: ${wsStatus}`}
+              title="New results do not show up by themselves until the connection is back"
+
               className="flex items-center justify-between px-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)]"
             >
-              <span className="inline-flex items-center gap-2">
-                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wsMeta.dot}`} />
-                <span className={wsMeta.text}>{wsMeta.label}</span>
-              </span>
-              <span className="text-[11px] text-[var(--color-muted)]">Stream</span>
+              <span className="text-[var(--verdict-suspicious)]">Not updating</span>
             </Link>
           )}
           <div className={`hidden lg:flex items-center ${collapsed ? 'justify-center' : 'justify-between'} gap-1`}>

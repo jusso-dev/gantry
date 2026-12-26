@@ -395,7 +395,6 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
                       {scorePrefix}
                     </span>
                     <span className="text-[var(--color-ink)]">{h.id}</span>
-                    <span className="text-[var(--color-muted)]">·</span>
                     <span className="truncate max-w-[240px]">{h.name}</span>
                   </button>
                 );
@@ -653,7 +652,7 @@ export function SubmissionDetailPage() {
                 >
                   {sub.max_score}
                 </div>
-                <div className="text-[10px] uppercase tracking-wider mt-1.5 font-semibold whitespace-nowrap">
+                <div className="text-[10px] mt-1.5 font-semibold whitespace-nowrap">
                   {vStyle.label}
                 </div>
               </div>

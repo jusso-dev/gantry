@@ -1,3 +1,5 @@
+import type { Submission } from '../api/types';
+
 export function bytesToSize(bytes?: number | null): string {
   if (bytes === undefined || bytes === null || Number.isNaN(bytes)) return '0 B';
   if (bytes === 0) return '0 B';
@@ -93,4 +95,16 @@ export function deletedMessage(
 ): string {
   const kept = files_kept > 0 ? ` Files kept: ${files_kept}.` : '';
   return `Deleted submission ${sid}. Files deleted: ${files_deleted}.${kept}`;
+}
+
+/** What to call a submission. Gantry describes one without a description by the name of its file. */
+export function submissionName(sub: Submission): string {
+  const description = sub.params?.description?.replace(/^Inspection of file: /, '');
+  return description || sub.files?.[0]?.name || sub.sid;
+}
+
+/** A value of the API as words: `NON-MALICIOUS` and `highly_malicious` as anybody would write them. */
+export function inWords(value?: string | null): string {
+  const words = (value ?? '').replace(/_/g, ' ').toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }

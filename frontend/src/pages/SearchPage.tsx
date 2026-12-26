@@ -148,9 +148,6 @@ export function SearchPage() {
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
           Search
         </h1>
-        <p className="text-xs text-[var(--color-muted)] mt-0.5">
-          Query submissions, files, alerts, signatures, and lists.
-        </p>
       </div>
 
       {/* Search Bar */}
@@ -341,7 +338,7 @@ export function SearchPage() {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium uppercase text-[var(--color-muted)] shrink-0">
+                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium text-[var(--color-muted)] shrink-0">
                           {kind}
                         </span>
                         {score !== undefined && <VerdictBadge score={score} compact />}

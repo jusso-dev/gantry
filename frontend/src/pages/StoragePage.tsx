@@ -200,10 +200,6 @@ export function StoragePage() {
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Storage
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-1">
-            S3 buckets and Azure containers, scanned where they are for malware and for files whose
-            marking is too high for the store.
-          </p>
         </div>
         {isAdmin && (
           <button type="button" onClick={() => setEditing('new')} className="g-btn-primary shrink-0">
@@ -652,7 +648,7 @@ function FileRow({ file }: { file: StorageObject }) {
             {place && <span className="font-medium text-[var(--color-ink-2)]">{place}</span>}
             {[...(place ? [''] : []), reasons, file.detail]
               .filter((part, at) => part || (place && at === 0))
-              .join(' · ')}
+              .join(', ')}
           </div>
         )}
         {file.marking && (
