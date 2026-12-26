@@ -18,19 +18,19 @@ From top to bottom:
 
 1. **Theme toggle** (fixed, top right; sun or moon icon).
 2. Gantry logo and the word **Gantry**.
-3. Card headed **Sign in** with the subtitle "Use your operator credentials to continue."
+3. Card headed **Sign in**.
 4. A notice, if your session ended by itself, and an error box, if there is an error.
 5. **Username** and **Password** fields.
 6. After the server asks for MFA: a divider, then the **Authenticator code** (or **Recovery code**) field with a switch link and help text.
 7. Submit button: **Sign in**, **Verify and sign in**, or **Signing in…**.
 8. **Continue with `<provider>`**, one button for each enabled identity provider.
-9. Footer: "Bootstrap password: `GANTRY_ADMIN_PASSWORD`" and a **Documentation →** link to `/docs`.
+9. A **Documentation** link to `/docs`.
 
 ## Controls reference
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Username** | text, `autocomplete=username` | Default `admin`; placeholder `admin` | Blank after trimming: "Enter both username and password." Longer than 256 bytes: `Username exceeds maximum allowed length of 256 bytes` (server). | Sent as `user`, trimmed. Matching is case-sensitive; rate-limit buckets use the lower-case form. |
+| **Username** | text, `autocomplete=username` | Empty | Blank after trimming: "Enter both username and password." Longer than 256 bytes: `Username exceeds maximum allowed length of 256 bytes` (server). | Sent as `user`, trimmed. Matching is case-sensitive; rate-limit buckets use the lower-case form. |
 | **Password** | password | Empty; placeholder `Enter password` | Empty: "Enter both username and password." Longer than 1024 bytes: `Password exceeds maximum allowed length of 1024 bytes`. | Sent as is (not trimmed). **Typing in this field while the MFA step is showing hides the MFA step and clears the code** (`LoginPage.tsx:146-152`). |
 | **Authenticator code** | text, `inputmode=numeric`, `autocomplete=one-time-code`, autofocus | Placeholder `123456` | Blank: "Enter your 6-digit authenticator code." | All whitespace is removed and the code is sent as `totp_code`. The server accepts exactly 6 digits within ±1 time step (30 s) and rejects reuse of a step it has already accepted. |
 | **Recovery code** | text | Placeholder `XXXX-XXXX-XXXX` | Blank: "Enter one of your single-use recovery codes." | Trimmed and sent as `recovery_code`. The server ignores spaces, hyphens and letter case. Each code works once. |
@@ -38,7 +38,7 @@ From top to bottom:
 | **Sign in** / **Verify and sign in** | submit | Shows **Signing in…** and is disabled while the request runs | See flows | `POST /api/v4/auth/login/` with `{ user, password, totp_code? , recovery_code? }`, then `GET /api/v4/user/whoami/`. |
 | **Continue with `<provider>`** | button | One for each enabled provider | `The identity provider could not be reached…` if its issuer URL does not answer | `GET /api/v4/auth/oidc/{id}/authorize`, then opens the provider's sign-in page. |
 | Theme toggle | button | — | — | Switches light/dark theme (stored in `localStorage` `gantry.theme`). |
-| **Documentation →** | link | — | — | Opens `/docs` without signing in. |
+| **Documentation** | link | — | — | Opens `/docs` without signing in. |
 
 ### Server error messages
 
@@ -59,12 +59,12 @@ These appear in the red error box exactly as the server returns them (`crates/ga
 
 ### First sign-in (bootstrap administrator)
 
-1. Open the console URL. The page shows **Sign in** with **Username** already set to `admin`.
-2. Enter the password set by the operator in `GANTRY_ADMIN_PASSWORD` when the server was first started.
+1. Open the console URL and enter `admin` as the **Username**.
+2. Enter the password that `GANTRY_ADMIN_PASSWORD` had when the server first started. If it was not set, Gantry made one, and wrote it to `bootstrap-admin-password.txt` in its data directory.
 3. Click **Sign in**.
    - Success: the server creates a 24-hour session, sets the `gantry_session` cookie (`HttpOnly; SameSite=Lax`, `Secure` over HTTPS), records `auth.login success` in the audit log, and the requested page loads.
    - Failure: `Invalid username or password`. Check the deployment's bootstrap password.
-4. Recommended next steps: change the password ([account.md](account.md)) and enrol TOTP. TOTP enrolment is on **Transfers → Folders & identity**, not on Account.
+4. Then change the password and set up two-factor authentication, both on [Account](account.md).
 
 ### Sign in with username and password (no MFA)
 
@@ -96,7 +96,7 @@ These appear in the red error box exactly as the server returns them (`crates/ga
 
 ### Single sign-on (OIDC)
 
-An administrator first sets up a provider under **Transfers → Folders & identity** (see [transfers.md](transfers.md)).
+An administrator first sets up a provider on [Users](users.md#single-sign-on).
 
 1. Click **Continue with `<provider>`**. Gantry looks up the provider's sign-in address and opens it.
 2. Sign in there.

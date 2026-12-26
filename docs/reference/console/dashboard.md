@@ -42,7 +42,7 @@ No filters, sorting controls or paging.
 
 ### Active alerts (right column)
 
-Header **Active alerts** with an **All alerts →** link to `/alerts`. Up to 8 alerts, newest first by the server's default sort (`reporting_ts DESC`). Each row links to `/alerts?id=<alert_id>` and shows the file name (or alert ID), a verdict, a classification badge, and a relative time. The list shows the 8 newest alerts whatever their status; triaged alerts are not filtered out.
+Header **Active alerts** with an **All alerts →** link to `/alerts`. The 5 newest alerts, whatever their status; triaged ones are not left out. Each shows the file name, a verdict, a classification, and a time, and opens the alert on [Alerts](alerts.md).
 
 ### Quick scan (right column)
 
@@ -99,6 +99,6 @@ The page also reloads both lists when something happens on the server, at most o
 ## Related API endpoints
 
 - `GET /api/v4/submission/?rows=25&offset=0`: recent submissions (auth: any signed-in user).
-- `GET /api/v4/alert/?rows=8&offset=0`: recent alerts (auth: any signed-in user).
+- `GET /api/v4/alert/?rows=5&offset=0`: recent alerts (auth: any signed-in user).
 - `POST /api/v4/submit/`: Quick scan upload (auth: any signed-in user; API keys need `W`).
 - `GET /api/v4/ws/events` (WebSocket, via the shell): triggers live reloads.

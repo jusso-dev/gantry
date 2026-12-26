@@ -459,6 +459,10 @@ function normalizeSbomReport(raw: unknown): SbomVulnReport {
   };
 }
 
+/** What a profile does with a file, in the words of its form. */
+const actionName = (action: string) =>
+  ({ quarantine: 'Hold', sanitize: 'Clean' })[action] ?? formatSnakeLabel(action);
+
 function formatSnakeLabel(raw?: string | null): string {
   if (!raw) return '—';
   return raw
@@ -829,7 +833,7 @@ function GatekeeperProfilesTab({
                       {!profile.verify_true_type ? 'Allow' : profile.block_on_type_mismatch ? 'Block' : 'Warn'}
                     </td>
                     <td className="px-4 py-2.5 tabular-nums">
-                      {profile.max_threat_score}: {formatSnakeLabel(profile.on_threat_action)}
+                      {profile.max_threat_score}: {actionName(profile.on_threat_action)}
                     </td>
                     <td className="px-4 py-2.5">
                       {profile.dlp_mode === 'policy'
@@ -839,7 +843,7 @@ function GatekeeperProfilesTab({
                     <td className="px-4 py-2.5">
                       {profile.cve_gate === 'none' ? 'Allow' : `Block from ${profile.cve_gate}`}
                     </td>
-                    <td className="px-4 py-2.5">{formatSnakeLabel(profile.encrypted_archive_action)}</td>
+                    <td className="px-4 py-2.5">{actionName(profile.encrypted_archive_action)}</td>
                     <td className="px-4 py-2.5">
                       {profile.cdr_enabled ? (
                         profile.cdr_policy_name
@@ -959,8 +963,8 @@ function GatekeeperProfilesTab({
                   className="g-input"
                 >
                   <option value="block">Block</option>
-                  <option value="quarantine">Quarantine</option>
-                  <option value="sanitize">Sanitize</option>
+                  <option value="quarantine">Hold</option>
+                  <option value="sanitize">Clean</option>
                   <option value="allow">Allow</option>
                 </select>
               </Field>
@@ -1057,7 +1061,7 @@ function GatekeeperProfilesTab({
                   }
                   className="g-input"
                 >
-                  <option value="quarantine">Quarantine</option>
+                  <option value="quarantine">Hold</option>
                   <option value="block">Block</option>
                   <option value="allow">Allow</option>
                 </select>

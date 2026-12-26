@@ -149,7 +149,7 @@ The submission summary (`build_summary_from_loaded`, dispatcher.rs line 2572) gr
 ### 3.3 What can change a stored score later
 
 - **Viewer clearance.** When a user without clearance to see every result opens a submission, the hidden results are removed and `max_score`, `per_file_scores` and `verdict` are recalculated from what that user can see (dispatcher.rs line 2387). Two users can see different scores for the same submission.
-- **Nothing else.** Changing safelists, signatures or heuristic definitions does not re-score existing results. Resubmit (with `ignore_cache` if needed) to get a new score.
+- **Nothing else.** Changing safelists, signatures or heuristic definitions does not re-score existing results. Scan the submission again (with `ignore_cache` if needed) to get a new score.
 
 ### 3.4 Where the score threshold is used
 
@@ -1124,7 +1124,7 @@ For true positives this stacking is harmless (the file is malicious either way).
 | Change DLP sensitivity | Set `ProactiveDlp` `policy_mode` through the service's `config` or `submission_params` (`default` does not report e-mail or phone). | All submissions. Custom rules cannot be applied to pipeline scoring. |
 | Change what raises an alert | `GANTRY_ALERT_THRESHOLD` (default 500). For gatekeeper flows, the profile's `max_threat_score`. | Alerting and gating only. Verdict bands are fixed. |
 | Avoid outage-driven verdicts | Leave fail-closed off for AV connectors unless you want outages to block files. | All files scanned by that connector. |
-| Re-score after a tuning change | Resubmit. List changes already invalidate the cache. Use `ignore_cache` for changes the cache key does not cover. | That submission. |
+| Re-score after a tuning change | Scan the submission again. List changes already invalidate the cache. Use `ignore_cache` for changes the cache key does not cover. | That submission. |
 
 What you **cannot** do through the API:
 

@@ -1,142 +1,40 @@
 # Badlist and Safelist
 
-> Routes: `/manage/badlist`, `/manage/safelist` · Source: `frontend/src/pages/ListsPage.tsx` (one component, `kind="badlist"` or `kind="safelist"`) · Access: any signed-in user can view; add, enable/disable and remove require an administrator
+> Routes: `/manage/badlist`, `/manage/safelist` · Source: `frontend/src/pages/ListsPage.tsx`, `crates/gantry-services/src/safelist_badlist.rs` · Access: any signed-in user can look; only administrators can change the lists
 
 ## Purpose and access
 
-The **Badlist** holds known-malicious file hashes and IOC tags. The **Safelist** holds known-benign ones. Both pages use the same component and differ only in name, wording and API path.
+A file with a hash on the **Badlist** is malicious, and one on the **Safelist** is safe, whatever the scanners say. Both pages are under **Detection** and work the same.
 
-How entries affect analysis (`crates/gantry-services/src/safelist_badlist.rs`, `crates/gantry-core/src/dispatcher.rs:2194-2240`):
+| Entry | On the badlist | On the safelist |
+| --- | --- | --- |
+| Hash of a file | The score goes up by 1,000, so the file is **Critical** | The score goes down by 1,000, and the file is not looked at further, unless somebody ticks **Scan files on the safelist too** |
+| Tag, such as a domain | Counts as a hit wherever a service finds it | Findings that only have such tags do not count |
 
-- **File hash, badlist**: the `SafelistBadlist` service in the FILTER stage adds a +1000 heuristic, so the file reaches **Critical**.
-- **File hash, safelist**: −1000 heuristic, and the file is dropped from further analysis unless **Scan files on the safelist too** was ticked. A badlist match always wins over a safelist match.
-- **Tag, badlist**: any tag produced by any service with this tag type and value is flagged as a badlist hit. The file name is also checked as tag type `file.name.extracted`.
-- **Tag, safelist**: matching tags are moved to a "safelisted" set. If every tag in a result section is safelisted, that section's positive heuristic score is suppressed.
-- Only **enabled** entries the analysis is cleared for are used.
+If a file is on both lists, the badlist wins.
 
-Access:
+Entries also come from [threat feeds](gatekeeper.md#threat-feeds) and from the page of a [submission](submission-detail.md#the-selected-file). When a hash gets on the badlist, [Look back](look-back.md) says whether such a file went out before.
 
-- Listing: any signed-in user (`GET /api/v4/badlist/`, `GET /api/v4/safelist/`), filtered to their clearance.
-- Add, enable/disable, remove: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **Add entry** or the bin at the end of each row, and the **Enabled** switch is shown but disabled (tooltip "Only administrators can change list entries").
+## Add an entry
 
-## Layout
+1. Click **Add entry**.
+2. On the tab **File hash**, paste a SHA-256, SHA-1, or MD5. Check it: Gantry does not notice if a digit is missing.
+3. For something else, choose **IOC tag**, and enter the **Kind of tag** (such as `network.static.domain`, `network.static.ip`, or `network.static.uri`) and the **Value**. The kind has to be spelled as the services write it.
+4. Enter a **Reason**, such as a case number.
+5. Click **Add to Badlist** or **Add to Safelist**.
 
-### Header
+If the entry exists already, your reason is added to it, and it is turned on again.
 
-- Title **Badlist** or **Safelist**.
-- Buttons **Refresh** and **Add entry** (administrators only).
+An entry counts for files that are analysed from then on. For an earlier file, submit it again with **Scan again, even if the result is known**.
 
-### Filter
+## Turn off or remove an entry
 
-A text field with placeholder `Hash, tag, or value`. It filters the loaded rows in the browser as you type (no server call). It matches the entry ID, the SHA-256 and the tag type and value. **It does not match SHA-1 or MD5 values**, except through the entry ID, which for a hash entry is the hash you added.
+The switch turns an entry off and keeps it. The bin removes it after a question.
 
-### Table
+The page shows the newest 100 entries, and the filter only looks at those. For older ones, use [Search](search.md).
 
-At most 100 entries, newest update first (`updated DESC`). There is no paging and no sort control.
+## API
 
-| Column | Content |
-| --- | --- |
-| **Enabled** | Switch, `aria-label` `Disable entry <id>` or `Enable entry <id>` |
-| **Hash or tag** | `<tag type>: <tag value>` for tags; otherwise the SHA-256, then SHA-1, MD5 or the ID |
-| **Reason** | All source reasons joined with `; ` |
-| **Added** | Relative time of `added` |
-| Actions (administrators only, no visible heading) | Delete (bin icon, tooltip `Delete from Badlist` or `Delete from Safelist`) |
-
-Signature-type entries (safelist only, created through the API) are listed but cannot be created from this page.
-
-### Add entry dialog
-
-Title **Add to badlist** or **Add to safelist**. It has two tabs, **File hash** (default) and **IOC tag**, followed by a **Reason** field. Footer buttons: **Cancel** and **Add to Badlist** or **Add to Safelist** (shows **Adding…** while saving).
-
-### Remove dialog
-
-Title **Remove Badlist Entry** or **Remove Safelist Entry**. Message "Remove entry `<id>` from Badlist?" (or Safelist). Buttons **Cancel** and **Remove entry** (shows **Removing…** while running).
-
-## Controls reference
-
-### Page
-
-| Control | Type | Values / default | Validation and errors | Effect / API call |
-| --- | --- | --- | --- | --- |
-| **Refresh** | button | — | Failure: toast `Failed to load badlist` / `Failed to load safelist` or the server message | `GET /api/v4/<kind>/?rows=100` |
-| **Add entry** | button (administrators only) | — | — | Opens the dialog. |
-| Filter | text | empty | — | Filters in the browser only. |
-| **Enabled** switch | toggle (disabled for non-admins) | the entry's current state | Admin rights removed after the page loaded: `Administrator privileges required`. Entry missing or not visible to you: `Badlist entry '<id>' not found`. | `PUT /api/v4/<kind>/enable/<id>/` with `{ "enabled": <bool> }`. Success toast: `Entry enabled` or `Entry disabled`. |
-| Delete | icon button (administrators only) | — | — | Opens the remove dialog. |
-
-### Add entry dialog
-
-| Control | Type | Values / default | Validation and errors | Effect (request field) |
-| --- | --- | --- | --- | --- |
-| **File hash** / **IOC tag** | tabs | **File hash** | — | Sets `entry_type` and `type` to `file` or `tag`. |
-| **File Hash (SHA256 / SHA1 / MD5)** | text | Empty. Placeholder `64-character SHA256 hex digest` | Blank: toast "Enter a SHA256, SHA1, or MD5 hash." There is **no hex or format check** in the page or on the server. | Trimmed and lower-cased. Length 64 → `hashes.sha256`; 40 → `hashes.sha1`; 32 → `hashes.md5`; **any other length is stored as `hashes.sha256` as typed**. The entry ID is the hash. |
-| **Tag Type** | text | `network.static.domain` | Blank (with value blank or not): toast "Enter both tag type and tag value." | `tag.type`. Free text; must match the tag type that services emit exactly (e.g. `network.static.domain`, `network.static.ip`, `network.static.uri`, `file.name.extracted`). Matching is case-sensitive on the type. |
-| **Tag Value** | text | Empty. Placeholder `evil.example.com` | As above | `tag.value`. The entry ID is the SHA-256 of `"<type>: <value>"`. |
-| **Reason** | text | Empty. Placeholder `Analyst justification` | Over 512 bytes: `Source reason exceeds maximum length of 512 bytes` | Sent as `sources[0].reason[0]`. If blank: `Added manually to badlist` (or safelist). The source name is always your username, type `user`. |
-| **Add to Badlist** / **Add to Safelist** | button | — | Admin rights removed after the page loaded: `Administrator privileges required`. Classification problems: `Insufficient classification clearance`. Existing entry with the same ID but another type: `Cannot merge badlist entry with mismatched entry_type`. | `POST /api/v4/<kind>/` with `enabled: true`. |
-| **Cancel** | button | — | — | Closes the dialog; typed values are kept for next time. |
-
-Adding an entry whose ID already exists **merges** into it (`routes/lists.rs:330-366`):
-
-- your source and reason are appended (up to the source limit);
-- the entry is **re-enabled** (the page always sends `enabled: true`);
-- its classification is raised if needed.
-
-There is no "already exists" error. The page never sends `classification`, so new entries get the system's unrestricted marking.
-
-## User flows
-
-### Add a file hash to the badlist (or safelist)
-
-1. Open **Badlist** (or **Safelist**) and click **Add entry**.
-2. Leave **File hash** selected and paste a SHA-256, SHA-1 or MD5.
-3. Enter a **Reason**, e.g. the ticket number.
-4. Click **Add to Badlist** (or **Add to Safelist**).
-   - Success: toast `Added entry to Badlist`; the dialog closes and the table reloads.
-   - Blank hash: toast "Enter a SHA256, SHA1, or MD5 hash."
-   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
-5. The entry applies to new analyses. Existing results are not re-scored; submit the file again with **Scan again, even if the result is known** to re-evaluate it.
-
-### Add an IOC tag
-
-1. Click **Add entry**, then **IOC tag**.
-2. Keep or change **Tag Type** (default `network.static.domain`).
-3. Enter **Tag Value**, e.g. `evil.example.com`.
-4. Enter a **Reason** and click **Add to …**.
-   - Success: toast `Added entry to <list>`.
-   - Missing type or value: toast "Enter both tag type and tag value."
-
-### Add a hash from a submission
-
-The file inspector on the submission detail page has **Add to badlist** and **Add to safelist** buttons that add the file's hashes ([submission-detail.md](submission-detail.md)). They are shown only to administrators.
-
-### Disable or re-enable an entry
-
-1. Click the **Enabled** switch on the row.
-   - Success: toast `Entry disabled` or `Entry enabled`. The switch changes without reloading the table.
-   - Non-admins cannot use the switch (it is disabled).
-
-### Remove an entry
-
-1. Click the bin icon on the row.
-2. Click **Remove entry**.
-   - Success: toast `Removed entry from Badlist` (or Safelist); the table reloads.
-   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
-
-## States
-
-| State | What is shown |
-| --- | --- |
-| Loading | **Refresh** icon spins |
-| Empty | Badlist: "A file with a hash on this list is malicious, whatever the scanners say." Safelist: "A file with a hash on this list is safe, whatever the scanners say." |
-| The filter matches nothing | "No entry matches." |
-| Error | Toast with the message, or `Failed to load <kind>`, `Failed to update entry`, `Failed to add to <kind>`, `Delete failed` |
-| Permission denied | Non-admins see no write controls; the **Enabled** switch is disabled |
-
-## Related API endpoints
-
-- `GET /api/v4/badlist/`, `GET /api/v4/safelist/`: list (auth: any signed-in user; `query`/`q`, `offset`, `rows` up to 500, `sort`).
-- `GET /api/v4/badlist/{id}/`, `GET /api/v4/safelist/{id}/`: one entry (auth: any signed-in user cleared for it).
-- `POST /api/v4/badlist/`, `POST /api/v4/safelist/`: add or merge (auth: admin; API keys need `E`/`C`).
-- `PUT /api/v4/badlist/enable/{id}/`, `PUT /api/v4/safelist/enable/{id}/`: enable or disable (auth: admin).
-- `DELETE /api/v4/badlist/{id}/`, `DELETE /api/v4/safelist/{id}/`: remove (auth: admin).
+- `GET /api/v4/badlist`, `/{id}`: any signed-in user, within their clearance
+- `POST /api/v4/badlist`, `PUT /api/v4/badlist/enable/{id}`, `DELETE /api/v4/badlist/{id}`: administrators
+- The same with `safelist`

@@ -1,8 +1,5 @@
 import type { DocPage } from '../types';
 
-const ADMIN_WRITE_NOTE =
-  'Pages under Detection render for every signed-in user, but write controls that are admin-only on the server are hidden from non-administrators (on Badlist and Safelist the Enabled switch is shown but disabled). If your admin rights are removed while a page is open, writes fail with the toast `Administrator privileges required`. With an API key, admin writes also need the `E` (or `C`) ACL.';
-
 export const PAGES: DocPage[] = [
   // ---------------------------------------------------------------------------
   // Policies (CDR policies)
@@ -12,469 +9,577 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Policies (CDR policies)',
     summary:
-      'Every control on the CDR policies page: per-format Allow / Sanitise / Disallow rules, archive limits, engine resource limits, the list of all codes, and the create, save, reset and delete flows.',
+      'What cleaning takes out of a file, leaves in, or blocks: every rule, the settings for archives, the limits, and what the policies that come with Gantry do.',
     primaryAction: { label: 'Open Policies', to: '/manage/policies' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'The Policies page lists, inspects and edits the named Content Disarm and Reconstruction (CDR) policies. Each policy holds a per-element action (`Allow`, `Sanitise` or `Disallow`) for PDF, Office (OOXML), HTML/SVG and image files, text and labels, AI models, and video, sound and phone pictures, archive (ZIP) recursion rules and limits, and engine resource limits.',
-          'These policies are used by the Clean file page (`/clean`), the `?policy=<name>` parameter of the CDR API and ICAP, and Gatekeeper profiles (through their CDR policy name).',
-          'Open it from Sanitize & transfer → Policies (`/manage/policies`). Any signed-in user can open the page. The deep link `/manage/policies?policy=<name>` opens it with that policy selected. Selecting a policy in the rail rewrites the `?policy=` parameter without adding a back-button entry.',
+          'A CDR policy says what cleaning takes out of a file, what it leaves in, and what gets a file blocked. Clean file, the profiles of the Gatekeeper, the web gateway, and the API use these policies. The page is in the group **Clean & transfer**.',
+          'Others than administrators see all settings, but cannot change them. Every change is in the audit log.',
+          'Three policies come with Gantry:',
         ],
         table: {
-          headers: ['Capability', 'Who', 'Non-admin result through the API'],
-          rows: [
-            { cells: ['List policies, view a policy', 'All signed-in users', 'Allowed'] },
-            { cells: ['Open `All codes`', 'All signed-in users', 'Allowed'] },
-            {
-              cells: [
-                '`New policy`, `Save policy`, `Reset`, `Delete`, editing any control',
-                'Administrators. Buttons are hidden and every control is disabled for other users.',
-                '403 `Administrator privileges required` (API keys without `E`: `API key lacks required \'E\' (extended/admin) ACL`)',
-              ],
-            },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'Read-only view and audit',
-          body: 'Non-administrators see `Only administrators can change policies.` under the header. There is no separation of duties: one administrator can create, edit and delete policies. Every save, reset and delete is written to the audit log as `cdr.policy.save`, `cdr.policy.reset` or `cdr.policy.delete`.',
-        },
-      },
-      {
-        id: 'layout',
-        heading: 'Layout',
-        bullets: [
-          'Page header: title `CDR policies`, and buttons `All codes`, `Try it` and `New policy` (administrators only). There are no tabs.',
-          'Policy rail (left): one button per policy, with the description as its tooltip. Built-ins are listed first, then by name; newly created policies are appended until the page reloads. A policy is built-in if the server marks it so or its name is `default`, `strict` or `permissive`.',
-          'Active policy header card: name, `Not saved yet` while editing, the description input and action buttons.',
-          'Sections: `PDF documents` (10 rules), `Microsoft Office (OOXML)` (14), `HTML & SVG` (5), `Images (JPEG / PNG / GIF / BMP / WebP)` (3), `Text & Labels` (2), `AI Models` (3), `Video, Sound & Phone Pictures` (2), `Archives (ZIP)` (10 controls) and `Engine resource limits` (5 limits and a checkbox).',
-          'On narrow screens the rail and workspace stack.',
-        ],
-      },
-      {
-        id: 'header-controls',
-        heading: 'Header and policy card controls',
-        table: {
-          headers: ['Control', 'Shown to', 'What it does'],
+          headers: ['Policy', 'What it is for'],
           rows: [
             {
               cells: [
-                '`All codes`',
-                'All users',
-                'Opens the `CDR Item ID Catalogue` modal. First open calls `GET /api/v4/cdr/catalogue/`; the result is cached for the page lifetime unless the load failed.',
+                '`default`',
+                'Takes out active content and hidden details, and keeps the pictures and the text',
               ],
             },
             {
               cells: [
-                '`Try it`',
-                'All users',
-                'Opens `/clean?policy=<selected>`, the Clean file page with the selected policy as it is saved.',
-              ],
-              actionLabel: 'Clean file',
-              actionTo: '/clean',
-            },
-            {
-              cells: [
-                '`New policy`',
-                'Administrators',
-                'Opens `Create Custom CDR Policy` with the clone source set to the selected policy.',
+                '`strict`',
+                'Blocks files with macros, scripts, or other active content instead of cleaning them',
               ],
             },
             {
               cells: [
-                'Description',
-                'Editable by administrators',
-                'Edits the draft, and `Not saved yet` appears. No validation.',
-              ],
-            },
-            {
-              cells: [
-                '`Reset`',
-                'Administrators, built-in policies only',
-                '`POST /api/v4/cdr/policy/{name}/reset/`. Asks first, then overwrites the stored policy with the shipped preset. Shows a spinner while running.',
-              ],
-            },
-            {
-              cells: [
-                '`Delete`',
-                'Administrators, custom policies only',
-                '`DELETE /api/v4/cdr/policy/{name}/`. Asks first. Rejected for built-ins (400) and for policies used by a Gatekeeper profile (409).',
-              ],
-            },
-            {
-              cells: [
-                '`Save policy` / `Saving…`',
-                'Administrators',
-                '`PUT /api/v4/cdr/policy/{name}/` with the full draft. Enabled even when nothing has changed; disabled only while a save is running.',
+                '`permissive`',
+                'Keeps links, pictures, and document details, and takes out macros and scripts',
               ],
             },
           ],
         },
       },
       {
-        id: 'actions',
-        heading: 'What Allow, Sanitise and Disallow mean',
+        id: 'work-with-policies',
+        heading: 'Work with policies',
         paragraphs: [
-          'Every rule row has a label, a description and a three-way segmented control `Allow` | `Sanitise` | `Disallow`. Its accessible name is `<section title>: <rule label>`. A missing stored value shows as `Sanitise`.',
+          '**Look at one.** Click its name. Hover over a name for its description. **Try it** opens Clean file with the policy, as it is saved.',
+          '**Change one.** Choose an action for each rule, and click **Save policy**. Until then, it says **Not saved yet**. If you go to another policy without saving, Gantry asks first, but it does not if you leave the page. A change counts from the next file on.',
+          '**Make one.** Click **New policy**, enter a **Name**, and choose under **Start with the settings of** which policy it starts as a copy of. Names have lower-case letters, digits, `-`, and `_`; anything else becomes `-`. Then change its rules.',
+          '**Go back.** **Reset** gives a policy that came with Gantry its first settings again. **Delete** removes one of your own. Both ask first. A policy that a Gatekeeper profile still uses cannot be deleted; the message names the profiles.',
         ],
+      },
+      {
+        id: 'what-the-actions-mean',
+        heading: 'What the actions mean',
         table: {
-          headers: ['UI option', 'Stored value', 'Effect'],
+          headers: ['Action', 'API', 'What happens'],
           rows: [
-            { cells: ['`Allow`', '`allow`', 'The element passes through unchanged and is logged in `allowed_items` or `content_items`.'] },
-            { cells: ['`Sanitise`', '`sanitise`', 'The element is stripped or neutralised and a clean file is rebuilt.'] },
-            { cells: ['`Disallow`', '`disallow`', 'The whole file is rejected (logged in `issue_items`) and the outcome becomes `Disallowed`.'] },
+            { cells: ['**Allow**', '`allow`', 'It stays in the file, and the report says so'] },
+            { cells: ['**Sanitise**', '`sanitise`', 'It is taken out or made harmless, and the file is built again'] },
+            { cells: ['**Disallow**', '`disallow`', 'The whole file is blocked'] },
           ],
-        },
-        callout: {
-          tone: 'tip',
-          title: 'Reading the default columns below',
-          body: 'The "Defaults D / S / P" column gives the shipped `default` / `strict` / `permissive` server presets: a = Allow, s = Sanitise, d = Disallow. Rule fields accept only `allow`, `sanitise` or `disallow`; other values fail JSON deserialisation.',
         },
       },
       {
-        id: 'pdf-rules',
+        id: 'rules',
+        heading: 'Rules',
+        paragraphs: [
+          'The last column has the settings that the policies come with: `default` / `strict` / `permissive`, with **a** for Allow, **s** for Sanitise, and **d** for Disallow.',
+        ],
+      },
+      {
+        id: 'pdf-documents',
         heading: 'PDF documents',
         table: {
-          headers: ['Label', 'Key', 'Defaults D / S / P'],
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
           rows: [
-            { cells: ['`JavaScript`', '`pdf.javascript`', 's / d / s'] },
-            { cells: ['`Active Actions`', '`pdf.actions`', 's / d / s'] },
-            { cells: ['`AcroForm / XFA`', '`pdf.acroform`', 's / s / s'] },
-            { cells: ['`Embedded Files`', '`pdf.embedded_files`', 's / d / s'] },
-            { cells: ['`External Links`', '`pdf.external_links`', 's / s / a'] },
-            { cells: ['`Internal Hyperlinks`', '`pdf.internal_hyperlinks`', 's / s / a'] },
-            { cells: ['`Embedded Images`', '`pdf.embedded_images`', 'a / s / a'] },
-            { cells: ['`Digital Signatures`', '`pdf.digital_signatures`', 's / s / a'] },
-            { cells: ['`Out-of-Range Values`', '`pdf.value_outside_reasonable_limits`', 's / d / s'] },
-            { cells: ['`Metadata`', '`pdf.metadata`', 's / s / a'] },
+            {
+              cells: [
+                '**JavaScript**',
+                '`pdf.javascript`',
+                'Code that runs when somebody opens or uses the PDF',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**Active actions**',
+                '`pdf.actions`',
+                'Things that a PDF does by itself, such as starting a program or sending a form',
+                's / d / s',
+              ],
+            },
+            { cells: ['**Forms**', '`pdf.acroform`', 'Fields to fill in, including the XFA kind', 's / s / s'] },
+            { cells: ['**Attached files**', '`pdf.embedded_files`', 'Files inside the PDF', 's / d / s'] },
+            {
+              cells: [
+                '**Links to the outside**',
+                '`pdf.external_links`',
+                'Links to web pages and to files on other computers',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Links inside the document**',
+                '`pdf.internal_hyperlinks`',
+                'Links from one page to another',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Pictures**',
+                '`pdf.embedded_images`',
+                'Pictures on the pages. Sanitise makes them anew.',
+                'a / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Digital signatures**',
+                '`pdf.digital_signatures`',
+                'A cleaned PDF is another file, so its signatures are no longer valid',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Extreme values**',
+                '`pdf.value_outside_reasonable_limits`',
+                'Numbers and nesting far beyond what real documents have, meant to crash a reader',
+                's / d / s',
+              ],
+            },
+            { cells: ['**Document details**', '`pdf.metadata`', 'Author, program, dates, and paths', 's / s / a'] },
           ],
         },
       },
       {
-        id: 'ooxml-rules',
-        heading: 'Microsoft Office (OOXML)',
+        id: 'microsoft-office',
+        heading: 'Microsoft Office',
         table: {
-          headers: ['Label', 'Key', 'Defaults D / S / P'],
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
           rows: [
-            { cells: ['`VBA Macros`', '`ooxml.macros`', 's / d / s'] },
-            { cells: ['`ActiveX Controls`', '`ooxml.activex`', 's / d / s'] },
-            { cells: ['`Embedded OLE Files`', '`ooxml.embedded_files`', 's / d / s'] },
-            { cells: ['`External Links & Templates`', '`ooxml.external_links`', 's / s / a'] },
-            { cells: ['`Internal Hyperlinks`', '`ooxml.internal_hyperlinks`', 's / s / a'] },
-            { cells: ['`DDE & Data Connections`', '`ooxml.dde` (saved as `dde` and `dde_connections`)', 's / d / s'] },
-            { cells: ['`Field Codes`', '`ooxml.field_codes`', 's / s / a'] },
-            { cells: ['`Embedded Images`', '`ooxml.embedded_images`', 'a / s / a'] },
-            { cells: ['`Embedded Fonts`', '`ooxml.embedded_fonts`', 's / s / a'] },
-            { cells: ['`Review Comments`', '`ooxml.review_comments`', 's / s / a'] },
-            { cells: ['`Tracked Changes`', '`ooxml.tracked_changes`', 's / s / a'] },
-            { cells: ['`Hidden Data & Sheets`', '`ooxml.hidden_data`', 's / s / a'] },
-            { cells: ['`Digital Signatures`', '`ooxml.digital_signatures`', 's / s / a'] },
-            { cells: ['`Document Metadata`', '`ooxml.metadata`', 's / s / a'] },
+            {
+              cells: [
+                '**Macros**',
+                '`ooxml.macros`',
+                'VBA code, which can do anything that the user can',
+                's / d / s',
+              ],
+            },
+            { cells: ['**ActiveX controls**', '`ooxml.activex`', 'Small programs inside the document', 's / d / s'] },
+            { cells: ['**Embedded files**', '`ooxml.embedded_files`', 'Other files inside the document', 's / d / s'] },
+            {
+              cells: [
+                '**Outside links and templates**',
+                '`ooxml.external_links`',
+                'Links to web pages, and content or templates that are loaded from elsewhere',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Links inside the document**',
+                '`ooxml.internal_hyperlinks`',
+                'Links to bookmarks, slides, and sheets',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Data connections**',
+                '`ooxml.dde`',
+                'DDE, queries, and links to other workbooks. They can run commands.',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**Fields that load content**',
+                '`ooxml.field_codes`',
+                'Fields that fetch pictures, text, or data when the document opens',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Pictures**',
+                '`ooxml.embedded_images`',
+                'Pictures in the document. Sanitise makes them anew.',
+                'a / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Embedded fonts**',
+                '`ooxml.embedded_fonts`',
+                'Damaged fonts can attack the program that shows them',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Comments**',
+                '`ooxml.review_comments`',
+                'What reviewers wrote, and who they are',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Tracked changes**',
+                '`ooxml.tracked_changes`',
+                'Text that was deleted or changed, and by whom',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Hidden sheets and data**',
+                '`ooxml.hidden_data`',
+                'Hidden sheets, slides, and data that nobody sees in the document',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Digital signatures**',
+                '`ooxml.digital_signatures`',
+                'A cleaned document is another file, so its signatures are no longer valid',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Document details**',
+                '`ooxml.metadata`',
+                'Author, company, dates, and versions',
+                's / s / a',
+              ],
+            },
           ],
         },
       },
       {
-        id: 'html-image-rules',
-        heading: 'HTML & SVG, Images, Text & Labels, AI Models and Recordings',
+        id: 'html-and-svg',
+        heading: 'HTML and SVG',
         table: {
-          headers: ['Label', 'Key', 'Defaults D / S / P'],
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
           rows: [
-            { cells: ['`Scripts`', '`html_svg.scripts`', 's / d / s'] },
-            { cells: ['`Embedded Objects / Iframes`', '`html_svg.embedded_objects`', 's / d / s'] },
-            { cells: ['`Inline Event Handlers`', '`html_svg.event_handlers`', 's / s / s'] },
-            { cells: ['`External / JS URIs`', '`html_svg.external_uris`', 's / s / s'] },
-            { cells: ['`XML Entities / DTD`', '`html_svg.xml_entities`', 's / d / s'] },
-            { cells: ['`EXIF / XMP / Text Metadata` (Images)', '`images.metadata` (saved as `images` and `image`)', 's / s / a'] },
-            { cells: ['`Trailing Polyglot Data` (Images)', '`images.trailing_data`', 's / d / s'] },
-            { cells: ['`QR Codes` (Images)', '`images.qr_codes`', 'a / s / a'] },
-            { cells: ['`Hidden Instructions for an AI` (Text & Labels)', '`text.hidden_ai_instructions`', 's / d / a'] },
-            { cells: ['`Security Labels` (Text & Labels)', '`text.security_labels`', 'a / a / a'] },
-            { cells: ['`Models That Can Run Code` (AI Models)', '`model.pickles`', 's / d / s'] },
-            { cells: ['`Manipulated Chat Templates` (AI Models)', '`model.chat_templates`', 's / d / s'] },
-            { cells: ['`Notes in Models` (AI Models)', '`model.metadata`', 'a / s / a'] },
-            { cells: ['`Notes on Recordings` (Video, Sound & Phone Pictures)', '`media.metadata`', 's / s / s'] },
-            { cells: ['`Other Tracks` (Video, Sound & Phone Pictures)', '`media.other_tracks`', 's / s / s'] },
+            {
+              cells: [
+                '**Scripts**',
+                '`html_svg.scripts`',
+                'Code that runs when the page or picture is shown',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**Embedded pages and objects**',
+                '`html_svg.embedded_objects`',
+                'Frames and objects that load other content',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**Event handlers**',
+                '`html_svg.event_handlers`',
+                'Code that runs on a click, or as soon as the page loads',
+                's / s / s',
+              ],
+            },
+            {
+              cells: [
+                '**Outside addresses**',
+                '`html_svg.external_uris`',
+                'Links and content from elsewhere, and links that run code',
+                's / s / s',
+              ],
+            },
+            {
+              cells: [
+                '**XML entities**',
+                '`html_svg.xml_entities`',
+                'Definitions that can read files of the server, or grow until it runs out of memory',
+                's / d / s',
+              ],
+            },
           ],
         },
       },
       {
-        id: 'archive-rules',
+        id: 'pictures',
+        heading: 'Pictures',
+        table: {
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
+          rows: [
+            {
+              cells: [
+                '**Picture details**',
+                '`images.metadata`',
+                'Where, when, and with which camera a picture was taken, and notes in it',
+                's / s / a',
+              ],
+            },
+            {
+              cells: [
+                '**Data after the end**',
+                '`images.trailing_data`',
+                'Anything that follows the picture in the file, a place to hide a second file',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**QR codes**',
+                '`images.qr_codes`',
+                'In pictures, PDFs, and Office documents. Sanitise paints over them.',
+                'a / s / a',
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: 'text-and-labels',
+        heading: 'Text and labels',
+        table: {
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
+          rows: [
+            {
+              cells: [
+                '**Hidden instructions for an AI**',
+                '`text.hidden_ai_instructions`',
+                'White, tiny, or invisible text that tells an AI what to do. Sanitise takes it out, and blocks the file if that is not possible. Other hidden text stays.',
+                's / d / a',
+              ],
+            },
+            {
+              cells: [
+                '**Security labels**',
+                '`text.security_labels`',
+                'Labels of Microsoft Purview and STANAG 4774. Allow keeps them, so that other systems still know how to handle the file. See Security labels.',
+                'a / a / a',
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: 'ai-models',
+        heading: 'AI models',
+        paragraphs: ['See AI models.'],
+        table: {
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
+          rows: [
+            {
+              cells: [
+                '**Models that can run code**',
+                '`model.pickles`',
+                'PyTorch models and other Python pickles. Sanitise makes safetensors of the weights, and blocks the file if that is not possible.',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**Manipulated chat templates**',
+                '`model.chat_templates`',
+                'Templates that run code, wait for certain words, or tell the model to work against its user',
+                's / d / s',
+              ],
+            },
+            {
+              cells: [
+                '**Notes in models**',
+                '`model.metadata`',
+                'Who made the model, from what, and how it was trained',
+                'a / s / a',
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: 'video-sound-and-phone-pictures',
+        heading: 'Video, sound, and phone pictures',
+        paragraphs: ['The picture and the sound stay as they are. See Video, sound, and pictures of phones.'],
+        table: {
+          headers: ['Rule', 'Field', 'What it is about', 'd / s / p'],
+          rows: [
+            {
+              cells: [
+                '**Notes on recordings**',
+                '`media.metadata`',
+                'Where and when something was recorded, with which device, by whom, and its title',
+                's / s / s',
+              ],
+            },
+            {
+              cells: [
+                '**Other tracks**',
+                '`media.other_tracks`',
+                'Subtitles, chapters, places, and time codes. Many players do not show them.',
+                's / s / s',
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: 'archives-zip',
         heading: 'Archives (ZIP)',
-        paragraphs: [
-          'The header reads `10 controls`. Each control has an informational risk badge (`High`, `Medium` or `Low`). Backend clamps apply silently on save.',
-        ],
+        paragraphs: ['The values are the same in all three policies, unless the table says otherwise.'],
         table: {
-          headers: ['Control', 'UI range / options', 'Defaults D / S / P', 'Backend clamp and notes'],
+          headers: ['Setting', 'Field', 'What it does', 'At first'],
           rows: [
             {
               cells: [
-                '`Recursive CDR` (High)',
-                'Toggle `Enabled` / `Disabled`',
-                'on / on / on',
-                'Saved as `recursive` and `recursive_cdr`. Unpacks members, applies this policy to each supported file and rebuilds a clean ZIP.',
+                '**Clean files in archives**',
+                '`archive.recursive`',
+                'Every file in an archive is cleaned with this policy, and a new ZIP is made of them',
+                'On',
               ],
             },
-            { cells: ['`Max Depth` (Medium)', '1–16', '3 / 3 / 3', '1–16. Nested archive depth before recursion stops (zip-bomb guard).'] },
-            { cells: ['`Max Files` (Medium)', '1–5000', '64 / 64 / 64', '1–5000. Members processed per archive submission.'] },
+            { cells: ['**Archives in archives**', '`archive.max_depth`', 'How deep Gantry looks (1 to 16)', '3'] },
             {
               cells: [
-                '`Max Uncompressed (MB)` (High)',
-                '1–4096 MiB',
-                '500 / 500 / 500',
-                '1 KiB – 4 GiB. Shown rounded to whole MB. Cumulative decompressed byte ceiling.',
+                '**Most files in an archive**',
+                '`archive.max_files`',
+                'An archive with more is not cleaned (1 to 5,000)',
+                '64',
               ],
             },
-            { cells: ['`Max Nested Archives` (Medium)', '1–1000', '50 / 50 / 50', '1–1000. Total nested containers unpacked in one top-level archive.'] },
             {
               cells: [
-                '`Executables Inside Archive` (High)',
-                'Allow / Sanitise / Disallow',
+                '**Largest size when unpacked (MB)**',
+                '`archive.max_uncompressed_bytes`',
+                'All files of an archive together (1 to 4,096)',
+                '500',
+              ],
+            },
+            {
+              cells: [
+                '**Most archives inside**',
+                '`archive.max_nested_archives`',
+                'Counted at every depth (1 to 1,000)',
+                '50',
+              ],
+            },
+            {
+              cells: [
+                '**Programs**',
+                '`archive.executables`',
+                'Programs, scripts, and installers in an archive',
                 's / d / s',
-                'Saved as `executables` and `strip_executables`. Covers PE, ELF, Mach-O, script and installer binaries.',
               ],
             },
             {
               cells: [
-                '`Unsafe Entry Paths / Zip Slip` (High)',
-                'Allow / Sanitise / Disallow',
+                '**Unsafe paths**',
+                '`archive.unsafe_entry_paths`',
+                'Names that would write a file outside the folder that it is unpacked to',
                 's / d / s',
-                'Directory traversal (`../`), absolute paths, drive prefixes and null-byte paths.',
               ],
             },
             {
               cells: [
-                '`On Disallowed Member` (High)',
-                '`Remove disallowed member` (`sanitise`), `Disallow entire archive` (`disallow`), `Pass through unchanged` (`allow`)',
-                'Remove / Disallow / Remove',
-                'API also accepts `sanitize`, `remove`, `pass_through`, `passthrough`, `disallow_archive`, `block`. Anything else: 400 `Invalid CDR policy action \'<value>\'; expected \'sanitise\', \'allow\', or \'disallow\'`.',
+                '**Files that are not allowed**',
+                '`archive.on_disallowed_member`',
+                'What happens to an archive with a file in it that is not allowed: **Take the file out** (`sanitise`), **Block the archive** (`disallow`), or **Leave the file as it is** (`allow`)',
+                'Take out, in `strict` block',
               ],
             },
-            { cells: ['`Write manifest.json` (Low)', 'Toggle', 'on / on / on', 'Adds `manifest.json` listing every rebuilt and failed member.'] },
-            { cells: ['`Write .txt Placeholders` (Low)', 'Toggle', 'on / on / on', 'Replaces removed or disallowed members with `.txt` notice files.'] },
+            {
+              cells: [
+                '**List of files**',
+                '`archive.write_manifest`',
+                'The new archive has a `manifest.json` that says what happened to each file',
+                'On',
+              ],
+            },
+            {
+              cells: [
+                '**Notes in place of files**',
+                '`archive.write_placeholders`',
+                'A text file takes the place of each file that was taken out, and says why',
+                'On',
+              ],
+            },
           ],
         },
       },
       {
-        id: 'resource-limits',
-        heading: 'Engine resource limits',
-        paragraphs: [
-          'The header reads `5 limits`. All three shipped presets use the same limits. The HTTP upload cap for `/api/v4/cdr/protect` is separate, at 100 MiB. A file larger than `Max Input Size` is not refused at upload; the engine returns `Disallowed` with item `9001 SYS-TOOLARGE`.',
-          'Below the limits is the checkbox `Malware-scan ICAP traffic`: "Turn off only if another product scans this traffic. Files are still disarmed. Transfers, email, and connectors are always scanned."',
-        ],
+        id: 'limits',
+        heading: 'Limits',
+        paragraphs: ['A number that is out of range is corrected when you leave the field.'],
+        callout: {
+          tone: 'info',
+          title: 'Malware scan of the web gateway',
+          body: '**Scan ICAP traffic for malware** (`sys.icap_malware_scan`) is on. Turn it off only if another product scans this traffic. Files are still cleaned, and transfers, email, and connectors are always scanned.',
+        },
         table: {
-          headers: ['Control', 'UI range', 'Default (all presets)', 'Backend clamp', 'What it limits'],
+          headers: ['Setting', 'Field', 'What it does', 'At first'],
           rows: [
-            { cells: ['`Max Input Size (MB)`', '1–2048 MiB', '100 MiB', '1 KiB – 2 GiB', 'Raw file size accepted by the CDR engine.'] },
-            { cells: ['`Max Stream Size (MB)`', '1–2048 MiB', '50 MiB', '1 KiB – 2 GiB', 'Decompressed bytes per PDF/OOXML stream.'] },
-            { cells: ['`Max Objects`', '10–5,000,000', '100,000', '10 – 5,000,000', 'Indirect PDF objects or XML nodes parsed per file.'] },
             {
               cells: [
-                '`Max Expansion Ratio`',
-                '1–10,000',
+                '**Largest file (MB)**',
+                '`sys.max_input_bytes`',
+                'Larger files are not cleaned (1 to 2,048). The outcome is **Blocked by the policy**, with the code `SYS-TOOLARGE`. 100 stands for what --max-file-mib allows.',
                 '100',
-                '1.0 – 10,000; below 1.0 or non-finite is rejected with 400 `sys.max_expansion_ratio must be a finite number >= 1.0`',
-                'Abort inflation above this uncompressed-to-compressed ratio.',
+              ],
+              actionLabel: '--max-file-mib',
+              actionTo: '/docs/configuration',
+            },
+            {
+              cells: [
+                '**Largest part of a file (MB)**',
+                '`sys.max_stream_bytes`',
+                'Of one picture, page, or sheet, once unpacked (1 to 2,048)',
+                '50',
               ],
             },
-            { cells: ['`Wall-Clock Timeout (secs)`', '1–600', '30', '1–600', 'Time budget to rebuild one file.'] },
+            {
+              cells: [
+                '**Most objects in a file**',
+                '`sys.max_object_count`',
+                'Objects in a PDF, or elements in an Office file (10 to 5,000,000)',
+                '100,000',
+              ],
+            },
+            {
+              cells: [
+                '**Largest growth when unpacked**',
+                '`sys.max_expansion_ratio`',
+                'How many times larger something may get. This stops zip bombs (1 to 10,000).',
+                '100',
+              ],
+            },
+            {
+              cells: [
+                '**Most seconds for a file**',
+                '`sys.timeout_secs`',
+                'Cleaning that takes longer is stopped, and the file is blocked (1 to 600)',
+                '30',
+              ],
+            },
           ],
         },
       },
       {
-        id: 'create-modal',
-        heading: 'Create Custom CDR Policy modal',
+        id: 'codes-in-the-reports',
+        heading: 'Codes in the reports',
         paragraphs: [
-          'Closes on `Cancel`, the `×` button, a backdrop click or Escape. Once something was typed, a backdrop click does nothing, and `×` and Escape ask first.',
+          'Every kind of finding has a number and a code that never change, such as `#1001` and `PDF-JS`, so that you can use them in rules of your SIEM. **All codes** lists them, with a search field and a filter for the category.',
         ],
         table: {
-          headers: ['Control', 'Values / default', 'What it does'],
+          headers: ['Numbers', 'About'],
           rows: [
-            {
-              cells: [
-                '`Policy Name` (required, placeholder `e.g. finance-ingress`)',
-                'Empty',
-                'Trimmed, lower-cased, and every run of characters outside `a-z 0-9 _ -` replaced with one `-` (so `Finance Ingress!` becomes `finance-ingress-`). Empty result: toast `Enter a valid policy name (letters, numbers, hyphens, underscores).` Existing name: toast `Policy "<name>" already exists.` Used in `?policy=<name>` API and ICAP URLs. The API also accepts `.`, but the UI turns it into `-`.',
-              ],
-            },
-            {
-              cells: [
-                '`Clone Baseline From`',
-                'The policy selected when the modal opened',
-                'Copies that policy\'s last loaded or saved state from the rail, not unsaved edits.',
-              ],
-            },
-            {
-              cells: [
-                '`Description` (2-row textarea)',
-                'Empty',
-                'If blank, set to `Custom CDR policy cloned from <source>.`',
-              ],
-            },
-            { cells: ['`Cancel`', '—', 'Closes and keeps what was typed.'] },
-            {
-              cells: [
-                '`Create Policy` / `Creating…`',
-                '—',
-                '`PUT /api/v4/cdr/policy/{cleaned-name}/` with the cloned rules and `builtin: false`.',
-              ],
-            },
-          ],
-        },
-      },
-      {
-        id: 'catalogue-modal',
-        heading: 'CDR Item ID Catalogue modal',
-        paragraphs: [
-          '`All codes` opens it. It lists the numeric item IDs that XML and JSON CDR reports use. The table shows `ID` (as `#<id>`), `Code` (for example `PDF-JS`), `Category`, `Risk` and `Description`. The footer reads `Showing <n> of <total> items`; `Close` keeps the search and category for the next open.',
-          'Search (placeholder `Search by numeric ID (#2001), code, category, or description…`) filters in the browser, ignoring case, by ID with or without `#`, code, category, risk or description. The Category select offers `All Categories` plus each category (for example `pdf.javascript`, `archive.unsafe_entry_paths`, `sys.limits`).',
-        ],
-        table: {
-          headers: ['ID range', 'Area', 'Entries'],
-          rows: [
-            { cells: ['1001–1013', 'PDF', '13'] },
-            { cells: ['2001–2017', 'OOXML / Office', '17'] },
-            { cells: ['3001–3005', 'HTML / SVG', '5'] },
-            { cells: ['4001–4004', 'Images', '4'] },
-            { cells: ['5001–5006', 'Archives', '6'] },
-            { cells: ['6001–6013', 'Email, CSV, RTF, OpenDocument and watermark', '13'] },
-            { cells: ['9001–9006', 'System limits and unsupported type', '6'] },
-          ],
-        },
-      },
-      {
-        id: 'flow-inspect',
-        heading: 'Flow: inspect a policy (any user)',
-        steps: [
-          {
-            title: 'Open Policies',
-            body: 'Open Sanitize & transfer → Policies. The rail shows `Loading policies…`, then the list.',
-            actionLabel: 'Open Policies',
-            actionTo: '/manage/policies',
-          },
-          {
-            title: 'Check which policy is selected',
-            body: 'The page selects the `?policy=` parameter if present, otherwise `default`, otherwise the first policy.',
-          },
-          {
-            title: 'Pick a policy in the rail',
-            body: 'The workspace loads it and the URL becomes `?policy=<name>`. If you have unsaved edits, it asks before it discards them.',
-          },
-          {
-            title: 'Read the rules',
-            body: 'Read each section. Non-administrators see every control disabled.',
-          },
-        ],
-      },
-      {
-        id: 'flow-save',
-        heading: 'Flow: tune and save a policy (administrator)',
-        steps: [
-          {
-            title: 'Select the policy',
-            body: 'Built-in policies have `Reset` and `Save policy`; custom policies have `Delete` and `Save policy`.',
-          },
-          {
-            title: 'Edit rules, toggles, numbers or the description',
-            body: '`Not saved yet` appears next to the policy name.',
-          },
-          {
-            title: 'Click Save policy',
-            body: 'Success: toast `Saved CDR policy "<name>"`, the server response replaces the draft (clamped values now show the stored value) and `Not saved yet` goes away. The change applies to later CDR runs, ICAP requests and Gatekeeper evaluations that name this policy.',
-          },
-          {
-            title: 'If the save fails',
-            body: 'A red toast shows the server message and your draft stays. Common messages: 403 `Administrator privileges required`, 400 `sys.max_expansion_ratio must be a finite number >= 1.0`, 400 `Invalid CDR policy action \'…\'`, a JSON deserialisation error, or `Failed to save policy "<name>"`.',
-          },
-        ],
-      },
-      {
-        id: 'flow-reset',
-        heading: 'Flow: reset a built-in policy (administrator)',
-        steps: [
-          { title: 'Select default, strict or permissive', body: 'Only built-in policies show `Reset`.' },
-          {
-            title: 'Click Reset',
-            body: 'Click `Reset policy` to confirm. Success: toast `Reset "<name>" policy to built-in defaults` and the draft is replaced with the server preset, discarding both unsaved edits and stored changes. Failure: toast with the server message or `Failed to reset policy "<name>"`.',
-          },
-        ],
-      },
-      {
-        id: 'flow-create',
-        heading: 'Flow: create a policy by cloning (administrator)',
-        steps: [
-          { title: 'Select the baseline policy', body: 'Optional: the selected policy becomes the default clone source.' },
-          { title: 'Click New policy', body: 'The `Create Custom CDR Policy` modal opens.' },
-          {
-            title: 'Fill in the modal',
-            body: 'Enter `Policy Name`; optionally change `Clone Baseline From` and enter a `Description`.',
-          },
-          {
-            title: 'Click Create Policy',
-            body: 'Without sending a request, an empty cleaned name or an existing name shows a toast. Success: the modal closes, toast `Created CDR policy "<name>"`, and the policy is appended to the rail and selected. Failure: toast with the server message (for example 400 `CDR policy name must be non-empty and contain only alphanumeric, \'-\', \'_\', or \'.\' characters`) or `Failed to create policy "<name>"`; the modal stays open.',
-          },
-          { title: 'Edit and save the new policy', body: 'Change its rules and click `Save policy`.' },
-        ],
-      },
-      {
-        id: 'flow-delete',
-        heading: 'Flow: delete a custom policy (administrator)',
-        steps: [
-          { title: 'Select a custom policy', body: 'Built-ins have no `Delete` button.' },
-          {
-            title: 'Click Delete',
-            body: 'Click `Delete policy` to confirm. Success: toast `Deleted custom policy "<name>"`; the first remaining policy is selected.',
-          },
-          {
-            title: 'If the delete fails',
-            body: '409 `Cannot delete CDR policy \'<name>\': still referenced by Gatekeeper profile(s): <list>`: change those profiles on Gatekeeper first. 404 `CDR policy \'<name>\' not found`. 400 `Cannot delete built-in CDR policy \'<name>\'` (API only).',
-            actionLabel: 'Open Gatekeeper',
-            actionTo: '/gatekeeper',
-          },
-        ],
-      },
-      {
-        id: 'flow-catalogue-test',
-        heading: 'Flow: look up an item ID or test a policy',
-        steps: [
-          {
-            title: 'Look up a CDR item ID',
-            body: 'Click `All codes` (first open shows `Loading CDR item ID catalogue…`). Type an ID (`2001` or `#2001`), a code (`PDF-JS`), a category or words, or pick a category. No match: `No catalogue items match your search.` Load failure: the error or `Unable to load CDR item ID catalogue from server.`; closing and reopening retries.',
-          },
-          {
-            title: 'Test a policy on a real file',
-            body: 'Click `Try it`. Clean file opens with the policy already selected in `Policy`; run a file there.',
-            actionLabel: 'Open Clean file',
-            actionTo: '/clean',
-          },
-        ],
-      },
-      {
-        id: 'states',
-        heading: 'States',
-        table: {
-          headers: ['State', 'What you see'],
-          rows: [
-            { cells: ['Loading', 'Spinner and `Loading policies…` in the rail; the workspace is empty.'] },
-            { cells: ['List request fails', '`The policies could not be loaded: …` and `Try again`. Nothing can be edited until they are loaded.'] },
-            { cells: ['Non-administrator', '`Only administrators can change policies.`; write buttons hidden; every control disabled.'] },
-            { cells: ['Unsaved edits', '`Not saved yet`. Switching to another policy asks first. Nothing warns before leaving the page.'] },
+            { cells: ['1001 to 1013', 'PDF'] },
+            { cells: ['2001 to 2017', 'Office'] },
+            { cells: ['3001 to 3005', 'HTML and SVG'] },
+            { cells: ['4001 to 4004', 'Pictures'] },
+            { cells: ['5001 to 5006', 'Archives'] },
+            { cells: ['6001 to 6013', 'Email, CSV, RTF, OpenDocument, and watermarks'] },
+            { cells: ['9001 to 9006', 'Limits, and kinds of files that cannot be cleaned'] },
           ],
         },
       },
       {
         id: 'api',
-        heading: 'Related API endpoints',
+        heading: 'API',
         bullets: [
-          '`GET /api/v4/cdr/policy`: rail list (any signed-in user).',
-          '`GET /api/v4/cdr/policy/{name}`: one policy (any signed-in user; not called by this page).',
-          '`PUT /api/v4/cdr/policy/{name}`: save or create (admin). Name is trimmed and lower-cased; missing fields keep the base value; `builtin` is set by the server from the name; numbers are clamped; `schema_version` is at least 1.',
-          '`DELETE /api/v4/cdr/policy/{name}`: delete (admin).',
-          '`POST /api/v4/cdr/policy/{name}/reset`: reset a built-in (admin; only `default`, `strict`, `permissive`).',
-          '`GET /api/v4/cdr/catalogue`: `All codes` (any signed-in user).',
-          'The console sends these paths with a trailing `/`; the server strips trailing slashes before routing.',
+          '`GET /api/v4/cdr/policy`, `/{name}`, `GET /api/v4/cdr/catalogue`: any signed-in user',
+          '`PUT`, `DELETE /api/v4/cdr/policy/{name}`, `POST /api/v4/cdr/policy/{name}/reset`: administrators. Fields that a request leaves out keep their value, and numbers that are out of range are corrected without a message.',
         ],
       },
     ],
@@ -488,45 +593,15 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Services',
     summary:
-      'The Analysis services page: every registered service in the order in which a file goes through them, with how often it ran and failed, the enable switch, and the Configure dialog for timeout, file-type filters and config JSON.',
+      'The scanners and tools that look at a submission: what each one does, and how to turn it on or off or change its settings.',
     primaryAction: { label: 'Open Services', to: '/manage/services' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open Detection → Services (`/manage/services`); the page heading is **Analysis services**. It lists every analysis service registered with the server, in the order in which a file goes through them, with how often each ran and failed. Administrators can switch services on or off and edit a service\'s timeout, file-type filters and configuration JSON.',
-        ],
-        table: {
-          headers: ['Who', 'What they can do'],
-          rows: [
-            {
-              cells: [
-                'Any signed-in user',
-                'View the list. For non-administrators the server replaces every `config` value with `[REDACTED]`, drops hidden submission parameters and redacts sensitive ones.',
-              ],
-            },
-            {
-              cells: [
-                'Administrator',
-                'Also the enable/disable switch and **Configure** (`PUT /api/v4/service/{name}/`). API keys also need the `E` or `C` ACL.',
-              ],
-            },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'Read-only for non-administrators',
-          body: 'Like the other Detection pages, Services hides the switch and Configure button from non-administrators, so they cannot trigger a 403 here. They see `Only administrators can change services.`, and **Off** at each service that is disabled.',
-        },
-      },
-      {
-        id: 'layout',
-        heading: 'Layout',
-        bullets: [
-          'Header: **Analysis services** and **Refresh**.',
-          'One table with a row above the services of each stage: **First: known files** (`FILTER`), **Then: what is inside** (`EXTRACT`), **Then: analysis** (`CORE`), **Then: deeper analysis and outside services** (`SECONDARY`) and **Last: results** (`POST`). Empty stages are hidden. A service with no stage is shown under `CORE`.',
-          'Within a stage, services are alphabetical by name. There is no sort or filter control.',
+          'The scanners and tools that look at a submission, in the order in which a file goes through them. See what each one does, how often it ran and failed, and turn it on or off. The page is **Detection → Services**.',
+          'A service that needs an engine or an account of yours says **Not set up** instead, which leads to System status. There, **Not set up** has the settings that it needs.',
         ],
         table: {
           headers: ['Column', 'Content'],
@@ -534,155 +609,166 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '**Name**',
-                'Service name. Below it, for a service that needs an antivirus engine or an outside service: **Does not answer**, or **Not set up**, which leads to System status with the settings that it needs.',
+                '**Does not answer** below it means that the engine behind the service cannot be reached',
               ],
             },
-            { cells: ['**What it does**', 'Service description.'] },
-            { cells: ['**Runs**', 'Total runs, or `0`. Below it, `{n} failed` when there were errors.'] },
+            { cells: ['**What it does**', ''] },
+            { cells: ['**Runs**', 'And how many **failed**, if there are any'] },
             {
               cells: [
-                'Settings (no visible heading)',
-                'Administrators: enable switch and **Configure**. Others: **Off** for a disabled service.',
+                'Settings',
+                'For administrators, a switch and **Configure**. Others see **Off** for a service that is off.',
               ],
             },
           ],
         },
       },
       {
-        id: 'controls',
-        heading: 'Page controls',
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            {
-              cells: [
-                '**Refresh**',
-                '—',
-                '`GET /api/v4/service/all/` and `GET /api/v4/av/health`. Failure: error toast with the server message or `Failed to load services`; previously loaded data stays.',
-              ],
-            },
-            {
-              cells: [
-                'Enable/disable switch (`Enable {name}` / `Disable {name}`)',
-                'Current `enabled` state',
-                'Administrators only. `PUT /api/v4/service/{name}/` with `{ "enabled": true|false }`. Takes effect at once with no confirmation; success toast `{name} enabled` / `{name} disabled`. Disabling also drains that service\'s pending external-worker queue.',
-              ],
-            },
-            { cells: ['**Configure**', '—', 'Administrators only. Opens the Configure dialog pre-filled from the service.'] },
-          ],
-        },
-      },
-      {
-        id: 'configure',
-        heading: 'Configure dialog',
+        id: 'the-services',
+        heading: 'The services',
         paragraphs: [
-          'Title `Configure {service name}`. Buttons **Cancel** and **Save changes** (`Saving…` while saving). Cancel discards edits; once something was changed, a click on the backdrop does nothing, and X and Escape ask first. Save sends `PUT /api/v4/service/{name}/` with `{ timeout, accepts, rejects, config }`, writes a `service.update` audit entry, shows `Updated {name} configuration`, closes and reloads the list.',
+          'External workers that you attach are in the same table. The detection reference has every service with its findings and scores.',
         ],
         table: {
-          headers: ['Field', 'Default', 'Validation and effect'],
+          headers: ['When', 'Service', 'What it does'],
           rows: [
             {
               cells: [
-                '**Timeout (seconds)**',
-                'Service timeout, or `60`',
-                'HTML `min=5`, `max=600` are hints only and not enforced. Empty or `0` is replaced with `60` as you type. The server rejects `0` (`Service timeout must be greater than 0`) and accepts any other positive integer.',
+                '**First: known files**',
+                '`SafelistBadlist`',
+                'Checks the hash of a file against the safelist and the badlist',
               ],
             },
             {
               cells: [
-                '**Accepts Regex**',
-                '`accepts`, or `.*`',
-                'Matched against the identified file type (for example `document/pdf`). Empty is rejected: `Service \'accepts\' regex cannot be empty`. The pattern is not compiled on save; an invalid pattern is stored and the service is then skipped for every file.',
+                '**Then: what is inside**',
+                '`Extract`',
+                'Opens archives, disk images, emails, and PDF attachments. What is inside goes through the same checks.',
               ],
             },
             {
               cells: [
-                '**Rejects Regex**',
-                '`rejects`, or empty',
-                'File types matching it are skipped. Blank clears it. An invalid pattern is stored and ignored.',
+                '**Then: analysis**',
+                '`BinaryInspector`',
+                'Looks inside Windows, Linux, and macOS programs for packing, strange sections, and suspicious calls',
+              ],
+            },
+            { cells: ['', '`Characterize`', 'Says what a file really is, and whether that fits its name'] },
+            { cells: ['', '`ClamAV`', 'Scans files with your ClamAV server'] },
+            { cells: ['', '`FrankenStrings`', 'Finds addresses, paths, and hidden commands in the text of a file'] },
+            {
+              cells: [
+                '',
+                '`HiddenTextAnalyzer`',
+                'Finds text that nobody sees, and instructions for an AI that reads the file',
               ],
             },
             {
               cells: [
-                '**Service Config JSON**',
-                'Current `config`, pretty-printed, or `{}`',
-                'Must parse as JSON (`Config must be valid JSON.`) and be a JSON object. Replaces the whole config map; it is not merged. String values starting `http://` or `https://`, and values whose key contains `url`, `uri`, `endpoint`, `webhook`, `proxy` or ends with `host`, must pass the outbound URL check (for example `Service config \'{key}\' must use http:// or https:// scheme`).',
+                '',
+                '`IcapMultiAv`',
+                'Scans files with antivirus products that speak ICAP, such as Sophos, ESET, Symantec, Trellix, and Trend Micro',
+              ],
+            },
+            { cells: ['', '`MetaDefenderCore`', 'Scans files with your own OPSWAT MetaDefender Core'] },
+            { cells: ['', '`MicrosoftDefender`', 'Scans files with Microsoft Defender on this server'] },
+            {
+              cells: [
+                '',
+                '`ModelInspector`',
+                'Says what an AI model is, and finds those that run code when they are opened, or that work against their users',
+              ],
+            },
+            {
+              cells: [
+                '',
+                '`ProactiveDlp`',
+                'Finds keys and tokens, card and account numbers, government IDs, and personal data',
+              ],
+            },
+            { cells: ['', '`QrCodeReader`', 'Reads QR codes, and reports where they lead'] },
+            {
+              cells: [
+                '',
+                '`ScriptDocAnalyzer`',
+                'Finds macros, scripts, and other active content in documents, PDFs, shortcuts, web pages, and scripts',
+              ],
+            },
+            { cells: ['', '`VulnSbom`', 'Lists the software in a file, and its known vulnerabilities'] },
+            {
+              cells: ['', '`YaraScanner`', 'Checks files against the signatures on the Signatures page'],
+              actionLabel: 'Signatures',
+              actionTo: '/docs/console-signatures',
+            },
+            {
+              cells: [
+                '**Then: deeper analysis and outside services**',
+                '`CapeSandbox`',
+                'Runs files in your CAPEv2 sandbox, and reports what they did',
+              ],
+            },
+            { cells: ['', '`MetaDefender`', 'Looks up the hash of a file in OPSWAT MetaDefender Cloud'] },
+            {
+              cells: [
+                '',
+                '`MicrosoftDefenderCloud`',
+                'Looks up the hash of a file in Microsoft Defender for Endpoint',
+              ],
+            },
+            { cells: ['', '`VirusTotal`', 'Looks up the hash of a file in VirusTotal'] },
+            {
+              cells: [
+                '**Last: results**',
+                '`CdrSanitizer`',
+                'Makes a clean copy of documents, pictures, video, sound, emails, AI models, and archives',
               ],
             },
           ],
         },
+      },
+      {
+        id: 'turn-a-service-on-or-off',
+        heading: 'Turn a service on or off',
+        paragraphs: [
+          'Use the switch at the end of its row. It counts at once, without a question. A service that is off never runs, also if somebody picks it on Submit.',
+        ],
+      },
+      {
+        id: 'change-the-settings-of-a-service',
+        heading: 'Change the settings of a service',
+        paragraphs: ['Each change is in the audit log, with the values before and after.'],
         callout: {
           tone: 'warn',
-          title: 'Invalid regexes and non-object JSON',
-          body: 'An invalid Accepts regex is saved without error, and the service then silently runs on no files. Valid JSON that is not an object (for example `[]`) is rejected by request parsing; the toast probably reads `HTTP 422 Unprocessable Entity` rather than a clear message.',
+          title: 'Check a pattern before you save it',
+          body: 'Check a pattern before you save it: one with a mistake is not refused. With a mistake in **Kinds of files to look at (pattern)**, the service gets no files at all.',
         },
-      },
-      {
-        id: 'flow-view',
-        heading: 'Flow: view services and their health',
         steps: [
-          { title: 'Open Services', body: 'Open Detection → Services.', actionLabel: 'Open Services', actionTo: '/manage/services' },
-          { title: 'Read the table', body: 'Each row shows what the service does, how often it ran and how often it failed. **Does not answer** means that its engine cannot be reached.' },
-          { title: 'Refresh the numbers', body: 'Click **Refresh**. Failure: error toast with the server message.' },
+          { title: 'Click Configure', body: '' },
+          { title: 'Change what you need', body: 'See the table below.' },
+          { title: 'Click Save changes', body: '' },
         ],
-      },
-      {
-        id: 'flow-toggle',
-        heading: 'Flow: enable or disable a service (administrator)',
-        steps: [
-          { title: 'Find the service', body: 'Services are listed by stage, then by name.' },
-          {
-            title: 'Click the switch',
-            body: 'Success: toast `{name} enabled` or `{name} disabled`, and the switch changes. Failure: toast with the server message, for example `Administrator privileges required` or `Service \'{name}\' not found`; the switch keeps its previous state.',
-          },
-          {
-            title: 'Check the Submit page',
-            body: 'Enabling only makes the service eligible. Submit pre-selects every enabled service under `More options` → `Services`.',
-            actionLabel: 'Open Submit',
-            actionTo: '/submit',
-          },
-        ],
-      },
-      {
-        id: 'flow-configure',
-        heading: 'Flow: edit timeout, filters and configuration (administrator)',
-        steps: [
-          { title: 'Click Configure', body: 'The dialog opens pre-filled.' },
-          { title: 'Set the timeout', body: 'Enter how many seconds the service may run per file.' },
-          { title: 'Set Accepts Regex', body: 'Restrict file types, for example `document/.*`. Leave `.*` for all types.' },
-          { title: 'Set Rejects Regex', body: 'Optional exclusion, for example `document/office/.*`. Clear it to remove the exclusion.' },
-          {
-            title: 'Edit the config JSON',
-            body: 'Keep it a JSON object, for example `{ "addr": "clamav.internal:3310" }` for ClamAV. The config keys of the built-in external connectors are ClamAV `addr`, MetaDefender `api_key` and VirusTotal `api_key`.',
-          },
-          {
-            title: 'Click Save changes',
-            body: 'Success: toast `Updated {name} configuration`; the dialog closes and the list reloads. Invalid JSON: toast `Config must be valid JSON.` and nothing is sent. Server validation failure: toast with the message; the dialog stays open with your edits.',
-          },
-        ],
-      },
-      {
-        id: 'states',
-        heading: 'States',
         table: {
-          headers: ['State', 'What you see'],
+          headers: ['Field', 'What it does'],
           rows: [
-            { cells: ['Loading', '**Refresh** icon spins; the table appears when data arrives.'] },
-            { cells: ['Empty', '`No services.`'] },
-            { cells: ['Error', 'Error toast with the server message or `Failed to load services`.'] },
-            { cells: ['Non-administrator', '`Only administrators can change services.`, and **Off** at disabled services instead of controls.'] },
+            { cells: ['**Timeout (seconds)**', 'How long the service may take for one file'] },
+            { cells: ['**Kinds of files to look at (pattern)**', 'The file types that it gets, such as `document/.*`. `.*` is all.'] },
+            { cells: ['**Kinds of files to leave out (pattern)**', 'File types that it does not get'] },
+            {
+              cells: [
+                '**Settings (JSON)**',
+                'Settings of the service itself, such as `{ "addr": "clamav.internal:3310" }` for ClamAV. They replace all that were there. Addresses that Gantry must not connect to are refused.',
+              ],
+            },
           ],
         },
       },
       {
         id: 'api',
-        heading: 'Related API endpoints',
+        heading: 'API',
         bullets: [
-          '`GET /api/v4/service/all/`: list, sorted by name (any signed-in user; `config` redacted unless admin).',
-          '`GET /api/v4/av/health`: whether the antivirus engines and outside services answer (any signed-in user).',
-          '`GET /api/v4/service/{name}/`: one service (any signed-in user; not called by this page).',
-          '`PUT /api/v4/service/{name}/`: partial update of `enabled`, `timeout`, `accepts`, `rejects`, `disable_cache`, `default_result_classification`, `description`, `category`, `stage`, `config`, `submission_params` (admin). The console only edits the first five and `config`.',
-          '`GET /api/v4/service/constants/`: stages, categories and suggested accepted formats (any signed-in user; not called by this page).',
+          '`GET /api/v4/service/all`: any signed-in user. Only administrators see `config`.',
+          '`PUT /api/v4/service/{name}`: administrators. It also takes `disable_cache`, `default_result_classification`, `description`, `category`, `stage`, and `submission_params`.',
+          '`GET /api/v4/av/health`: whether the engines answer',
         ],
       },
     ],
@@ -696,168 +782,71 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Signatures (YARA)',
     summary:
-      'Manage the YARA rules run by the built-in YaraScanner service: filter, create, edit, change the status and delete, with every validation message.',
+      'The YARA rules that Gantry checks files with: add one, try it on stored files, and turn it on or off.',
     primaryAction: { label: 'Open Signatures', to: '/manage/signatures' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open Detection → Signatures (`/manage/signatures`). The page manages YARA rules stored in Gantry\'s signature table. Only signatures with status `DEPLOYED` and type `yara` go into the ruleset; `NOISY` and `DISABLED` rules are kept but do not run. Any change to a deployed rule changes the ruleset fingerprint, so the scanner rebuilds its cache.',
-          'Any signed-in user can view signatures, filtered to their clearance. Create, edit, status change and delete are admin-only.',
-        ],
-        callout: {
-          tone: 'info',
-          title: 'Write controls are for administrators',
-          body: ADMIN_WRITE_NOTE,
-        },
-      },
-      {
-        id: 'layout',
-        heading: 'Layout',
-        bullets: [
-          'Header: **YARA signatures**, **Refresh** and **New signature**.',
-          'Filter field (placeholder `Name, source, or status`).',
-          'Table of at most 100 rows, newest first. No paging or sort control.',
-          'Create / Edit dialog (**Create YARA Signature** / **Edit YARA Signature**) and Delete dialog (**Delete YARA Signature**, "Permanently delete signature `<name>`?", **Cancel** and **Delete signature**).',
+          'The YARA rules that Gantry checks files with, those that came with it and your own. The page is **Detection → Signatures**.',
+          'The page shows the newest 100. The filter finds words anywhere in a rule, and queries such as `status:NOISY` or `source:custom` (see Search).',
         ],
         table: {
           headers: ['Column', 'Content'],
           rows: [
-            { cells: ['**Rule**', 'Name, with the description below if set.'] },
-            { cells: ['**Status**', 'Administrators: a select with **Deployed**, **Noisy** and **Disabled**. Others: the status as text.'] },
-            { cells: ['**Source**', '`source`. **Built-in** for the rules that come with Gantry (`gantry_builtin`).'] },
-            { cells: ['**Hits**', '`stats.count`, or `0`.'] },
-            { cells: ['**Modified**', 'Relative time of the last change.'] },
-            { cells: ['Actions (no visible heading)', 'Try on stored files (crosshair, opens Hunt with the rule), edit (pencil, `Edit YARA rule`) and delete (bin, `Delete signature`).'] },
+            { cells: ['**Rule**', 'The name and the description'] },
+            {
+              cells: [
+                '**Status**',
+                '**Deployed** rules are used. **Noisy** and **Disabled** ones are kept, but not used.',
+              ],
+            },
+            { cells: ['**Source**', '**Built-in** for those that came with Gantry'] },
+            {
+              cells: [
+                '**Hits**',
+                'How often the rule matched. Results that were reused do not count, and neither do files that are marked higher than the rule.',
+              ],
+            },
+            { cells: ['**Modified**', 'When it was last changed'] },
           ],
         },
       },
       {
-        id: 'page-controls',
-        heading: 'Page controls',
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            { cells: ['**Refresh**', '—', '`GET /api/v4/signature/?query=<filter>&rows=100`. Failure: `Failed to load signatures` or the server message.'] },
-            { cells: ['**New signature**', '—', 'Opens the dialog with defaults.'] },
-            {
-              cells: [
-                'Filter',
-                'Empty',
-                'Reloads from the server on every keystroke, using the text as a Lucene query. A plain word matches anywhere in the stored rule, including the body; field queries such as `status:NOISY` or `source:custom` also work.',
-              ],
-            },
-            {
-              cells: [
-                'Status',
-                'Current status',
-                'Choose **Deployed**, **Noisy** or **Disabled**. Calls `PUT /api/v4/signature/change_status/<id>/<status>/`. Success toast `<name>: <status>`, for example `Custom_Suspicious_Rule: Noisy`.',
-              ],
-            },
-            { cells: ['Edit (pencil)', '—', 'Opens the dialog with the rule\'s values.'] },
-            { cells: ['Delete (bin)', '—', 'Opens the delete dialog.'] },
-          ],
-        },
-        callout: {
-          tone: 'tip',
-          title: 'Partial queries cause error toasts',
-          body: 'Because each keystroke queries the server, an incomplete query such as `status:` can produce an error toast for every key press. Finish typing the field value and the errors stop.',
-        },
-      },
-      {
-        id: 'dialog',
-        heading: 'Create / Edit dialog',
-        table: {
-          headers: ['Control', 'Default (create)', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                '**Rule Name**',
-                'Empty (placeholder `Custom_Suspicious_Rule`)',
-                'Blank: "Rule name and YARA body are required." Server: `Signature \'name\' is required`. Display name only; each `rule` block keeps its own name for matching.',
-              ],
-            },
-            { cells: ['**Source**', '`custom`', 'Trimmed; blank becomes `custom`. Part of the generated ID.'] },
-            { cells: ['**Status**', '`DEPLOYED`', 'Options `DEPLOYED`, `NOISY`, `DISABLED`.'] },
-            { cells: ['**Description**', 'Empty (placeholder `Short explanation of what this rule detects`)', 'Trimmed; on edit an empty value clears it.'] },
-            {
-              cells: [
-                '**YARA Rule Definition** (12-row monospace)',
-                'A sample rule `Custom_Suspicious_Rule` matching `suspicious_marker`',
-                'Sent as typed. Server checks: over 256 KiB `Signature body exceeds maximum size of 262144 bytes`; parse failure `Invalid YARA signature syntax: <detail>`; no `rule` block, "YARA signature must define at least one rule block"; over 64 rules `YARA signature exceeds maximum of 64 rules per signature`; over 512 strings `YARA signature exceeds maximum of 512 string definitions`.',
-              ],
-            },
-            {
-              cells: [
-                '**Save signature** / **Saving…**',
-                '—',
-                'Create: `POST /api/v4/signature/`; the server sets the ID to `yara_<source>_<slugified name>_<8 hex>`, you as author, `order` 1 and the unrestricted classification. Edit: `PUT /api/v4/signature/<id>/`. The page always sends type `yara`.',
-              ],
-            },
-            { cells: ['**Cancel**', '—', 'Closes without saving.'] },
-          ],
-        },
-      },
-      {
-        id: 'flow-add',
-        heading: 'Flow: add a YARA signature',
+        id: 'add-a-rule',
+        heading: 'Add a rule',
+        paragraphs: [
+          'A rule with a mistake is refused, and the message says where. So is one that needs something Gantry does not have, such as the `pe` module.',
+          'Files that were analysed before are not looked at again. Use Hunt for those, or submit a file again with **Scan again, even if the result is known**.',
+        ],
         steps: [
-          { title: 'Click New signature', body: 'The Create YARA Signature dialog opens.', actionLabel: 'Open Signatures', actionTo: '/manage/signatures' },
-          { title: 'Name the rule', body: 'Enter a **Rule Name** and, optionally, a **Source** and **Description**.' },
-          { title: 'Paste the rule body', body: 'Replace the sample text in **YARA Rule Definition** with your rule or rules.' },
-          { title: 'Choose a status', body: '`DEPLOYED` runs it now; `NOISY` or `DISABLED` stores it without running.' },
+          { title: 'Click New signature, and enter a Name', body: 'The **Description** says what the rule finds.' },
+          { title: 'Paste the rule into YARA rule', body: 'One signature can have up to 64 rules.' },
           {
-            title: 'Click Save signature',
-            body: 'Success: toast `Created signature <name>`; the dialog closes and the list reloads. Deployed rules apply to new analyses; earlier results are not re-scanned (submit the file again with **Scan again, even if the result is known**). Syntax error: toast `Invalid YARA signature syntax: …` and the dialog keeps your text. Not an admin: `Administrator privileges required`.',
+            title: 'Click Try on stored files to see what it would have found among the files that Gantry has',
+            body: 'That opens Hunt, and nothing you entered is lost.',
+            actionLabel: 'Hunt',
+            actionTo: '/docs/hunt',
           },
+          { title: 'Choose the Status', body: '**Deployed** uses the rule from the next file on.' },
+          { title: 'Click Save signature', body: '' },
         ],
       },
       {
-        id: 'flow-edit',
-        heading: 'Flow: edit, change status or delete',
-        steps: [
-          {
-            title: 'Edit a rule',
-            body: 'Click the pencil, change fields and click **Save signature**. Success: `Updated signature <name>`. The body is checked again. If the rule is no longer visible to you: `Signature \'<id>\' not found`.',
-          },
-          {
-            title: 'Change the status',
-            body: 'Choose another one in the **Status** column. Success: toast `<name>: <status>`.',
-          },
-          {
-            title: 'Delete a rule',
-            body: 'Click the bin, then **Delete signature**. Success: toast `Deleted <name>` and the list reloads.',
-          },
-          {
-            title: 'If you are not an administrator',
-            body: '**New signature** and the buttons at the end of each row are hidden, and the status is plain text.',
-          },
+        id: 'change-or-delete-a-rule',
+        heading: 'Change or delete a rule',
+        bullets: [
+          'Choose another **Status** in the row. It counts at once.',
+          'The crosshair tries the rule on stored files, the pencil opens it, and the bin deletes it after a question.',
         ],
-      },
-      {
-        id: 'states',
-        heading: 'States',
-        table: {
-          headers: ['State', 'What you see'],
-          rows: [
-            { cells: ['Loading', '**Refresh** icon spins.'] },
-            { cells: ['Empty', 'Administrators: "No signatures found. Click “New signature” to add a YARA rule." Others: "No signatures found."'] },
-            { cells: ['Error', 'Toast with the message, or `Failed to load signatures`, `Failed to save signature`, `Failed to change status`, `Delete failed`.'] },
-            { cells: ['Non-administrator', 'No write controls; the status is plain text.'] },
-          ],
-        },
       },
       {
         id: 'api',
-        heading: 'Related API endpoints',
+        heading: 'API',
         bullets: [
-          '`GET /api/v4/signature/`: list (any signed-in user; `query`/`q`, `offset`, `rows` default 50, maximum 500).',
-          '`GET /api/v4/signature/{id}/`: one rule (any signed-in user cleared for it).',
-          '`POST /api/v4/signature/`: create (admin). Duplicate ID: `409 Signature \'<id>\' already exists`.',
-          '`PUT /api/v4/signature/{id}/`: update (admin).',
-          '`PUT /api/v4/signature/change_status/{id}/{status}/`: `DEPLOYED`, `NOISY` or `DISABLED`, case-insensitive; anything else returns `Invalid signature status \'<x>\'; expected DEPLOYED, NOISY, or DISABLED` (admin).',
-          '`DELETE /api/v4/signature/{id}/`: delete (admin).',
+          '`GET /api/v4/signature`, `/{id}`: any signed-in user, within their clearance',
+          '`POST /api/v4/signature`, `PUT`, `DELETE /api/v4/signature/{id}`, `PUT /api/v4/signature/change_status/{id}/{status}`: administrators',
         ],
       },
     ],
@@ -976,149 +965,71 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Workflows',
     summary:
-      'Alert triage workflows: saved Lucene queries over alerts that add labels and set priority or status, automatically on new alerts or retroactively on existing ones.',
+      'Set the status, priority, or labels of new alerts that match a query by itself.',
     primaryAction: { label: 'Open Workflows', to: '/manage/workflows' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open Detection → Workflows (`/manage/workflows`). A workflow is a saved Lucene query over alerts with actions to apply to every alert it matches: add labels, set priority, set status. Enabled workflows run against each new alert; any workflow can also be run retroactively against existing alerts.',
-          'Any signed-in user can view workflows they are cleared for. Create, edit, delete and **Run on existing alerts** are admin-only.',
+          'A workflow sets the status, priority, or labels of new alerts that match a query, so that nobody has to do it by hand. The page is **Detection → Workflows**.',
+          'The table has the query of each workflow, what it does, how many alerts it changed (**Hits**), and when it last did. **Paused** means that it is off.',
         ],
-        callout: {
-          tone: 'info',
-          title: 'Write controls are for administrators',
-          body: ADMIN_WRITE_NOTE,
-        },
       },
       {
-        id: 'layout',
-        heading: 'Layout',
-        paragraphs: [
-          'Header **Workflows**, **Refresh** and **Create workflow**. Up to 100 rows, most recently edited first; no filter, sort or paging. The delete dialog reads **Delete Triage Workflow**, "Permanently delete workflow `<name>`?", with **Cancel** and **Delete workflow**.',
-        ],
-        table: {
-          headers: ['Column', 'Content'],
-          rows: [
-            { cells: ['**Name**', 'Name, with the Lucene query in code style below. **Paused** next to the name if the workflow is disabled.'] },
-            { cells: ['**What it does**', 'One line for each: `Priority <priority>`, `Status <status>` and `Labels <labels>`.'] },
-            { cells: ['**Hits**', 'How many times the workflow has changed an alert.'] },
-            { cells: ['**Last seen**', 'Relative time of the last change it made.'] },
-            { cells: ['Actions (no visible heading)', '**Run on existing alerts** (**Running…** while running), edit (`Edit workflow`), delete (`Delete workflow`).'] },
-          ],
-        },
-      },
-      {
-        id: 'dialog',
-        heading: 'Create / Edit dialog',
-        paragraphs: [
-          'Title **Create Triage Workflow** or **Edit Triage Workflow**. Buttons **Cancel** and **Save workflow** (**Saving…** while saving). Create sends `POST /api/v4/workflow/` (the server assigns `wf-<uuid>` and records you as creator); edit sends `PUT /api/v4/workflow/<id>/`.',
-        ],
-        table: {
-          headers: ['Control', 'Default (create)', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                '**Workflow Name**',
-                'Empty (placeholder `Auto-escalate Ransomware`)',
-                'Blank: "Workflow name and query are required." Server: `Workflow \'name\' is required`.',
-              ],
-            },
-            {
-              cells: [
-                '**Match Query (Lucene)**',
-                '`score:>=500` (placeholder `score:>=800 AND yara:ransom*`)',
-                'Checked against the alert index; parser errors such as `unexpected token at position …` show as a toast. Unknown paths fall back to the stored alert JSON, for example `al.yara:*`. The placeholder\'s `yara:` is not an alert field.',
-              ],
-            },
-            {
-              cells: [
-                '**Labels to Apply (comma-separated)**',
-                '`TRIAGED` (placeholder `RANSOMWARE, ESCALATED`)',
-                'Split on commas, trimmed, converted to upper case, blanks removed. Empty sends `[]`, which on edit removes every label from the workflow.',
-              ],
-            },
-            { cells: ['**Set Priority**', '`HIGH`', 'Options **No change**, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`. **No change** means that the workflow does not set it.'] },
-            { cells: ['**Set Status**', '`MALICIOUS`', 'Options **No change**, `ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS`. **No change** means that the workflow does not set it.'] },
-            { cells: ['**Workflow enabled for incoming alerts**', 'Ticked', 'Sets `enabled`.'] },
-          ],
-        },
+        id: 'make-a-workflow',
+        heading: 'Make a workflow',
         callout: {
           tone: 'warn',
-          title: 'Review the defaults before saving',
-          body: 'A new workflow pre-fills `score:>=500`, label `TRIAGED`, priority `HIGH` and status `MALICIOUS`. Saved unchanged, it marks every alert scoring 500 or more as malicious.',
+          title: 'Change what the form has at first',
+          body: 'Change what the form has at first. Saved as it is, the workflow marks every alert with a score of 500 or more as malicious.',
         },
-      },
-      {
-        id: 'how-applied',
-        heading: 'How workflows apply',
-        bullets: [
-          'Every enabled workflow is checked against each new alert as it is created. **Run on existing alerts** runs one workflow against all existing matching alerts, within the clearance shared by the workflow, its creator and editor, and you. It runs even if the workflow is **Paused**.',
-          'Order: workflows that set `MALICIOUS` run first, then `NON-MALICIOUS`, `ASSESS`, `TRIAGED`, then those with no status; ties by name, then ID.',
-          'Labels are added if missing. Workflows never remove labels.',
-          'Priority is set only if no analyst or earlier workflow has set one on that alert.',
-          'Status is set only if the alert is not already `MALICIOUS`, `NON-MALICIOUS` or `ASSESS`; `TRIAGED` can be overwritten.',
-          'Each change is recorded in the alert\'s event log with the workflow name and increases **Hits** and **Last seen**.',
-          'A workflow whose creator is disabled or lacks clearance does not apply. When a user is disabled, demoted, loses a role or has their clearance lowered, the enabled workflows they created are set to **Paused**.',
-          'The page never sends a classification: new workflows get the unrestricted marking and edits keep the existing one. If an admin edits a workflow created by someone whose clearance the editor does not cover, the editor becomes its creator.',
-        ],
-      },
-      {
-        id: 'flow-create',
-        heading: 'Flow: create a workflow',
         steps: [
-          { title: 'Click Create workflow', body: 'The dialog opens with the defaults above.', actionLabel: 'Open Workflows', actionTo: '/manage/workflows' },
-          { title: 'Enter a Workflow Name', body: 'For example `Auto-tag phishing`.' },
-          { title: 'Replace the Match Query', body: 'For example `labels:PHISHING AND score:>=100`.' },
-          { title: 'Enter labels', body: 'For example `PHISHING, AUTO`.' },
-          { title: 'Choose priority and status', body: 'Pick values for **Set Priority** and **Set Status**, or **No change**.' },
-          { title: 'Leave the workflow enabled', body: 'Keep **Workflow enabled for incoming alerts** ticked.' },
+          { title: 'Click Create workflow, and enter a Name', body: '' },
           {
-            title: 'Click Save workflow',
-            body: 'Success: toast `Created workflow "<name>"`; it applies to new alerts from now on. Missing name or query: "Workflow name and query are required." Bad query: toast with the parser message. Not an admin: `Administrator privileges required`.',
+            title: 'Enter the Query for alerts, such as labels:PHISHING AND score:>=100',
+            body: 'Search has the fields of alerts. Try the query on Alerts first.',
+            actionLabel: 'Search',
+            actionTo: '/docs/console-search',
           },
+          { title: 'Enter Labels to add, separated by commas', body: 'They are stored in upper case.' },
+          { title: 'Choose the Priority and the Status, or No change', body: '' },
+          { title: 'Click Save workflow', body: 'It counts for new alerts from then on.' },
         ],
       },
       {
-        id: 'flow-other',
-        heading: 'Flow: run on existing alerts, edit, pause or delete',
-        steps: [
-          {
-            title: 'Apply a workflow to existing alerts',
-            body: 'Click **Run on existing alerts**. Success: toast `Workflow "<name>" ran retroactively: <matched> matched, <updated> updated` (matched alerts versus alerts actually changed). Errors: `Administrator privileges required`, or `workflow \'<id>\' has missing or invalid classification \'<c>\'`.',
-          },
-          {
-            title: 'Edit a workflow',
-            body: 'Click the pencil, change fields and click **Save workflow**. Success: toast `Updated workflow "<name>"`.',
-          },
-          {
-            title: 'Pause or resume',
-            body: 'Edit the workflow, untick or tick **Workflow enabled for incoming alerts**, and save. While it is off, **Paused** is next to its name.',
-          },
-          {
-            title: 'Delete a workflow',
-            body: 'Click the bin, then **Delete workflow**. Success: toast `Deleted workflow "<name>"`. Changes it already made to alerts are kept.',
-          },
+        id: 'use-it-on-alerts-that-exist-already',
+        heading: 'Use it on alerts that exist already',
+        paragraphs: [
+          '**Run on existing alerts** does so at once, without a question, also if the workflow is paused. The message says how many alerts matched, and how many were changed.',
         ],
       },
       {
-        id: 'states',
-        heading: 'States and API',
-        table: {
-          headers: ['State', 'What you see'],
-          rows: [
-            { cells: ['Loading', '**Refresh** icon spins.'] },
-            { cells: ['Empty', '"A workflow sets the status, priority, or labels of new alerts that match a query."'] },
-            { cells: ['Error', 'Toast with the message, or `Failed to load workflows`, `Failed to save workflow`, `Retroactive run failed`, `Delete failed`.'] },
-            { cells: ['Non-administrator', '**Create workflow** and the buttons in the rows are hidden.'] },
-          ],
-        },
+        id: 'change-pause-or-delete-a-workflow',
+        heading: 'Change, pause, or delete a workflow',
         bullets: [
-          '`GET /api/v4/workflow/`: list (any signed-in user; default 100 rows, maximum 500).',
-          '`GET /api/v4/workflow/{id}/`: one workflow (any signed-in user cleared for it).',
-          '`POST /api/v4/workflow/`, `PUT /api/v4/workflow/{id}/`, `DELETE /api/v4/workflow/{id}/`: create, update, delete (admin).',
-          '`POST /api/v4/workflow/{id}/run/`: retroactive run, returns `{ matched, updated }` (admin).',
+          'The pencil opens it. Untick **Workflow enabled for incoming alerts** to pause it.',
+          'The bin asks first. What the workflow changed stays.',
+        ],
+      },
+      {
+        id: 'what-a-workflow-does-not-do',
+        heading: 'What a workflow does not do',
+        paragraphs: ['What it changed is in the **History** of the alert, with the name of the workflow.'],
+        bullets: [
+          'It never takes labels away.',
+          'It sets the priority only if nobody and no other workflow has set one.',
+          'It does not change a status that is **To assess**, **Malicious**, or **Not malicious** already. It can change **Triaged**.',
+          'If several match, those that set **Malicious** come first, then **Not malicious**, **To assess**, and **Triaged**.',
+          'It does nothing if whoever made it was deactivated, or does not have the clearance for the alert. If somebody loses a role or some of their clearance, their workflows are paused.',
+        ],
+      },
+      {
+        id: 'api',
+        heading: 'API',
+        bullets: [
+          '`GET /api/v4/workflow`, `/{id}`: any signed-in user, within their clearance',
+          '`POST /api/v4/workflow`, `PUT`, `DELETE /api/v4/workflow/{id}`, `POST /api/v4/workflow/{id}/run`: administrators',
         ],
       },
     ],
@@ -1132,173 +1043,73 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Badlist and Safelist',
     summary:
-      'Known-malicious and known-benign hashes and IOC tags: how entries change scoring, and how to add, disable and remove them.',
+      'Hashes and tags that are always malicious, or always safe: what an entry does, and how to add, turn off, and remove one.',
     primaryAction: { label: 'Open Badlist', to: '/manage/badlist' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'The Badlist (`/manage/badlist`) holds known-malicious file hashes and IOC tags; the Safelist (`/manage/safelist`) holds known-benign ones. Both are under Detection and use the same page, differing only in name, wording and API path.',
-          'Any signed-in user can list entries, filtered to their clearance. Add, enable/disable and remove are admin-only.',
+          'A file with a hash on the **Badlist** is malicious, and one on the **Safelist** is safe, whatever the scanners say. Both pages are under **Detection** and work the same.',
+          'If a file is on both lists, the badlist wins.',
+          'Entries also come from threat feeds and from the page of a submission. When a hash gets on the badlist, Look back says whether such a file went out before.',
         ],
-        callout: {
-          tone: 'info',
-          title: 'Write controls are for administrators',
-          body: ADMIN_WRITE_NOTE,
+        table: {
+          headers: ['Entry', 'On the badlist', 'On the safelist'],
+          rows: [
+            {
+              cells: [
+                'Hash of a file',
+                'The score goes up by 1,000, so the file is **Critical**',
+                'The score goes down by 1,000, and the file is not looked at further, unless somebody ticks **Scan files on the safelist too**',
+              ],
+            },
+            {
+              cells: [
+                'Tag, such as a domain',
+                'Counts as a hit wherever a service finds it',
+                'Findings that only have such tags do not count',
+              ],
+            },
+          ],
         },
       },
       {
-        id: 'effect',
-        heading: 'How entries affect analysis',
-        bullets: [
-          'File hash on the badlist: the `SafelistBadlist` service (FILTER stage) adds a +1000 heuristic, so the file reaches **Critical**.',
-          'File hash on the safelist: a −1000 heuristic, and the file is dropped from further analysis unless **Scan files on the safelist too** was ticked. A badlist match always wins over a safelist match.',
-          'Tag on the badlist: any tag any service produces with this type and value is flagged as a badlist hit. The file name is also checked as tag type `file.name.extracted`.',
-          'Tag on the safelist: matching tags move to a "safelisted" set. If every tag in a result section is safelisted, that section\'s positive score is suppressed.',
-          'Only enabled entries the analysis is cleared for are used. Existing results are not re-scored; submit the file again with **Scan again, even if the result is known** to re-evaluate it.',
-        ],
-      },
-      {
-        id: 'layout',
-        heading: 'Layout and page controls',
+        id: 'add-an-entry',
+        heading: 'Add an entry',
         paragraphs: [
-          'Header with **Refresh** and **Add entry**, a filter (placeholder `Hash, tag, or value`) and a table of at most 100 entries, most recently updated first, with no paging or sort control. Table columns: **Enabled** (switch), **Hash or tag** (`<tag type>: <tag value>` for tags, otherwise SHA-256, SHA-1, MD5 or the ID), **Reason** (joined with `; `) and **Added**, and for administrators a bin (`Delete from Badlist` / `Delete from Safelist`). Signature-type entries (safelist only, created through the API) are listed but cannot be created here.',
+          'If the entry exists already, your reason is added to it, and it is turned on again.',
+          'An entry counts for files that are analysed from then on. For an earlier file, submit it again with **Scan again, even if the result is known**.',
         ],
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            { cells: ['**Refresh**', '—', '`GET /api/v4/<kind>/?rows=100`. Failure: `Failed to load badlist` / `Failed to load safelist` or the server message.'] },
-            { cells: ['**Add entry**', '—', 'Opens the Add entry dialog.'] },
-            {
-              cells: [
-                'Filter',
-                'Empty',
-                'Filters loaded rows in the browser by entry ID, SHA-256, tag type and value. It does not match SHA-1 or MD5 values, except through the entry ID (which is the hash you added).',
-              ],
-            },
-            {
-              cells: [
-                '**Enabled** switch (`Disable entry <id>` / `Enable entry <id>`)',
-                'Current state',
-                '`PUT /api/v4/<kind>/enable/<id>/` with `{ "enabled": <bool> }`. Success: `Entry enabled` / `Entry disabled`. Missing entry: `Badlist entry \'<id>\' not found`.',
-              ],
-            },
-            { cells: ['Delete (bin)', '—', 'Opens **Remove Badlist Entry** / **Remove Safelist Entry** with **Cancel** and **Remove entry**.'] },
-          ],
-        },
+        steps: [
+          { title: 'Click Add entry', body: '' },
+          {
+            title: 'On the tab File hash, paste a SHA-256, SHA-1, or MD5',
+            body: 'Check it: Gantry does not notice if a digit is missing.',
+          },
+          {
+            title: 'For something else, choose IOC tag, and enter the Kind of tag (such as network.static.domain, network.static.ip, or network.static.uri) and the Value',
+            body: 'The kind has to be spelled as the services write it.',
+          },
+          { title: 'Enter a Reason, such as a case number', body: '' },
+          { title: 'Click Add to Badlist or Add to Safelist', body: '' },
+        ],
       },
       {
-        id: 'dialog',
-        heading: 'Add entry dialog',
+        id: 'turn-off-or-remove-an-entry',
+        heading: 'Turn off or remove an entry',
         paragraphs: [
-          'Title **Add to badlist** or **Add to safelist**, with tabs **File hash** (default) and **IOC tag**, a **Reason** field and buttons **Cancel** and **Add to Badlist** / **Add to Safelist** (**Adding…** while saving). Cancel keeps typed values for next time.',
-        ],
-        table: {
-          headers: ['Control', 'Default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                '**File Hash (SHA256 / SHA1 / MD5)**',
-                'Empty (placeholder `64-character SHA256 hex digest`)',
-                'Blank: "Enter a SHA256, SHA1, or MD5 hash." Trimmed and lower-cased; length 64 → SHA-256, 40 → SHA-1, 32 → MD5. There is no hex or format check: any other length is stored as a SHA-256 as typed. The entry ID is the hash.',
-              ],
-            },
-            {
-              cells: [
-                '**Tag Type**',
-                '`network.static.domain`',
-                'Free text; must exactly match the type services emit (for example `network.static.domain`, `network.static.ip`, `network.static.uri`, `file.name.extracted`). Case-sensitive. Missing type or value: "Enter both tag type and tag value."',
-              ],
-            },
-            { cells: ['**Tag Value**', 'Empty (placeholder `evil.example.com`)', 'The entry ID is the SHA-256 of `"<type>: <value>"`.'] },
-            {
-              cells: [
-                '**Reason**',
-                'Empty (placeholder `Analyst justification`)',
-                'Over 512 bytes: `Source reason exceeds maximum length of 512 bytes`. Blank becomes `Added manually to badlist` (or safelist). The source is your username, type `user`.',
-              ],
-            },
-            {
-              cells: [
-                '**Add to Badlist** / **Add to Safelist**',
-                '—',
-                '`POST /api/v4/<kind>/` with `enabled: true`. Errors: `Administrator privileges required`, `Insufficient classification clearance`, `Cannot merge badlist entry with mismatched entry_type`.',
-              ],
-            },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'Adding an existing entry merges it',
-          body: 'If the entry ID already exists, your source and reason are appended, the entry is re-enabled, and its classification is raised if needed. There is no "already exists" error. New entries get the unrestricted classification because the page never sends one.',
-        },
-      },
-      {
-        id: 'flow-hash',
-        heading: 'Flow: add a file hash',
-        steps: [
-          { title: 'Open the list and click Add entry', body: 'Use Badlist for malicious hashes or Safelist for benign ones.', actionLabel: 'Open Badlist', actionTo: '/manage/badlist' },
-          { title: 'Paste the hash', body: 'Leave **File hash** selected and paste a SHA-256, SHA-1 or MD5.' },
-          { title: 'Enter a reason', body: 'For example a ticket number.' },
-          {
-            title: 'Click Add to Badlist or Add to Safelist',
-            body: 'Success: toast `Added entry to Badlist` (or Safelist); the dialog closes and the table reloads. Blank hash: "Enter a SHA256, SHA1, or MD5 hash." Not an admin: `Administrator privileges required`.',
-          },
+          'The switch turns an entry off and keeps it. The bin removes it after a question.',
+          'The page shows the newest 100 entries, and the filter only looks at those. For older ones, use Search.',
         ],
       },
       {
-        id: 'flow-tag',
-        heading: 'Flow: add an IOC tag',
-        steps: [
-          { title: 'Open the IOC tag tab', body: 'Click **Add entry**, then **IOC tag**.', actionLabel: 'Open Safelist', actionTo: '/manage/safelist' },
-          { title: 'Set the tag type', body: 'Keep or change **Tag Type** (default `network.static.domain`).' },
-          { title: 'Enter the tag value', body: 'For example `evil.example.com`.' },
-          {
-            title: 'Add the entry',
-            body: 'Enter a **Reason** and click **Add to …**. Success: toast `Added entry to <list>`. Missing type or value: "Enter both tag type and tag value."',
-          },
-        ],
-      },
-      {
-        id: 'flow-manage',
-        heading: 'Flow: add from a submission, disable or remove',
-        steps: [
-          {
-            title: 'Add a hash from a submission',
-            body: 'The file inspector on a submission\'s detail page has **Add to badlist** and **Add to safelist** buttons that add that file\'s hashes. They are shown only to administrators.',
-            actionLabel: 'Open Submissions',
-            actionTo: '/submissions',
-          },
-          {
-            title: 'Disable or re-enable an entry',
-            body: 'Click the **Enabled** switch. Success: toast `Entry disabled` or `Entry enabled` and the switch changes without reloading. For non-administrators the switch is disabled (tooltip "Only administrators can change list entries").',
-          },
-          {
-            title: 'Remove an entry',
-            body: 'Click the bin, then **Remove entry**. Success: toast `Removed entry from Badlist` (or Safelist); the table reloads. Non-administrators do not see the bin.',
-          },
-        ],
-      },
-      {
-        id: 'states',
-        heading: 'States and API',
-        table: {
-          headers: ['State', 'What you see'],
-          rows: [
-            { cells: ['Loading', '**Refresh** icon spins.'] },
-            { cells: ['Empty', 'Badlist: "A file with a hash on this list is malicious, whatever the scanners say." Safelist: "A file with a hash on this list is safe, whatever the scanners say."'] },
-            { cells: ['The filter matches nothing', '"No entry matches."'] },
-            { cells: ['Error', 'Toast with the message, or `Failed to load <kind>`, `Failed to update entry`, `Failed to add to <kind>`, `Delete failed`.'] },
-            { cells: ['Non-administrator', '**Add entry** and the bin in each row are hidden; the Enabled switch is disabled.'] },
-          ],
-        },
+        id: 'api',
+        heading: 'API',
         bullets: [
-          '`GET /api/v4/badlist/`, `GET /api/v4/safelist/`: list (any signed-in user; `query`/`q`, `offset`, `rows` up to 500, `sort`).',
-          '`GET /api/v4/badlist/{id}/`, `GET /api/v4/safelist/{id}/`: one entry (any signed-in user cleared for it).',
-          '`POST /api/v4/badlist/`, `POST /api/v4/safelist/`: add or merge (admin).',
-          '`PUT /api/v4/badlist/enable/{id}/`, `PUT /api/v4/safelist/enable/{id}/`: enable or disable (admin).',
-          '`DELETE /api/v4/badlist/{id}/`, `DELETE /api/v4/safelist/{id}/`: remove (admin).',
+          '`GET /api/v4/badlist`, `/{id}`: any signed-in user, within their clearance',
+          '`POST /api/v4/badlist`, `PUT /api/v4/badlist/enable/{id}`, `DELETE /api/v4/badlist/{id}`: administrators',
+          'The same with `safelist`',
         ],
       },
     ],

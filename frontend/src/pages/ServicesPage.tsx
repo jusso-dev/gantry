@@ -283,7 +283,7 @@ export function ServicesPage() {
               className="g-input tabular-nums"
             />
           </Field>
-          <Field label="Accepts Regex">
+          <Field label="Kinds of files to look at (pattern)">
             <input
               type="text"
               value={acceptsVal}
@@ -291,7 +291,7 @@ export function ServicesPage() {
               className="g-input font-mono"
             />
           </Field>
-          <Field label="Rejects Regex">
+          <Field label="Kinds of files to leave out (pattern)">
             <input
               type="text"
               value={rejectsVal}
@@ -299,7 +299,7 @@ export function ServicesPage() {
               className="g-input font-mono"
             />
           </Field>
-          <Field label="Service Config JSON">
+          <Field label="Settings (JSON)">
             <textarea
               rows={8}
               value={configJson}

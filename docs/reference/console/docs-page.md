@@ -4,7 +4,7 @@
 
 ## Purpose and access
 
-The Knowledge Centre is the built-in documentation, bundled with the console. It works without a session, so it can be opened from the sign-in page (**Documentation →**), the nav rail (**System → Documentation**) or the top bar (**Docs**). It does not call the API, apart from the session check that every page load makes.
+The Knowledge Centre is the built-in documentation, bundled with the console. It works without a session, so it can be opened from the sign-in page (**Documentation**), the top bar (**Docs**), or the side list on small screens. It does not call the API, apart from the session check that every page load makes.
 
 All content is static. Pages, headings, steps, tables and code blocks come from `docsData.ts`, so they change only when the console is rebuilt.
 
@@ -22,18 +22,13 @@ All content is static. Pages, headings, steps, tables and code blocks come from 
 
 Heading **Documentation**. Pages are grouped and listed in this order (`docsData.ts`):
 
-| Group | Page title | Slug |
-| --- | --- | --- |
-| **Start here** | What is Gantry? | `overview` |
-| | Positioning, integrations & assurance | `positioning` |
-| | How Gantry works | `how-it-works` |
-| **How-to guides** | Clean an untrusted file (CDR) | `clean-a-file` |
-| | Scan & investigate a suspicious file | `investigate-malware` |
-| | Use Gatekeeper, DLP & SBOM checks | `gatekeeper-dlp-sbom` |
-| | Cross-domain transfers & external dropboxes | `cross-domain-transfers` |
-| **Administration & integrations** | Admin & deployment runbook | `admin-deployment` |
-| | Microsoft Defender (MDE), ICAP, API & MCP | `mde-and-integrations` |
-| **Reference** | Glossary & shortcuts | `glossary` |
+| Group | What is in it |
+| --- | --- |
+| **Start here** | What Gantry is and how it works |
+| **How-to guides** | Cleaning, analysing, transfers, drives, storage, and other tasks, step by step |
+| **Administration & integrations** | Setting up and running a server |
+| **Console reference** | Each page of the console |
+| **Reference** | The API, configuration, detection, and the glossary |
 
 The current page is highlighted. On small screens the sidebar is a drawer, closed with **Close menu** (X), the backdrop, or by choosing a page.
 
@@ -59,8 +54,8 @@ The current page is highlighted. On small screens the sidebar is a drawer, close
 | Control | Type | Values / default | Validation and errors | Effect |
 | --- | --- | --- | --- | --- |
 | Sidebar page links | links | first page (`overview`) | — | Opens `/docs/<slug>`, scrolls to the top, closes the mobile drawer. |
-| Unknown slug | URL | — | No error | Shows the first page (**What is Gantry?**) while keeping the unknown slug in the URL (`docsData.ts:844-847`). |
-| Search field | text | empty | Fewer than 2 characters: no results | Searches all pages in the browser, ignoring case. Matches page titles and summaries, and section headings, paragraphs, bullets, step titles and bodies, table cells, callouts and code. Shows up to 8 hits, each with the page title, `· <section heading>`, and a snippet. |
+| Unknown slug | URL | — | No error | Shows the first page (**What is Gantry?**) while keeping the unknown slug in the URL (`docsData.ts`). |
+| Search field | text | empty | Fewer than 2 characters: no results | Searches all pages in the browser, ignoring case. Matches page titles and summaries, and section headings, paragraphs, bullets, step titles and bodies, table cells, callouts and code. Shows up to 12 hits, each with the page title, `· <section heading>`, and a snippet. |
 | Search hit | button | — | — | Opens the page, clears the search, then scrolls smoothly to the section (after 60 ms). |
 | **Clear search** | button | — | — | Empties the field. |
 | Theme toggle | button | — | — | Same as the console toggle; shared `localStorage` setting. |
@@ -97,7 +92,7 @@ Links into the console go through the sign-in page when you are signed out, and 
 
 ### Read docs before signing in
 
-1. On the sign-in page, click **Documentation →**.
+1. On the sign-in page, click **Documentation**.
 2. Read; then click **Sign in** in the top bar to go back.
 
 ## States

@@ -180,7 +180,6 @@ export function LoginPage() {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   className="g-input"
-                  placeholder="admin"
                 />
               </div>
 

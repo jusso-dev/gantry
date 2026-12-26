@@ -177,15 +177,13 @@ Open your browser to Gantry (`https://<your-host>` or `http://127.0.0.1:8080`) a
 
 ## Step 2: Users, RBAC Roles & Authentication
 
-Gantry splits identity administration across three screens:
-- **System → Users** (`/admin/users`) — Create, change, deactivate, and delete accounts.
-- **Sanitize & transfer → Transfers → Folders & identity** (`/transfers`) — Configure TOTP MFA, watched folders, and single sign-on.
-- **System → Account** (`/account`) — Rotate your own password and create/revoke personal API keys.
+- **System → Users** (`/admin/users`) has the accounts, and single sign-on on a tab of its own.
+- **Account** (`/account`, in the menu under your name) has your own password, two-factor authentication, and API keys.
 
 ### 1. Creating Operator Accounts & Clearance Levels
 
 1. Navigate to **System → Users** (`/admin/users`) and click **Create user**.
-2. Fill in **Username**, **Full Name**, **Email**, **Initial Password**, and **Clearance** (sets the ceiling of submissions, files, and transfers the user can view).
+2. Fill in the **Username**, **Name**, **Email**, **Clearance**, and **First password**. They cannot see anything that has a higher marking than their clearance.
 3. Under **Roles**, tick **Approver** or **Auditor** for those who need it. Leave **Administrator** unticked for everybody else.
 
 To change an account later, click the pencil on its row. There you can also deactivate it, set a new password, and reset the second factor of somebody who lost their device.
@@ -217,11 +215,11 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v4/user/bob" \
 
 Each operator (especially `admin` and `approver` accounts) should enroll RFC 6238 TOTP MFA (compatible with 1Password, Microsoft Authenticator, Google Authenticator, and Authy):
 
-1. Open **Transfers → Folders & identity** (`/transfers`) and locate the **Two-factor authentication** panel (or call `POST /api/v4/auth/mfa/enroll`).
-2. Click **Set up**, confirm your current password, and click **Generate secret** to generate a Base32 TOTP secret, `otpauth://` URI, and 8 single-use recovery codes.
-3. Scan or enter the secret in your authenticator app and store the **recovery codes** in a password manager / break-glass vault (they are only shown once).
-4. Enter the 6-digit code and click **Verify & activate** (`POST /api/v4/auth/mfa/verify`).
-5. Subsequent logins will return an MFA challenge requiring a 6-digit `totp_code` or single-use `recovery_code` (strictly rate-limited to 5 attempts per window).
+1. Open **Account** and find **Two-factor authentication** (or call `POST /api/v4/auth/mfa/enroll`).
+2. Click **Set up**, enter your password, and click **Continue**.
+3. Add the key to your authenticator app, and store the 8 recovery codes in a password manager or a safe. They are only shown once.
+4. Enter the 6 digits that the app shows, and click **Turn on** (`POST /api/v4/auth/mfa/verify`).
+5. From then on, signing in asks for a code of the app or a recovery code, with at most 5 attempts in 5 minutes.
 
 With `GANTRY_REQUIRE_MFA=true`, a password is not enough for reviewing transfers, every change that only administrators may make, and creating API keys for administrators and approvers. Whoever signed in without a second factor can look, set up two-factor authentication, and change their own password, and the console tells them so. Set up the second factor of at least two administrators before you turn this on, so that one can help the other after losing a device.
 
@@ -234,22 +232,17 @@ To reset a user's MFA (for example a lost device), an administrator opens **Syst
 Configure single sign-on (Entra ID / Azure AD, Okta, Keycloak, Authentik, PingFederate) with OIDC Authorization Code + PKCE (`S256`):
 
 1. Export the client secret in Gantry's environment (never store raw secrets in SQLite), e.g. `GANTRY_OIDC_CLIENT_SECRET=...`.
-2. Open **Transfers → Folders & identity** (`/transfers`) → **Single sign-on** (or `PUT /api/v4/auth/sso/providers/{id}`).
+2. Open **System → Users**, tab **Single sign-on** (`/admin/users?tab=sign-on`), and click **Add provider** (or `PUT /api/v4/auth/sso/providers/{id}`).
 3. Fill in:
-   - **Provider ID**: URL-safe identifier (e.g. `entra-prod` or `keycloak`)
-   - **Display name**: e.g. `Corporate Entra ID`
-   - **Provider protocol**: `OIDC (PKCE S256)`. SAML is not available.
-   - **Issuer URL**: e.g. `https://login.microsoftonline.com/<tenant-id>/v2.0`
-   - **Client ID**: Application client ID from your IdP
-   - **Client secret variable**: `GANTRY_OIDC_CLIENT_SECRET` *(environment variable name, not the secret value)*
-   - **Redirect URI (absolute)**: `https://<your-gantry-host>/api/v4/auth/oidc/callback`
-   - **Scopes**: `openid`, `profile`, `email`. Some providers, such as Okta, also need `groups`. Entra ID rejects it; add a groups claim to the app registration instead.
-   - **Group claim**: `groups`
-   - **Group → role mappings**: map IdP group names/IDs to Gantry roles (e.g. `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `admin`). Only a mapped role of `admin` or `administrator` grants administrator rights; `administration` does not.
-   - **Group → clearance mappings**: map IdP groups to max classification (e.g. `SG-Clearance-NV1` → `SECRET`)
-   - **This provider always asks for a second factor**: see [Enforcing TOTP MFA](#3-enforcing-totp-mfa--recovery-codes) above.
+   - **Name**: what the button on the sign-in page says, such as `Corporate Entra ID`. The ID is made from it.
+   - **Issuer URL**: such as `https://login.microsoftonline.com/<tenant-id>/v2.0`. For an address that is for every tenant, such as one with `/common/`, also enter the tenants that may sign in.
+   - **Client ID**: from your identity provider
+   - **Variable with the client secret**: `GANTRY_OIDC_CLIENT_SECRET`, the name of the variable and not the secret
    - **Create an account when someone first signs in**: tick this unless everyone already has an account from this provider. While it is off, nobody new can sign in.
-4. Save, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **Status → Security audit log** under `auth.oidc.authorize` if the provider's page never opened, and `auth.oidc.callback` if it did.
+   - **This provider always asks for a second factor**: see [Enforcing TOTP MFA](#3-enforcing-totp-mfa--recovery-codes) above.
+4. Under **Roles and clearance from groups**, say which group gets which roles (such as `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `admin`) and which clearance (such as `SG-Clearance-NV1` → `SECRET`). For Entra ID, enter the object IDs of the groups. Only the role `admin` or `administrator` gives administrator rights; `administration` does not.
+5. Under **More settings**, check the **Redirect URI** (`https://<your-gantry-host>/api/v4/auth/oidc/callback`), which your provider needs too, and the **Scopes**. Some providers, such as Okta, also need `groups`. Entra ID refuses it; add a groups claim to the app registration instead.
+6. Click **Save**, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **System → Status → Audit log** under `auth.oidc.authorize` if the provider's page never opened, and `auth.oidc.callback` if it did.
 
 ### 5. Active Directory
 
@@ -268,16 +261,16 @@ Gantry does not connect to Active Directory or LDAP itself. Use an OpenID Connec
 
 ## Step 3: Configuring CDR Policies & Resource Limits
 
-Open **Sanitize & transfer → Policies** (`/manage/policies`) to manage Content Disarm & Reconstruction (CDR) rules.
+Open **Clean & transfer → Policies** (`/manage/policies`) to manage Content Disarm & Reconstruction (CDR) rules.
 
-![CDR Policy Editor and Item ID Catalogue](assets/screenshots/07-cdr-policies.png)
+![CDR policies](assets/screenshots/07-cdr-policies.png)
 
 ### 1. Choosing or Creating a Policy
 
 Gantry ships with three built-in policies (cannot be deleted, can be tuned and reset to defaults via **Reset** / `POST /api/v4/cdr/policy/{name}/reset`):
-- **`default`**: Balanced sanitization — strips active content (macros, JS, links, metadata) and rebuilds clean output while preserving normal document usability.
-- **`strict`**: Zero-trust high-assurance — sets active threats (PDF `javascript`, `actions`, `embedded_files`, `value_outside_reasonable_limits`; OOXML `macros`, `activex`, `embedded_files`, `dde`; HTML/SVG `scripts`, `embedded_objects`, `xml_entities`; image `trailing_data`; archive `executables` and `unsafe_entry_paths`) to **Disallow** (fail-closed rejection), and disallows the entire archive when a member violates policy. `field_codes` stays **Sanitise**. System limits are the same as the other presets (`100 MiB` max input, archive depth `3`, `max_files` `64`).
-- **`permissive`**: Light sanitization for trusted internal flows where macros or external links may be permitted.
+- **`default`** takes out active content and hidden details, and keeps the pictures and the text.
+- **`strict`** blocks files with macros, scripts, or other active content instead of cleaning them. It sets active content (PDF `javascript`, `actions`, `embedded_files`, `value_outside_reasonable_limits`; OOXML `macros`, `activex`, `embedded_files`, `dde`; HTML/SVG `scripts`, `embedded_objects`, `xml_entities`; image `trailing_data`; archive `executables` and `unsafe_entry_paths`) to **Disallow** (fail-closed rejection), and disallows the entire archive when a member violates policy. `field_codes` stays **Sanitise**. System limits are the same as the other presets (`100 MiB` max input, archive depth `3`, `max_files` `64`).
+- **`permissive`** keeps links, pictures, and document details, and takes out macros and scripts.
 
 To create a custom policy (e.g. `partner-inbound` or `cabinet-strict`), click **New policy** (or `PUT /api/v4/cdr/policy/{name}`), pick a baseline to clone from, and customize per format.
 
@@ -301,14 +294,14 @@ Every rule across all format groups accepts one of three dispositions:
 
 ### 3. Configuring System Resource Limits (`sys`)
 
-Tune the **Engine resource limits** panel in each policy to protect against zip bombs, billion-laughs XML, and parser DoS. All three built-in presets ship with the same limits:
-- `max_input_bytes` (**Max Input Size**): Default `100 MiB`, which stands for what `--max-file-mib` allows. Larger inputs are disallowed with item `9001 SYS-TOOLARGE`.
-- `max_stream_bytes` (**Max Stream Size**): Default `50 MiB`.
-- `max_object_count` (**Max Objects**): Default `100,000`.
-- `max_expansion_ratio` (**Max Expansion Ratio**): Default `100`. What unpacks to more than this many times its size is refused, once it is over 16 MB: plain pictures and tables that repeat themselves reach high ratios in ordinary files.
-- `timeout_secs` (**Wall-Clock Timeout**): Default `30` seconds (also drives `RLIMIT_CPU = timeout_secs + 5` in `--cdr-sandbox` mode).
+**Limits** in each policy protect against files that are made to use up time or memory, such as zip bombs. The three policies that come with Gantry have the same ones:
+- `max_input_bytes` (**Largest file**): Default `100 MiB`, which stands for what `--max-file-mib` allows. Larger inputs are disallowed with item `9001 SYS-TOOLARGE`.
+- `max_stream_bytes` (**Largest part of a file**): Default `50 MiB`.
+- `max_object_count` (**Most objects in a file**): Default `100,000`.
+- `max_expansion_ratio` (**Largest growth when unpacked**): Default `100`. What unpacks to more than this many times its size is refused, once it is over 16 MB: plain pictures and tables that repeat themselves reach high ratios in ordinary files.
+- `timeout_secs` (**Most seconds for a file**): Default `30` seconds (also drives `RLIMIT_CPU = timeout_secs + 5` in `--cdr-sandbox` mode).
 
-### 4. Using the Permanent Item ID Catalogue (`1001..9006`)
+### 4. Using the codes in the reports (`1001..9006`)
 
 Click **All codes** on `/manage/policies` (or `GET /api/v4/cdr/catalogue`) to search Gantry's 64 permanent, immutable numeric finding IDs:
 - `1001..1013` — PDF findings (e.g. `1001` = `PDF-JS`)
@@ -325,7 +318,7 @@ Use these stable numeric IDs in SIEM correlation rules and compliance reports �
 
 ## Step 4: Setting Up Gatekeeper Profiles, Proactive DLP & Offline Threat Feeds
 
-Open **Sanitize & transfer → Gatekeeper** (`/gatekeeper`). The workbench has four tabs: **Profiles**, **Sensitive data**, **Vulnerabilities**, and **Threat feeds**.
+Open **Clean & transfer → Gatekeeper** (`/gatekeeper`). It has four tabs: **Profiles**, **Sensitive data**, **Vulnerabilities**, and **Threat feeds**.
 
 ![Gatekeeper Profiles, DLP, SBOM & Threat Feeds](assets/screenshots/08-gatekeeper.png)
 
@@ -342,12 +335,12 @@ A **Gatekeeper Profile** chains five controls into a single deterministic verdic
 
 | Profile | Channel | Max Score | Type Mismatch | DLP Mode (Policy) | CDR Policy (Watermark) | CVE Gate | Encrypted Archives | On Threat |
 | :--- | :--- | :---: | :---: | :--- | :--- | :---: | :---: | :---: |
-| `default` | `general` | `500` | Warn | `detect` (`default`) | `default` (`false`) | `none` | `quarantine` | `block` |
+| `default` | `general` | `500` | Warn | `policy` (`default`) | `default` (`false`) | `none` | `quarantine` | `block` |
 | `zero-trust` | `web_upload` | `300` | Block | `redact` (`strict`) | `strict` (`true`) | `critical` | `block` | `block` |
 | `email-gateway` | `email` | `500` | Block | `block` (`default`) | `default` (`false`) | `high` | `quarantine` | `quarantine` |
 | `kiosk` | `kiosk` | `100` | Block | `block` (`strict`) | `strict` (`true`) | `high` | `block` | `block` |
 
-Create custom channel profiles (e.g. `email`, `web`, `usb`, `api`, `cross_domain`) in the **Profiles** tab or via `PUT /api/v4/gatekeeper/profile/{name}`, then test them live against sample files using the built-in evaluator (`POST /api/v4/gatekeeper/evaluate`).
+Create custom channel profiles (e.g. `email`, `web`, `usb`, `api`, `cross_domain`) in the **Profiles** tab or via `PUT /api/v4/gatekeeper/profile/{name}`, then test them with **Try a file** (`POST /api/v4/gatekeeper/evaluate`).
 
 ### 2. Configuring Proactive DLP Policies & Custom Regex Rules (**Sensitive data** tab)
 
@@ -408,13 +401,13 @@ jq -Rs '{kind: "malware_bazaar_sha256", source: "malwarebazaar-2026-12", data: .
 
 ## Step 5: Configuring Cross-Domain Transfers, Quarantine & Connectors
 
-Open **Sanitize & transfer → Transfers** (`/transfers`). The workspace has four tabs: **Quarantine**, **Policies & submit**, **External shares**, and **Folders & identity**.
+Open **Clean & transfer → Transfers** (`/transfers`). It has five tabs: **Quarantine**, **Send a file**, **Policies**, **External shares**, and **Watched folders**.
 
 ![Cross-Domain Transfers, Quarantine & External Shares](assets/screenshots/09-transfers.png)
 
-### 1. Directional Transfer Policies (**Policies & submit** tab)
+### 1. Transfer Policies (**Policies** tab)
 
-Transfer policies prevent unintended **high-to-low** data spills across security domains. Change them under **Transfers → Policies & submit**, or with `PUT /api/v4/transfer/policy/{name}`.
+Transfer policies prevent unintended **high-to-low** data spills across security domains. Change them under **Transfers → Policies**, or with `PUT /api/v4/transfer/policy/{name}`.
 
 **Built-in policies:**
 
@@ -434,7 +427,7 @@ Transfer policies prevent unintended **high-to-low** data spills across security
 Transfers that require human review (e.g. high-to-low downgrade, DLP violation, CDR disallow, encrypted archive, or `urgent=true` manual hold) land in **Transfers → Quarantine** (`GET /api/v4/transfer/quarantine`).
 
 - **Two-Person Separation of Duties (SoD):** Only an `approver` or `admin` whose username is **different** from both `submitter` and `sponsor` can review the item via `POST /api/v4/transfer/quarantine/{id}/review` (`approve`, `remediate`, or `reject` with written justification).
-- **Hard-Block Safety:** Items held for `ThreatScoreExceeded`, `CdrDisallowed`, `DlpViolation`, `TypeMismatch`, or `DirectionalBlocked` cannot be approved by a standard approver — they require remediation, rejection, or an explicit administrator `urgent_override` (only when allowed by the directional policy).
+- **Hard-Block Safety:** Items held for `ThreatScoreExceeded`, `CdrDisallowed`, `DlpViolation`, `TypeMismatch`, or `DirectionalBlocked` cannot be approved by a standard approver — they require remediation, rejection, or an explicit administrator `urgent_override` (only when the transfer policy allows it).
 - **Retention & Expiry:** Set `retention_purpose` and `expires_at` on submissions; background housekeeping expires overdue items automatically.
 
 ### 3. Creating External Entity Dropboxes (**External shares** tab)
@@ -450,25 +443,27 @@ External shares let external partners upload or collect sanitized files through 
    - **Limits**: **Hours until it expires** / `expires_in_hours` (form default `24`h; API default `72`h; `1`–`8760`h), **How often it can be used** / `max_uses` (form default `1`), **Days to keep files** / `retention_days`, and **Why they are kept** / `retention_purpose`
 3. Click **Create share**. Copy the generated `/share/:token` link and deliver the passphrase out-of-band. Every uploaded file runs through the configured Gatekeeper profile before landing in quarantine or release.
 
-### 4. Setting Up Transfer Connectors (**Folders & identity** tab)
+### 4. Setting Up Transfer Connectors (**Watched folders** tab)
 
-Connectors pick up files automatically and put each one through decryption, marking checks, malware scanning, CDR, DLP, and directional policy. They read from a local folder or from S3, SharePoint, SFTP, or SMB. Configure them with `PUT /api/v4/transfer/connectors/{id}`:
+Connectors pick up files automatically and put each one through decryption, marking checks, malware scanning, CDR, DLP, and the transfer policy. They read from a local folder or from S3, Azure Blob, SharePoint, SFTP, or SMB. Local folders are set up in the console, and the others with `PUT /api/v4/transfer/connectors/{id}`:
 
 1. Create subdirectories strictly inside `<GANTRY_DATA_DIR>/transfers/` (for example `/data/transfers/diode_in`, `/data/transfers/diode_out`, `/data/transfers/diode_quarantine`).
 2. **Path confinement rules enforced by Gantry:**
    - `watch_subdir`, `output_subdir`, and `quarantine_subdir` must be **relative POSIX paths** (no leading `/`, no `..`, no symlinks).
    - All three directories must be **disjoint and non-nested** (you cannot nest `quarantine` inside `inbox`).
-3. In **Transfers → Folders & identity → Watched folders**, create the connector:
-   - `kind`: `watched_folder`, `s3`, `azure_blob`, `sharepoint`, `sftp`, or `smb`. Remote kinds also need `mft_config`, which is set through the API.
-   - **Folder to watch** (`watch_subdir`), **Folder for released files** (`output_subdir`), **Folder for held files** (`quarantine_subdir`)
-   - **Gatekeeper profile** (`profile_name`) & **Transfer policy** (`directional_policy_name`)
-   - **Marking of the files** (`classification`) & **Marking where they go** (`target_classification`)
-   - **Seconds between checks** (`poll_interval_secs`, e.g. `30`, minimum 10) and **Delete files that were taken** (`delete_source_after_ingest`)
+3. In **Transfers → Watched folders**, click **Add folder** and fill in:
+   - **Name**. The ID is made from it.
+   - **Folder to watch** (`watch_subdir`), **Released files go to** (`output_subdir`), and **Held files go to** (`quarantine_subdir`)
+   - **Transfer policy** (`directional_policy_name`) and **Gatekeeper profile** (`profile_name`)
+   - **Marking of the files** (`classification`) and **Marking where they go** (`target_classification`)
+   - **Seconds between checks** (`poll_interval_secs`, 30 at first) and **Delete files from the folder once Gantry has them** (`delete_source_after_ingest`)
+
+   Through the API, `kind` is `watched_folder`, `s3`, `azure_blob`, `sharepoint`, `sftp`, or `smb`. All but the first also need `mft_config`.
 4. Click **Run now** (`POST /api/v4/transfer/connectors/{id}/run`) to run it immediately (up to 32 files per run) and verify files land in the folder for released files or the folder for held files.
 
 **How connectors run:**
 
-- **Schedule:** Every enabled connector runs on its poll interval, starting when Gantry starts. Set `enabled: false` for connectors you only want to run by hand.
+- **Schedule:** Every enabled connector runs on its poll interval, starting when Gantry starts. Untick **Watch this folder** (`enabled: false`) to pause one.
 - **Failures:** The connector shows its latest problem, and the audit log records when it breaks and recovers. Failed connections are retried after 30 seconds, doubling up to 15 minutes.
 - **Approvals:** The administrator who last saved a connector cannot approve transfers it submits on a schedule.
 - **Unfinished files:** Scheduled runs skip local files changed in the last 5 seconds. SFTP and SMB files must keep the same size and time across the download, and names such as `.part`, `.filepart`, and `.tmp` are ignored. Uploaders should write to a temporary name and rename it when done.
@@ -532,16 +527,16 @@ For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
 
 ### 1. Enabling External Scanners, Microsoft Defender for Endpoint (MDE) & Pixel CDR (`/manage/services`)
 
-All 21 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to toggle services, adjust timeouts/stages, or inspect parameters.
+All 21 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to turn services on or off, or change their settings. A service that has no engine yet says **Not set up**, and leads to **System → Status**, which has the variables that it needs.
 
-![Built-in and External Analysis Services](assets/screenshots/05-services.png)
+![Services](assets/screenshots/05-services.png)
 
 | Service | Environment Variable(s) | Egress / `TLP:RED` Safety |
 | :--- | :--- | :--- |
 | **`ClamAV`** | `GANTRY_CLAMD_ADDR=127.0.0.1:3310` (alias `CLAMD_ADDR`) | TCP `zINSTREAM\0` (64 KiB chunks) — safe for air-gapped networks. Scans files of every classification when clamd is on this host or a private network address. A clamd on a public address never receives restricted files (`TLP:AMBER+STRICT`, `TLP:RED`, `PROTECTED` and above) |
 | **`MicrosoftDefender`** | `GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` (or `MpCmdRun.exe`), optional `GANTRY_MDE_LOCAL_FAIL_CLOSED=true` | On-prem local MDE AV engine alongside ClamAV + YARA — **air-gap safe** |
 | **`MicrosoftDefenderCloud`** | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET`, optional `GANTRY_MDE_API_URL` (default `https://au.api.security.microsoft.com`) | Entra ID OAuth2 (`File.Read.All`) file reputation + fleet prevalence; **strictly blocks `TLP:RED` / `PROTECTED+`** |
-| **`MDE Indicators` Sink** | `GANTRY_MDE_INDICATOR_PUSH=true`, `GANTRY_MDE_INDICATOR_ACTION=Block\|BlockAndRemediate\|Warn\|Audit` (or configure in **Status → Results go to → Add sink**) | Entra ID OAuth2 (`Ti.ReadWrite.All`) closed-loop SHA-256 push to `POST /api/indicators`, only for files that analysis found malicious; **strictly blocks `TLP:RED` / `PROTECTED+`** |
+| **Microsoft Defender: block malicious files** | `GANTRY_MDE_INDICATOR_PUSH=true`, `GANTRY_MDE_INDICATOR_ACTION=Block\|BlockAndRemediate\|Warn\|Audit` (or add it under **Status → Connections → Add destination**) | Entra ID OAuth2 (`Ti.ReadWrite.All`) closed-loop SHA-256 push to `POST /api/indicators`, only for files that analysis found malicious; **strictly blocks `TLP:RED` / `PROTECTED+`** |
 | **`MetaDefender`** | `GANTRY_METADEFENDER_API_KEY` (optional `GANTRY_METADEFENDER_URL`) | Hash lookup only; **strictly blocks `TLP:RED` / `PROTECTED+`** outbound queries |
 | **`VirusTotal`** | `GANTRY_VT_API_KEY` (optional `GANTRY_VT_URL`) | Hash lookup only; **strictly blocks `TLP:RED` / `PROTECTED+`** outbound queries |
 | **`CapeSandbox`** | `GANTRY_CAPE_URL` (optional `GANTRY_CAPE_TOKEN`) | On-prem/private sandbox; **strictly blocks `TLP:RED` / `PROTECTED+`** outbound queries |
@@ -567,7 +562,7 @@ Gantry includes a pure-Rust RFC 3507 ICAP CDR server supporting `OPTIONS`, `RESP
    - `X-Gantry-CDR-Outcome`: `clean` | `sanitised` | `disallowed`
    - `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Engine`, `X-Gantry-Result-Code`, `X-Gantry-CDR-Sanitised-Count`
    - `X-Infection-Found: Type=0; Resolution=2; Threat=Gantry-Policy-Disallowed;` (when disallowed)
-4. Monitor live ICAP counters on **System → Status** (`/status`) or `GET /api/v4/system/icap`.
+4. The counters are under **System → Status → Connections** (`/status?tab=connections`) or `GET /api/v4/system/icap`.
 
 ### 3. Strelka-Style Fast-Path Ingress (`POST /api/v4/ingest/`)
 
@@ -581,18 +576,18 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v4/ingest/?source=postfix-milter&pe
 
 Returns a synchronous flat `StrelkaScanEvent` JSON verdict and an optional sanitized artifact without persisting clean files.
 
-### 4. Configuring SIEM Output Sinks (`/status` or Environment Variables)
+### 4. Sending Results to a SIEM (`/status?tab=connections` or Environment Variables)
 
-Open **System → Status** (`/status`) to add, test (`POST /api/v4/system/sinks/{id}/test`), and delete SIEM sinks live, or declare them statically via environment variables:
+Open **System → Status → Connections** and use **Add destination**, **Test**, and **Delete** under **Results go to**, or set environment variables:
 
-![System Status, ICAP Telemetry, SIEM Sinks & Audit Log](assets/screenshots/06-siem-status.png)
+![System status](assets/screenshots/06-siem-status.png)
 
-| Sink Type | Environment Variables | Notes |
+| Destination | Environment Variables | Notes |
 | :--- | :--- | :--- |
 | **CEF Syslog** | `GANTRY_SYSLOG_ADDR=udp://siem.internal:514` (also `tcp://`, `tls://` or bare `host:port` for UDP). `tls://` requires `GANTRY_SYSLOG_CA_PEM` (CA certificate PEM **text**, not a path) | RFC 5424 + CEF v0 (Sentinel, QRadar, Splunk) |
 | **Microsoft Sentinel** | `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_SENTINEL_TOKEN` | Azure Monitor DCE/DCR JSON ingestion |
-| **Elastic ECS 8.11** | `GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_INDEX` (default `logs-gantry.triage-default`), `GANTRY_ELASTIC_API_KEY`, `GANTRY_ELASTIC_NDJSON_PATH` | `_bulk` API and/or local NDJSON file for Filebeat/Vector |
-| **Generic Webhook** | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | JSON POST for SOAR, Slack, Teams, or Logic Apps |
+| **Elasticsearch** (ECS 8.11) | `GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_INDEX` (default `logs-gantry.triage-default`), `GANTRY_ELASTIC_API_KEY`, `GANTRY_ELASTIC_NDJSON_PATH` | `_bulk` API and/or local NDJSON file for Filebeat/Vector |
+| **Webhook (JSON)** | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | JSON POST for SOAR, Slack, Teams, or Logic Apps |
 | **Filtering & Guardrail** | `GANTRY_SIEM_MIN_SCORE` (default `0`), `GANTRY_SIEM_AUDIT_EVENTS` (`false`, sends the audit log too), `GANTRY_SIEM_ALLOW_RESTRICTED` (`false`) | Cloud metadata IPs (`169.254.169.254`, etc.) are always blocked |
 
 ### 5. Connecting SOC & AI Agents to the Built-in 24-Tool MCP Server
@@ -645,7 +640,7 @@ Under the **Detection** section in the left rail:
 - **Readiness:** `GET /readyz` (unauthenticated — verifies SQLite datastore + filestore accessibility; wire to load balancer & readiness probe).
 - **Prometheus Metrics:** `GET /metrics` — exposes `gantry_uptime_seconds`, `gantry_storage_bytes`, `gantry_queue_depth`, `gantry_active_submissions`, `gantry_external_queue_depth`, `gantry_live_ws_subscribers`, `gantry_audit_write_failures_total`, `gantry_records_total{collection=...}`, and `gantry_icap_*` counters. Requires admin auth by default; set `GANTRY_METRICS_PUBLIC=true` only if `/metrics` is restricted to an internal scrape network.
 - **JSON Logging:** Set `GANTRY_LOG_FORMAT=json` and `GANTRY_LOG_LEVEL=info` (or fine-grained `RUST_LOG=info,gantry_server=debug`) for log shippers. `RUST_LOG` takes precedence when set, and the container image and compose file always set it, so in Docker change `RUST_LOG` rather than `GANTRY_LOG_LEVEL`.
-- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (administrators, and auditors with the highest clearance).
+- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status → Audit log** (`/status?tab=audit`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (administrators, and auditors with the highest clearance).
 - **When the audit log cannot be written to,** for example because the disk is full, downloads of released files, shared files, and files with a restricted marking are refused with `503`, and connectors and the email gateway stop delivering. This ends by itself once an entry can be written again; that entry is `audit.restored` and says how many are missing. Set an alert on `gantry_audit_write_failures_total`. The server log has the actor, action, and target of each missing entry.
 
 ### 2. Safe Backup & Restore
@@ -678,7 +673,7 @@ Schedules, Docker Compose, and the complete steps are in the [guide](BACKUP_AND_
 If somebody uploads a file to a Gantry that is not approved for its classification. [Look back](reference/console/look-back.md) keeps the names and hashes of files that went out, but no contents:
 
 1. Work out the SHA-256 of the file (`shasum -a 256 <file>`). Do not submit the file again to find it.
-2. Open **Search**, choose submissions, and search for the SHA-256. This also finds archives, emails, and documents that the file was unpacked from.
+2. Open **Search**, choose **Submissions**, and search for the SHA-256. This also finds archives, emails, and documents that the file was unpacked from.
 3. Delete each submission as an administrator. That removes its results, extracted text, alerts, and files. The message says how many files were kept because something else uses them.
 4. Under **Transfers**, reject open transfers of the file and revoke external shares.
 5. Check that nothing is left: `GET /api/v4/file/info/<sha256>` must answer 404. The content of a file that was uploaded in the last 15 minutes is removed from the disk by the first clean-up after that.

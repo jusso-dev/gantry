@@ -72,7 +72,7 @@ export const PAGES: DocPage[] = [
               actionTo: '/gatekeeper',
             },
             {
-              cells: ['`/transfers` (optional `?id=<transfer_id>` or `?tab=identity`)', 'Transfers', 'Signed in'],
+              cells: ['`/transfers` (optional `?tab=<tab>` or `?id=<transfer_id>`)', 'Transfers', 'Signed in'],
               actionLabel: 'Open',
               actionTo: '/transfers',
             },
@@ -123,9 +123,9 @@ export const PAGES: DocPage[] = [
             },
             { cells: ['`/manage/badlist`', 'Badlist', 'Signed in'], actionLabel: 'Open', actionTo: '/manage/badlist' },
             { cells: ['`/manage/safelist`', 'Safelist', 'Signed in'], actionLabel: 'Open', actionTo: '/manage/safelist' },
-            { cells: ['`/status`', 'System status', 'Signed in'], actionLabel: 'Open', actionTo: '/status' },
+            { cells: ['`/status` (optional `?tab=<tab>`)', 'System status', 'Signed in'], actionLabel: 'Open', actionTo: '/status' },
             {
-              cells: ['`/admin/users`', 'Users', 'Signed in and administrator'],
+              cells: ['`/admin/users` (optional `?tab=sign-on`)', 'Users', 'Signed in and administrator'],
               actionLabel: 'Open',
               actionTo: '/admin/users',
             },
@@ -145,30 +145,30 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Admin-only controls are hidden from other users',
-          body: 'Services, Signatures, Workflows, Badlist, Safelist and the file inspector render for every user, but only administrators see their write controls (on Badlist and Safelist the Enabled switch is shown but disabled). The SIEM sinks on System status still render for every user; for a non-administrator those writes fail with `403 Administrator privileges required`, shown as an error toast.',
+          body: 'Services, Signatures, Workflows, Badlist, Safelist and the file inspector render for every user, but only administrators see their write controls (on Badlist and Safelist the Enabled switch is shown but disabled). Watched folders on Transfers is shown to every user, but its calls fail with `403 Administrator privileges required` for others than administrators.',
         },
       },
       {
         id: 'left-rail',
         heading: 'Left navigation rail',
         paragraphs: [
-          'The Gantry logo at the top links to `/`. Below it are four sections. The current page’s item is highlighted; Overview is highlighted only on `/` itself, while other items stay highlighted on their sub-paths.',
+          'The Gantry logo at the top links to `/`. Below it are four sections. On larger screens, Search, Account, and Documentation are only in the top bar. The current page’s item is highlighted; Overview is highlighted only on `/` itself, while other items stay highlighted on their sub-paths.',
         ],
         table: {
           headers: ['Section', 'Item', 'Route', 'Visible to'],
           rows: [
-            { cells: ['Sanitize & transfer', 'Clean file', '`/clean`', 'Everyone'], actionLabel: 'Open', actionTo: '/clean' },
-            { cells: ['Sanitize & transfer', 'Gatekeeper', '`/gatekeeper`', 'Everyone'], actionLabel: 'Open', actionTo: '/gatekeeper' },
-            { cells: ['Sanitize & transfer', 'Transfers', '`/transfers`', 'Everyone'], actionLabel: 'Open', actionTo: '/transfers' },
-            { cells: ['Sanitize & transfer', 'Drives', '`/drives`', 'Everyone'], actionLabel: 'Open', actionTo: '/drives' },
-            { cells: ['Sanitize & transfer', 'Policies', '`/manage/policies`', 'Everyone'], actionLabel: 'Open', actionTo: '/manage/policies' },
+            { cells: ['Clean & transfer', 'Clean file', '`/clean`', 'Everyone'], actionLabel: 'Open', actionTo: '/clean' },
+            { cells: ['Clean & transfer', 'Gatekeeper', '`/gatekeeper`', 'Everyone'], actionLabel: 'Open', actionTo: '/gatekeeper' },
+            { cells: ['Clean & transfer', 'Transfers', '`/transfers`', 'Everyone'], actionLabel: 'Open', actionTo: '/transfers' },
+            { cells: ['Clean & transfer', 'Drives', '`/drives`', 'Everyone'], actionLabel: 'Open', actionTo: '/drives' },
+            { cells: ['Clean & transfer', 'Policies', '`/manage/policies`', 'Everyone'], actionLabel: 'Open', actionTo: '/manage/policies' },
             { cells: ['Triage', 'Overview', '`/`', 'Everyone'], actionLabel: 'Open', actionTo: '/' },
             { cells: ['Triage', 'Submit', '`/submit`', 'Everyone'], actionLabel: 'Open', actionTo: '/submit' },
             { cells: ['Triage', 'Submissions', '`/submissions`', 'Everyone'], actionLabel: 'Open', actionTo: '/submissions' },
             { cells: ['Triage', 'Storage', '`/storage`', 'Everyone'], actionLabel: 'Open', actionTo: '/storage' },
             { cells: ['Triage', 'Alerts', '`/alerts`', 'Everyone'], actionLabel: 'Open', actionTo: '/alerts' },
             { cells: ['Triage', 'Look back', '`/look-back`', 'Approvers, auditors, administrators'], actionLabel: 'Open', actionTo: '/look-back' },
-            { cells: ['Triage', 'Search', '`/search`', 'Everyone'], actionLabel: 'Open', actionTo: '/search' },
+            { cells: ['Triage', 'Search', '`/search`', 'Everyone, on small screens'], actionLabel: 'Open', actionTo: '/search' },
             { cells: ['Detection', 'Services', '`/manage/services`', 'Everyone'], actionLabel: 'Open', actionTo: '/manage/services' },
             { cells: ['Detection', 'Signatures', '`/manage/signatures`', 'Everyone'], actionLabel: 'Open', actionTo: '/manage/signatures' },
             { cells: ['Detection', 'Hunt', '`/hunt`', 'Everyone'], actionLabel: 'Open', actionTo: '/hunt' },
@@ -178,8 +178,8 @@ export const PAGES: DocPage[] = [
             { cells: ['Detection', 'Safelist', '`/manage/safelist`', 'Everyone'], actionLabel: 'Open', actionTo: '/manage/safelist' },
             { cells: ['System', 'Status', '`/status`', 'Everyone'], actionLabel: 'Open', actionTo: '/status' },
             { cells: ['System', 'Users', '`/admin/users`', 'Administrators only'], actionLabel: 'Open', actionTo: '/admin/users' },
-            { cells: ['System', 'Account', '`/account`', 'Everyone'], actionLabel: 'Open', actionTo: '/account' },
-            { cells: ['System', 'Documentation', '`/docs`', 'Everyone'], actionLabel: 'Open', actionTo: '/docs' },
+            { cells: ['System', 'Account', '`/account`', 'Everyone, on small screens'], actionLabel: 'Open', actionTo: '/account' },
+            { cells: ['System', 'Documentation', '`/docs`', 'Everyone, on small screens'], actionLabel: 'Open', actionTo: '/docs' },
           ],
         },
         bullets: [
@@ -203,8 +203,7 @@ export const PAGES: DocPage[] = [
           rows: [
             { cells: ['Display name, then `@username`', 'Always', '—'] },
             { cells: ['` (no sign-in)` after the username', 'Server runs with `--no-auth`', '—'] },
-            { cells: ['Account & API keys', 'Always', 'Opens `/account`.'], actionLabel: 'Open', actionTo: '/account' },
-            { cells: ['Users & roles', 'Administrators only', 'Opens `/admin/users`.'], actionLabel: 'Open', actionTo: '/admin/users' },
+            { cells: ['Account', 'Always', 'Opens `/account`.'], actionLabel: 'Open', actionTo: '/account' },
             { cells: ['Sign out', 'Not in `--no-auth` mode', 'Signs out.'] },
           ],
         },
@@ -381,7 +380,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Sign in',
     summary:
-      'The sign-in page: password sign-in, the TOTP or recovery-code second step, every error message, the first administrator sign-in, and how OIDC single sign-on currently works.',
+      'The sign-in page: password sign-in, the TOTP or recovery-code second step, every error message, the first sign-in on a new server, and single sign-on.',
     sections: [
       {
         id: 'purpose',
@@ -397,12 +396,12 @@ export const PAGES: DocPage[] = [
         bullets: [
           'Theme toggle (fixed, top right).',
           'Gantry logo and the word Gantry.',
-          'A card headed Sign in, subtitle "Use your operator credentials to continue."',
+          'A card headed Sign in.',
           'An error box, shown only when there is an error.',
           'Username and Password fields.',
           'After the server asks for MFA: a divider, then the Authenticator code (or Recovery code) field with a switch link and help text.',
           'Submit button: Sign in, Verify and sign in, or Signing in… while the request runs.',
-          'Footer: "Bootstrap password: `GANTRY_ADMIN_PASSWORD`" and a Documentation → link to `/docs`.',
+          'A button for each identity provider, and a Documentation link to `/docs`.',
         ],
       },
       {
@@ -414,7 +413,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Username',
-                'Default `admin`; placeholder `admin`',
+                'Empty',
                 'Sent trimmed as `user`. Matching is case-sensitive. Blank: "Enter both username and password." Over 256 bytes: `Username exceeds maximum allowed length of 256 bytes`.',
               ],
             },
@@ -454,7 +453,7 @@ export const PAGES: DocPage[] = [
               ],
             },
             { cells: ['Theme toggle', '`light` / `dark`', 'Switches theme (saved in `localStorage` `gantry.theme`).'] },
-            { cells: ['Documentation →', '—', 'Opens `/docs` without signing in.'] },
+            { cells: ['Documentation', '—', 'Opens `/docs` without signing in.'] },
           ],
         },
       },
@@ -522,7 +521,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Open the console URL',
-            body: 'The page shows Sign in with Username already set to `admin`.',
+            body: 'Enter `admin` as the Username.',
           },
           {
             title: 'Enter the bootstrap password',
@@ -534,7 +533,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Secure the account',
-            body: 'Change the password on Account, then enrol TOTP. TOTP enrolment is on Transfers → Folders & identity, not on Account.',
+            body: 'Change the password and set up two-factor authentication, both on Account.',
             actionLabel: 'Open Account',
             actionTo: '/account',
           },
@@ -544,7 +543,7 @@ export const PAGES: DocPage[] = [
         id: 'flow-password',
         heading: 'Flow: sign in with username and password',
         steps: [
-          { title: 'Enter Username and Password', body: 'Use your operator credentials.' },
+          { title: 'Enter Username and Password', body: 'Those of your Gantry account.' },
           {
             title: 'Click Sign in or press Enter',
             body: 'Success: the console loads at the current URL. Failure: one of the server messages above appears in the error box. The password is kept so you can correct it and try again.',
@@ -596,7 +595,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Click Continue with your provider',
-            body: 'There is one button for each provider that an administrator has enabled under Transfers → Folders & identity. Gantry opens the provider’s own sign-in page.',
+            body: 'There is one button for each provider that an administrator has set up under Users → Single sign-on. Gantry opens the provider’s own sign-in page.',
           },
           {
             title: 'Sign in there',
@@ -706,7 +705,7 @@ export const PAGES: DocPage[] = [
         id: 'services-alerts',
         heading: 'Active alerts',
         paragraphs: [
-          'The header has an All alerts → link. The panel shows the 8 newest alerts whatever their status (triaged alerts are not filtered out). Each row shows the file name or alert ID, a verdict, a classification badge and a relative time, and opens `/alerts?id=<alert_id>`.',
+          'The header has an All alerts → link. The panel shows the 5 newest alerts, whatever their status. Each row shows the file name or alert ID, a verdict, a classification badge and a relative time, and opens `/alerts?id=<alert_id>`.',
         ],
       },
       {
@@ -802,7 +801,7 @@ export const PAGES: DocPage[] = [
         heading: 'Related API endpoints',
         bullets: [
           '`GET /api/v4/submission/?rows=25&offset=0`: recent submissions (any signed-in user).',
-          '`GET /api/v4/alert/?rows=8&offset=0`: recent alerts (any signed-in user).',
+          '`GET /api/v4/alert/?rows=5&offset=0`: recent alerts (any signed-in user).',
           '`POST /api/v4/submit/`: Quick scan upload (any signed-in user; API keys need `W`).',
           '`GET /api/v4/ws/events` (WebSocket, via the shell): triggers live reloads.',
         ],
@@ -818,657 +817,287 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'System status',
     summary:
-      'Version, uptime and storage of the server, the web and mail gateways, antivirus engines and threat intelligence, the SIEM sinks that results go to, the addresses for programs, and the security audit log.',
+      'Whether Gantry and its scanners work, where results are sent, the addresses for programs, and the audit log.',
     primaryAction: { label: 'Open System status', to: '/status' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open it from System → Status in the rail, or from Not updating at the bottom of the rail, which is there while live updates are cut off. Any signed-in user can open the page. SIEM sinks and tests of the antivirus engines are for administrators. The audit log is for administrators, and for auditors with the highest clearance.',
-          'The page refreshes itself every 10 seconds. The audit log looks for new entries by itself.',
+          'See whether Gantry and its scanners work, what other systems it is connected to, and who did what. It is under **System → Status**. **Not updating** at the bottom of the side list also leads here.',
+          '**Health** and **Connections** reload every 10 seconds.',
         ],
+        callout: {
+          tone: 'warn',
+          title: 'If entries are missing from the audit log',
+          body: 'If entries are missing from the audit log, an alert at the top says how many. The server log says what is missing. "The audit log cannot be written to, so no files are released." most often means that the disk of the server is full.',
+        },
         table: {
-          headers: ['Section', 'Non-administrator', 'Administrator'],
+          headers: ['Tab', 'What it has', 'Who'],
           rows: [
             {
               cells: [
-                'Server',
-                'Version and Running for. Storage is empty, and Files waiting and Sandbox are missing, because the server withholds them.',
-                'All values.',
+                '**Health**',
+                'The server, antivirus engines, and threat intelligence',
+                'Everybody. Administrators also see storage, waiting files, the sandbox, and details of the engines, and can test them.',
               ],
             },
-            { cells: ['Web gateway (ICAP), Mail gateway', 'Visible, if they run.', 'Visible, if they run.'] },
             {
               cells: [
-                'Antivirus and threat intelligence',
-                'Names, and `Active`, `Unavailable` or `Not configured`.',
-                'Details, Test, and the settings of what is not set up.',
+                '**Connections**',
+                'The web and mail gateways, where results go, and addresses for programs',
+                'Everybody. **Results go to** is for administrators.',
               ],
             },
-            { cells: ['Results go to (SIEM sinks)', 'Not shown.', 'Table, Add sink, Test, Delete.'] },
-            { cells: ['Addresses for programs', 'Visible.', 'Visible.'] },
-            { cells: ['Security audit log', 'Shown to auditors only.', 'Visible.'] },
+            { cells: ['**Audit log**', 'Who did what', 'Administrators, and auditors with the highest clearance'] },
           ],
         },
       },
       {
-        id: 'telemetry',
-        heading: 'Header and server',
-        paragraphs: [
-          'Heading System status, and a Refresh button that refreshes every section but the audit log. If entries are missing from the audit log, an alert below the header says how many. If the audit log cannot be written to, the alert says that no files are released.',
-        ],
+        id: 'health',
+        heading: 'Health',
         table: {
-          headers: ['Field', 'Value'],
+          headers: ['Field', 'Meaning'],
           rows: [
-            { cells: ['Version', 'Version of the server.'] },
-            { cells: ['Running for', '`{d}d {h}h {m}m`, with seconds only when under an hour (for example `3m 12s`).'] },
-            { cells: ['Storage', 'File store size in `B`, `KB`, `MB`, `GB` or `TB`.'] },
-            { cells: ['Files waiting', 'Dispatcher queue depth. Only shown when files are waiting.'] },
             {
               cells: [
-                'Sandbox',
-                '`On`, or in red `Off: files are opened in the server itself`. Hover for the raw mode string.',
+                '**Version**, **Running for**, **Storage**',
+                'The server, and how much its stored files take up',
               ],
             },
+            { cells: ['**Files waiting**', 'Only there when files wait to be scanned'] },
+            { cells: ['**Sandbox**', '**On**, or in red **Off: files are opened in the server itself**'] },
           ],
         },
       },
       {
-        id: 'icap',
-        heading: 'Web gateway (ICAP)',
-        paragraphs: [
-          'Only shown if the gateway runs. ICAP is configured only through server settings (`GANTRY_ICAP_BIND`, `GANTRY_ICAP_POLICY`, `GANTRY_ICAP_TLS_CERT`, `GANTRY_ICAP_TLS_KEY`); this page has no ICAP controls.',
-          'The line below the heading says which transfer policy uploads must satisfy and how many were blocked, or in red "Uploads are not checked for protective markings, caveats, dirty words, or DLP, so ICAP will not stop marked files leaving. Set --icap-upload-policy to check them."',
-        ],
-        table: {
-          headers: ['Field', 'Value'],
-          rows: [
-            { cells: ['Address', 'Bind address.'] },
-            { cells: ['CDR policy', '`GANTRY_ICAP_POLICY`, default `default`.'] },
-            { cells: ['Requests', 'Total requests.'] },
-            { cells: ['Cleaned', 'Files that were passed on cleaned.'] },
-            { cells: ['Blocked', 'Files that the policy does not allow, and how many of them with malware.'] },
-            { cells: ['Not scanned', '`{n}: check the antivirus engines`. Only shown when there are any.'] },
-            { cells: ['Errors', 'Only shown when there are any.'] },
-          ],
-        },
-      },
-      {
-        id: 'mde',
+        id: 'antivirus-and-threat-intelligence',
         heading: 'Antivirus and threat intelligence',
         paragraphs: [
-          'One row for each engine or service that is set up: its name, what is known about it, and Test (administrators). Does not answer means that it cannot be reached; Does not answer, so files are held means that Gantry lets nothing through until it answers. After a test, the row says Works or Failed, how long it took, and the answer.',
-          'Not set up opens the list of the others, for administrators with the environment variables that set them up. The built-in YARA scanner is always active.',
+          '**Antivirus and threat intelligence** has a row for each engine that is set up, with its version and the age of its definitions if they are known.',
         ],
+        bullets: [
+          '**Does not answer** means that Gantry cannot reach it. **Does not answer, so files are held** means that nothing is let through until it does.',
+          '**Test** tries it, and says how long it took and what it answered.',
+        ],
+      },
+      {
+        id: 'engines-that-are-not-set-up',
+        heading: 'Engines that are not set up',
+        paragraphs: [
+          '**Not set up** opens a list of the others, for administrators with the environment variables that they need:',
+        ],
+        callout: {
+          tone: 'info',
+          title: 'Built in',
+          body: 'The YARA scanner is built in and always on. Services says how often each service ran and failed.',
+        },
         table: {
           headers: ['Engine', 'Settings'],
           rows: [
-            { cells: ['ClamAV (clamd INSTREAM)', '`GANTRY_CLAMD_ADDR` (+ `GANTRY_CLAMAV_FAIL_CLOSED=true`)'] },
             {
               cells: [
-                'Microsoft Defender Local (mdatp / MpCmdRun)',
-                '`GANTRY_MDE_LOCAL_CMD` (+ `GANTRY_MDE_LOCAL_FAIL_CLOSED=true`)',
+                'ClamAV',
+                '`GANTRY_CLAMD_ADDR` (and `GANTRY_CLAMAV_FAIL_CLOSED=true` to hold files when it does not answer)',
               ],
             },
             {
               cells: [
-                'Microsoft Defender Cloud API (Entra ID)',
+                'Microsoft Defender on this server',
+                '`GANTRY_MDE_LOCAL_CMD` (and `GANTRY_MDE_LOCAL_FAIL_CLOSED=true`)',
+              ],
+            },
+            {
+              cells: [
+                'Microsoft Defender in the cloud',
                 '`GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET`',
               ],
             },
             {
               cells: [
-                'OPSWAT MetaDefender Core (On-Prem Multi-AV)',
-                '`GANTRY_METADEFENDER_CORE_URL` (+ `GANTRY_METADEFENDER_CORE_API_KEY`)',
+                'OPSWAT MetaDefender Core',
+                '`GANTRY_METADEFENDER_CORE_URL` (and `GANTRY_METADEFENDER_CORE_API_KEY`)',
               ],
             },
             {
               cells: [
-                'Commercial ICAP Multi-AV Pool',
-                '`GANTRY_ICAP_AV_ENDPOINTS` (e.g. `eset=icap://host:1344/avscan`)',
+                'Antivirus products that speak ICAP',
+                '`GANTRY_ICAP_AV_ENDPOINTS`, for example `eset=icap://host:1344/avscan`',
               ],
             },
-            { cells: ['OPSWAT MetaDefender Cloud v4', '`GANTRY_METADEFENDER_API_KEY`'] },
-            { cells: ['VirusTotal v3', '`GANTRY_VT_API_KEY`'] },
+            { cells: ['OPSWAT MetaDefender Cloud', '`GANTRY_METADEFENDER_API_KEY`'] },
+            { cells: ['VirusTotal', '`GANTRY_VT_API_KEY`'] },
           ],
         },
+      },
+      {
+        id: 'web-gateway-icap',
+        heading: 'Web gateway (ICAP)',
+        paragraphs: [
+          'Only there if the gateway runs (`GANTRY_ICAP_BIND`). It is set up with environment variables, not here.',
+          'The first line says whether uploads are checked for markings, words, and sensitive data. If it is red, marked files can leave over the web. Set `--icap-upload-policy` to check them.',
+          'Below are the address, the CDR policy, and how many requests came in, were cleaned, and were blocked. **Not scanned** and **Errors** are only there if there are any. Files count as not scanned when an antivirus engine did not answer.',
+        ],
       },
       {
         id: 'mail-gateway',
         heading: 'Mail gateway',
         paragraphs: [
-          'Only shown if the gateway runs (`--smtp-bind`). Its address and mail server, whether mail arrives and is passed on encrypted, and since the last start: Delivered unchanged; Delivered, something removed; Held; and Errors.',
+          'Only there if the gateway runs (`--smtp-bind`). It says where mail goes, whether it arrives and leaves encrypted, and how many messages were delivered unchanged, delivered with something removed, and held since the last start.',
         ],
       },
       {
-        id: 'sinks',
-        heading: 'Results go to (SIEM sinks)',
+        id: 'results-go-to',
+        heading: 'Results go to',
         paragraphs: [
-          'Only administrators see this section. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
-          'Sinks created from environment variables have IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec` and `env-mde-indicators` in the API.',
-          'Empty state: "Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic."',
+          'Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic. For administrators.',
         ],
         table: {
           headers: ['Column', 'Content'],
           rows: [
+            { cells: ['**Name**', 'And the kind, **Paused** if it is off, and the last error'] },
+            { cells: ['**Address**', 'Secrets are left out'] },
+            { cells: ['**What is sent**', 'From which score on, and whether the audit log is sent too'] },
             {
               cells: [
-                'Name',
-                'The sink name, and below it the type: `CEF Syslog`, `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators` or `Generic Webhook`. `Paused` if the sink is disabled. The error in red when the last delivery failed.',
+                '**Sent**',
+                'How many events. Below it, those that failed, those that are **waiting** to be sent again, and those that were **kept back for their marking**.',
               ],
             },
-            {
-              cells: [
-                'Address',
-                'Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`). Secrets are redacted. Full value in the tooltip.',
-              ],
-            },
-            {
-              cells: [
-                'What is sent',
-                '`Results from a score of {min_score}` or `All results`, and `, audit log` if the sink gets that too.',
-              ],
-            },
-            {
-              cells: [
-                'Sent',
-                'How many events were sent. Below it, when there are any: `{n} failed`; `{n} waiting` counts events that could not be delivered yet, and Gantry keeps sending them until they arrive; `{n} kept back for their marking` counts events that were not sent because their marking may not leave Gantry.',
-              ],
-            },
-            { cells: ['Actions (no visible heading)', 'Delete and Test.'] },
           ],
         },
       },
       {
-        id: 'ingress-mcp',
-        heading: 'Addresses for programs',
-        paragraphs: ['Each address has a copy button, which shows a tick for 1.6 seconds.'],
+        id: 'add-a-destination',
+        heading: 'Add a destination',
+        paragraphs: [
+          'A destination cannot be changed. Delete it and add it again. **Delete** asks first. Events that still wait for it are lost, and its secret cannot be shown again. One that comes from an environment variable is back when Gantry restarts.',
+        ],
+        steps: [
+          { title: 'Click Add destination and choose the Kind', body: '' },
+          { title: 'Enter a Name', body: '' },
+          {
+            title: 'Choose which results are sent',
+            body: '**Results from a score of** 500, the value at first, sends malicious files only, and 0 sends everything.',
+          },
+          {
+            title: 'Tick Also send the audit log if you want that',
+            body: 'It sends every entry, whatever the score, with account names and the addresses that people sign in from, but without file names.',
+          },
+          { title: 'Fill in the fields of the kind', body: 'See the table below.' },
+          { title: 'Click Add destination, and then Test in its row', body: '' },
+        ],
         table: {
-          headers: ['Text', 'Address', 'Notes'],
+          headers: ['Kind', 'What it needs'],
           rows: [
             {
               cells: [
-                'Scan a file and wait for the verdict',
-                '`{origin}/api/v4/ingest/`',
-                '`persist` can be `malicious_only`, `always` or `never`.',
-              ],
-            },
-            { cells: ['Tools for an AI assistant (MCP)', '`{origin}/api/v4/mcp`', 'JSON-RPC 2.0.'] },
-            { cells: ['Description of the API (OpenAPI)', '`{origin}/api/v4/openapi.json`', 'No authentication.'] },
-            {
-              cells: [
-                'Metrics (Prometheus)',
-                '`{origin}/metrics`',
-                'Administrators only unless `GANTRY_METRICS_PUBLIC=true`; others get an error response.',
+                '**CEF Syslog**',
+                '**Protocol**, **Syslog Host / IP**, and **Port** (6514 for TLS, otherwise 514). TLS also needs the **CA Certificate (PEM)** of the authority that issued the certificate of your syslog server. TCP and UDP are not encrypted, and UDP does not say whether an event arrived.',
               ],
             },
             {
               cells: [
-                'Whether the server is ready',
-                '`{origin}/readyz`',
-                'No authentication. `ready` (200) or `not_ready` (503).',
+                '**Splunk**',
+                '**Splunk URL**, such as `https://splunk.internal:8088`, and the **HEC Token**. Without an **Index (optional)**, the default index of the token is used.',
               ],
             },
+            {
+              cells: [
+                '**Microsoft Sentinel**',
+                '**Target Webhook URL**: the address of the data collection rule in Azure Monitor. **Bearer Token (optional)**.',
+              ],
+            },
+            {
+              cells: [
+                '**Elasticsearch**',
+                'The URL of the cluster, or a file name that ends with `.ndjson`, `.jsonl`, or `.log`, which Gantry writes in its data folder. **Index / Data Stream Name** is `gantry-events` at first. **Elastic API Key (optional)**.',
+              ],
+            },
+            {
+              cells: [
+                '**Webhook (JSON)**',
+                '**Target Webhook URL**. The **Secret Header Value (optional)** is sent as `X-Gantry-Secret`, so that the receiver can check who is calling.',
+              ],
+            },
+            { cells: ['**Microsoft Defender: block malicious files**', 'See below'] },
+          ],
+        },
+      },
+      {
+        id: 'block-malicious-files-in-microsoft-defender',
+        heading: 'Block malicious files in Microsoft Defender',
+        paragraphs: [
+          'This tells Defender for Endpoint the hashes of files that Gantry found malicious.',
+          'Only files that analysis found malicious are sent. A transfer that a reviewer rejects, a file that a cleaning policy does not allow, a file on the safelist, and one whose alert was marked as not malicious are not.',
+        ],
+        table: {
+          headers: ['Field', 'What to enter'],
+          rows: [
+            { cells: ['**MDE Geo Endpoint**', 'The region of your tenant. Australia at first.'] },
+            {
+              cells: [
+                '**Entra ID Tenant ID**, **App Registration Client ID**',
+                'The app registration needs the permission `Ti.ReadWrite.All`',
+              ],
+            },
+            {
+              cells: [
+                '**Client Secret Env Var (recommended)**',
+                'The variable of the server with the secret. Its name has to start with `GANTRY_MDE_`.',
+              ],
+            },
+            { cells: ['**Inline Client Secret (optional)**', 'The secret itself, if you do not use a variable'] },
+            { cells: ['**Indicator Action**', 'Block, block and quarantine, warn, or only log'] },
+            { cells: ['**Expiration (days)**', 'How long Defender keeps each hash. 90 at first.'] },
+          ],
+        },
+      },
+      {
+        id: 'what-is-kept-back',
+        heading: 'What is kept back',
+        paragraphs: [
+          'Whatever the kind, events with a high marking are not sent: `TLP:AMBER+STRICT` and `TLP:RED`, or `PROTECTED` and above. `GANTRY_SIEM_ALLOW_RESTRICTED=true` changes that.',
+          '**If a destination does not answer,** Gantry keeps its newest 5,000 events, also across a restart, and sends them again, every 30 seconds at first and every 15 minutes at most. `GET /api/v4/system/sinks/{id}/dlq` lists them, and `POST …/dlq/replay` sends them at once.',
+        ],
+      },
+      {
+        id: 'addresses-for-programs',
+        heading: 'Addresses for programs',
+        paragraphs: ['Each with a button to copy it:'],
+        table: {
+          headers: ['Text', 'Address', 'Sign-in'],
+          rows: [
+            { cells: ['**Scan a file and wait for the verdict**', '`/api/v4/ingest/`', 'API key'] },
+            { cells: ['**Tools for an AI assistant (MCP)**', '`/api/v4/mcp`', 'API key'] },
+            { cells: ['**Description of the API (OpenAPI)**', '`/api/v4/openapi.json`', 'None'] },
+            { cells: ['**Metrics (Prometheus)**', '`/metrics`', 'Administrator, unless `GANTRY_METRICS_PUBLIC=true`'] },
+            { cells: ['**Whether the server is ready**', '`/readyz`', 'None'] },
           ],
         },
       },
       {
         id: 'audit-log',
-        heading: 'Security audit log (administrators and auditors)',
+        heading: 'Audit log',
         paragraphs: [
-          'The table shows the 50 most recent matching entries, newest first. Load older entries adds 50 more. Entries that are written in the meantime wait behind Show {n} new entries, so that rows stay in place while you read.',
-          'Click a row to see its details: the exact time, the entry number, and what else was recorded. For a changed setting, that is each field with its value before and after. That a secret changed is shown, but not what it is.',
+          'Newest first. An auditor needs the highest clearance too, because entries can name files of any classification.',
+          'To check that nobody altered the log, or to export it, use `GET /api/v4/system/audit/verify` and `GET /api/v4/system/audit/export?format=json`.',
         ],
-        table: {
-          headers: ['Column', 'Content'],
-          rows: [
-            { cells: ['Time', 'Exact time; relative time in the tooltip.'] },
-            { cells: ['Actor', 'Username, or `system`.'] },
-            {
-              cells: [
-                'Action',
-                'Action code, for example `auth.login`, `auth.logout`, `auth.apikey.create`, `user.create`, `user.update`, `user.password_change`, `user.delete`, `user.mfa.reset`, `service.update`, `siem.sink.add`, `siem.sink.delete`, `siem.dlq.replay`.',
-              ],
-            },
-            { cells: ['Target', 'Target identifier, or `—`.'] },
-            {
-              cells: [
-                'Outcome',
-                'Green for `ok`, `success`, `allowed`, `created`, `updated`; red for `denied`, `failed`, `failure`, `error`, `blocked`; blue for anything else (for example `mfa_challenge`, `rate_limited`).',
-              ],
-            },
-          ],
-        },
-      },
-      {
-        id: 'controls',
-        heading: 'Controls reference',
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            {
-              cells: [
-                'Refresh (header)',
-                '—',
-                'Reloads the status, sinks, gateways and antivirus engines. A status failure shows a toast with the server message or `Failed to fetch system status`; failures of the other calls are silent.',
-              ],
-            },
-            {
-              cells: [
-                'Test (engine)',
-                'Administrators; `Testing…` meanwhile',
-                'Calls `POST /api/v4/av/test`. The row then says Works or Failed.',
-              ],
-            },
-            { cells: ['Not set up', 'Closed', 'Lists the engines and services that are not set up.'] },
-            { cells: ['Copy buttons', '—', 'Copy the address next to them.'] },
-            { cells: ['Add sink', 'Administrators', 'Opens the Add sink dialog.'] },
-            {
-              cells: [
-                'Test (sink)',
-                'Administrators; `Testing…` meanwhile, and Test and Delete on that row are disabled',
-                'Calls `POST /api/v4/system/sinks/{id}/test/` and delivers one synthetic event, then reloads the numbers.',
-              ],
-            },
-            {
-              cells: [
-                'Delete',
-                'Administrators; asks first',
-                'Calls `DELETE /api/v4/system/sinks/{id}/` once confirmed. Removes the sink, its secret and the events that still wait for it, and writes `siem.sink.delete` to the audit log.',
-              ],
-            },
-            {
-              cells: [
-                'Audit action filter',
-                'Empty (all actions)',
-                'Applies after a short pause, or at once with Enter. Finds actions that start with the text (for example `auth`).',
-              ],
-            },
-            {
-              cells: [
-                'Refresh (audit)',
-                'Disabled while loading',
-                'Reloads the audit log with the current filter. Errors appear inline, or `Unable to load security audit log`.',
-              ],
-            },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'Sinks from the environment come back',
-          body: 'Sinks defined by environment variables (IDs starting `env-`) can be deleted, but come back when Gantry restarts.',
-        },
-      },
-      {
-        id: 'add-sink-common',
-        heading: 'Add sink dialog: common fields',
-        paragraphs: [
-          'Title Add SIEM / Telemetry Output Sink. Footer: Cancel and Create sink (Saving… while busy). Once something is entered, a click outside does nothing, and Esc and X ask before they discard it. All sinks are created enabled.',
-        ],
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Sink Type',
-                '`CEF Syslog` (default), `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `Generic Webhook`, `MDE Indicators`',
-                'Sets the kind (`cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`). Switching type keeps values already typed into shared fields.',
-              ],
-            },
-            {
-              cells: [
-                'Display Name',
-                'Required; placeholder varies by type',
-                'Blank: toast `Sink name is required` (server: `Sink \'name\' is required`).',
-              ],
-            },
-            {
-              cells: [
-                'Minimum Score Threshold',
-                '`500`; hint "0 = all scans · 100 = suspicious and above · 500 = malicious and above"',
-                'Events below this score are not sent. Negative or blank becomes `0`. For MDE Indicators, `0` is sent as `500`.',
-              ],
-            },
-            {
-              cells: [
-                'Also send the audit log',
-                'Off; not for MDE Indicators',
-                'Sends every entry, whatever the minimum score, including sign-ins, changes to settings and transfer reviews. Account names and the addresses that people sign in from are sent. File names are not.',
-              ],
-            },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'Restricted markings are never exported by default',
-          body: 'Whatever the sink type, the server drops events marked `TLP:AMBER+STRICT` or `TLP:RED` (and `PROTECTED` and above under the AU PSPF/ISM preset) unless `GANTRY_SIEM_ALLOW_RESTRICTED=true`.',
-        },
-      },
-      {
-        id: 'add-sink-cef',
-        heading: 'Add sink dialog: CEF Syslog fields',
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Protocol',
-                '`TLS` (default), `TCP`, `UDP`',
-                'The dialog warns that TCP and UDP are not encrypted.',
-              ],
-            },
-            {
-              cells: [
-                'Syslog Host / IP',
-                'Required; placeholder `10.0.10.25`',
-                'Blank: `Syslog host is required`. Whitespace, `/`, `\\`, `@`, `?` or `#`: `cef_syslog host contains forbidden characters`. Cloud metadata, link-local and other non-global special-purpose addresses are blocked. Loopback and private (RFC 1918) addresses are allowed.',
-              ],
-            },
-            {
-              cells: [
-                'Port',
-                'Required; `6514` for TLS, otherwise `514`; 1–65535',
-                'Out-of-range values are clamped; blank becomes the default.',
-              ],
-            },
-            {
-              cells: [
-                'CA Certificate (PEM)',
-                'TLS only; required',
-                'The authority that issued the certificate of the syslog server. Nothing is sent to a server that cannot be verified with it. Click Test on the new sink to check it.',
-              ],
-            },
-            {
-              cells: [
-                'Name in the Certificate (optional)',
-                'TLS only; empty',
-                'Only needed if the certificate has another name than Syslog Host / IP.',
-              ],
-            },
-          ],
-        },
-      },
-      {
-        id: 'add-sink-splunk',
-        heading: 'Add sink dialog: Splunk fields',
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Splunk URL',
-                'Required; placeholder `https://splunk.internal:8088`',
-                'Blank: `Splunk URL is required`. `/services/collector/event` is added if the URL does not have it.',
-              ],
-            },
-            { cells: ['Index (optional)', 'Empty', 'Blank uses the default index of the token.'] },
-            { cells: ['HEC Token', 'Required', 'Stored server-side and redacted in responses.'] },
-          ],
-        },
-      },
-      {
-        id: 'add-sink-sentinel',
-        heading: 'Add sink dialog: Sentinel Webhook fields',
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Target Webhook URL',
-                'Required; placeholder is an Azure Monitor DCE/DCR ingestion URL',
-                'Blank: `Sentinel webhook URL is required`. The server requires an `https://` or `http://` URL with a valid host, no whitespace or control characters, no backslashes and no trailing dot, and blocks cloud metadata and link-local hosts.',
-              ],
-            },
-            {
-              cells: [
-                'Bearer Token (optional)',
-                'Empty',
-                'Stored server-side and redacted in API responses. Omitted if blank.',
-              ],
-            },
-          ],
-        },
-      },
-      {
-        id: 'add-sink-elastic',
-        heading: 'Add sink dialog: Elastic ECS fields',
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Elasticsearch URL or Local NDJSON Path',
-                'Required; placeholder `https://elastic.internal:9200 or gantry-ecs.ndjson`',
-                'A value starting `http://` or `https://` is posted to the `_bulk` API (URL checks apply). Anything else is an NDJSON file path, which must end `.ndjson`, `.jsonl` or `.log`, sit inside the Gantry data directory, contain no `..`, not be a symlink and not be the SQLite database. A bare file name is written to `{data_dir}/sinks/{name}`.',
-              ],
-            },
-            { cells: ['Index / Data Stream Name', '`gantry-events`', 'Blank becomes `gantry-events`.'] },
-            { cells: ['Elastic API Key (optional)', 'Empty', 'Sent as the API key.'] },
-          ],
-        },
-      },
-      {
-        id: 'add-sink-webhook',
-        heading: 'Add sink dialog: Generic Webhook fields',
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Target Webhook URL',
-                'Required; placeholder `https://soar.internal/hooks/gantry`',
-                'Blank: `Webhook URL is required`. Same URL checks as Sentinel.',
-              ],
-            },
-            {
-              cells: [
-                'Secret Header Value (optional)',
-                'Empty',
-                'Sent on every delivery as the `X-Gantry-Secret` request header so the receiver can verify it.',
-              ],
-            },
-          ],
-        },
-      },
-      {
-        id: 'add-sink-mde',
-        heading: 'Add sink dialog: MDE Indicators fields',
-        paragraphs: [
-          'Only files that analysis found malicious are pushed. A transfer that a reviewer rejects, or a file that a rebuild policy does not allow, is not, and neither is a file on the safelist or one whose alert was marked as not malicious.',
-        ],
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'MDE Geo Endpoint',
-                '`Australia (au.api.security.microsoft.com)` (default), `Global`, `Europe`, `United Kingdom`, `United States`',
-                'Sets the API URL.',
-              ],
-            },
-            {
-              cells: [
-                'Entra ID Tenant ID',
-                'Required; placeholder `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`',
-                'Blank: `Entra ID Tenant ID and Client ID are required`. No GUID format check.',
-              ],
-            },
-            { cells: ['App Registration Client ID', 'Required', 'Same check as the tenant ID.'] },
-            {
-              cells: [
-                'Client Secret Env Var (recommended)',
-                '`GANTRY_MDE_CLIENT_SECRET`',
-                'Name of the server environment variable holding the client secret. Must start with `GANTRY_MDE_`, be at most 64 characters and use only `A–Z`, `0–9` and `_`; otherwise `mde_indicators client_secret_env must be an allowlisted GANTRY_MDE_* variable name`.',
-              ],
-            },
-            {
-              cells: [
-                'Inline Client Secret (optional)',
-                'Empty; placeholder `Leave blank to read from env var`',
-                'Stored server-side and redacted in responses.',
-              ],
-            },
-            {
-              cells: [
-                'Indicator Action',
-                '`Block (prevent execution)` (default), `BlockAndRemediate (block + quarantine)`, `Warn (user bypass allowed)`, `Audit (log alert only)`',
-                'Any other value is rejected by the server.',
-              ],
-            },
-            { cells: ['Expiration (days)', '`90`; 1–3650', 'Lifetime of each pushed indicator. Clamped to the range; blank becomes `90`.'] },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'API-only sink options',
-          body: 'The API also accepts `token_url` for MDE, and `sourcetype` and `source` for Splunk.',
-        },
-      },
-      {
-        id: 'flow-health',
-        heading: 'Flow: check platform health',
-        steps: [
-          {
-            title: 'Read the server fields',
-            body: 'Check Version, Running for, Storage and Sandbox. Files waiting is only there when files are waiting.',
-          },
-          {
-            title: 'Check the antivirus engines',
-            body: 'Under Antivirus and threat intelligence, every engine that is set up should answer. The Services page says which services are on, and how often each ran and failed.',
-          },
-          {
-            title: 'Refresh',
-            body: 'Wait for the 10-second refresh or click Refresh. On failure a toast shows the server message or `Failed to fetch system status`.',
-          },
-        ],
-      },
-      {
-        id: 'flow-icap-mde',
-        heading: 'Flow: read ICAP and Defender status',
-        steps: [
-          {
-            title: 'Find Web gateway (ICAP)',
-            body: 'If it is not there, `GANTRY_ICAP_BIND` is not set. The line below the heading says whether uploads are checked against a transfer policy.',
-          },
-          {
-            title: 'Read the ICAP numbers',
-            body: 'Requests, Cleaned and Blocked. Not scanned and Errors are only there when something went wrong. The numbers update on each refresh.',
-          },
-          {
-            title: 'Test Defender (administrators)',
-            body: 'Under Antivirus and threat intelligence, read the two Microsoft Defender rows and click Test. If they are under Not set up, the environment variables that they need are next to them. Indicators that Gantry pushes to Defender are a sink of the type MDE Indicators under Results go to.',
-          },
-        ],
-      },
-      {
-        id: 'flow-add-sink',
-        heading: 'Flow: add a SIEM sink (administrator)',
-        steps: [
-          { title: 'Click Add sink', body: 'The Add SIEM / Telemetry Output Sink dialog opens.' },
-          {
-            title: 'Choose the Sink Type',
-            body: 'CEF Syslog, Splunk, Sentinel Webhook, Elastic ECS, Generic Webhook or MDE Indicators.',
-          },
-          { title: 'Enter a Display Name', body: 'Required for every type.' },
-          {
-            title: 'Fill in the type’s fields',
-            body: 'CEF Syslog: Protocol, Syslog Host / IP, Port and, for TLS, the CA certificate. Splunk: URL and HEC Token. Sentinel: Target Webhook URL and optional Bearer Token. Elastic: URL or NDJSON file name, Index / Data Stream Name and optional API key. Generic Webhook: URL and optional Secret Header Value. MDE: Geo Endpoint, Tenant ID, Client ID, either the secret env var name (set that variable on the server) or an inline secret, Indicator Action and Expiration (days).',
-          },
-          { title: 'Set the Minimum Score Threshold', body: 'Default `500`.' },
-          { title: 'Tick Also send the audit log if you want it', body: 'Sends who signed in, changed a setting or reviewed a transfer, whatever the minimum score. File names and other details stay in Gantry. Not available for Defender.' },
-          {
-            title: 'Click Create sink',
-            body: 'Success: toast `Added SIEM sink "{name}"`, the dialog closes and resets, the sink appears in the table, and `siem.sink.add` is written to the audit log. Failure: a toast with the client or server message, and the dialog stays open.',
-          },
-        ],
-      },
-      {
-        id: 'flow-test-delete',
-        heading: 'Flow: test or delete a sink (administrator)',
-        steps: [
-          {
-            title: 'Click Test on the row',
-            body: 'Success: toast `Successfully delivered test event to {name} ({target})`; Sent increases. Failure: an error toast with the delivery error (the server returns HTTP 200 with `success: false`); `{n} failed` increases and the error appears under the name. Unknown sink: `sink \'{id}\' not found`.',
-          },
-          {
-            title: 'Click Delete on the row, then Delete sink',
-            body: 'Success: toast `Removed sink "{name}"` and the row disappears. Failure: a toast with the server message, or `Failed to remove sink {name}`.',
-          },
-        ],
-      },
-      {
-        id: 'flow-audit',
-        heading: 'Flow: read and filter the audit log (administrator or auditor)',
-        steps: [
-          { title: 'Scroll to Security audit log', body: 'Only administrators and auditors see this section. An auditor also needs the highest clearance, because entries can name files of any classification.' },
-          {
-            title: 'Type the start of an action',
-            body: 'For example `auth` or `user.update`. The list follows as you type, and the header says how many match.',
-          },
-          {
-            title: 'Click a row',
-            body: 'It opens and shows what was recorded, and for a setting what was changed from what to what. Load older entries goes further back.',
-          },
-          { title: 'Clear the filter', body: 'Empty the field to show all actions again.' },
-        ],
-      },
-      {
-        id: 'api-only',
-        heading: 'Tasks without console controls',
         bullets: [
-          'Undelivered events are sent again by themselves. `GET /api/v4/system/sinks/{id}/dlq` lists up to 200 of them, and `POST /api/v4/system/sinks/{id}/dlq/replay` sends up to 200 at once (administrators; writes `siem.dlq.replay`).',
-          'Audit integrity and export: `GET /api/v4/system/audit/verify` checks the hash chain; `GET /api/v4/system/audit/export?format=json|csv` exports up to 50,000 entries, with optional RFC 3339 `from` and `to`. If `truncated` is true there are more: ask again with `after_id` set to `next_after_id` (administrators and auditors).',
+          'Type the start of an action to find it, such as `auth` for everything about signing in, or `user.update`.',
+          'Click a row for its details: the exact time with the time zone, the number of the entry, and what else was recorded. For a changed setting, it has each field with its value before and after. That a secret changed is shown, but not what it was.',
+          'What was refused or went wrong is red.',
+          '**Load older entries** goes further back. Entries that are written in the meantime wait behind **Show … new entries**, so that rows stay in place while you read.',
         ],
-      },
-      {
-        id: 'states',
-        heading: 'States',
-        table: {
-          headers: ['State', 'What is shown'],
-          rows: [
-            {
-              cells: [
-                'Loading',
-                'The Refresh icon spins. Before the first response Version and Storage are empty, and Running for says `0s`.',
-              ],
-            },
-            {
-              cells: [
-                'Empty',
-                '"Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic."; "No entries yet."',
-              ],
-            },
-            {
-              cells: [
-                'Error',
-                'Status: toast. Sinks, gateways and engines: silent, keeping previous data. Audit: inline in the audit section.',
-              ],
-            },
-            {
-              cells: [
-                'Permission denied',
-                'No `403` page. Non-administrators do not see the sinks, nor the audit log unless they are auditors, and get fewer details where data is withheld.',
-              ],
-            },
-          ],
-        },
       },
       {
         id: 'api',
-        heading: 'Related API endpoints',
+        heading: 'API',
         bullets: [
-          '`GET /api/v4/system/status/`: runtime status; fewer fields for non-administrators (any signed-in user).',
-          '`GET /api/v4/system/icap/`: ICAP counters (any signed-in user).',
-          '`GET /api/v4/system/smtp/`: mail gateway counters (any signed-in user).',
-          '`GET /api/v4/av/health`, `POST /api/v4/av/test`: antivirus engines and threat intelligence (any signed-in user; details and tests for administrators).',
-          '`GET /api/v4/system/mde/`: MDE three-layer status (administrator session, or administrator API key with `E` or `C`; not called by this page).',
-          '`GET /api/v4/system/sinks/`, `POST /api/v4/system/sinks/`: list and add sinks (administrators).',
-          '`DELETE /api/v4/system/sinks/{id}/`, `POST /api/v4/system/sinks/{id}/test/`: remove and test a sink (administrators).',
-          '`GET /api/v4/system/audit/?limit=&offset=&action=`: audit log, `limit` clamped to 1–500 (administrators and auditors).',
-          '`GET /metrics`: Prometheus metrics (administrators unless `GANTRY_METRICS_PUBLIC=true`).',
-          '`GET /readyz`, `GET /healthz`, `GET /api/v4/openapi.json`: no authentication.',
-          '`WS /api/v4/ws/events`: the event stream. While it is cut off, the rail says Not updating.',
+          '`GET /api/v4/system/status`, `/api/v4/system/icap`, `/api/v4/system/smtp`, `/api/v4/av/health`: for everybody, with less for those who are not administrators',
+          '`POST /api/v4/av/test`: test an engine',
+          '`GET`, `POST /api/v4/system/sinks`, `DELETE /api/v4/system/sinks/{id}`, `POST /api/v4/system/sinks/{id}/test`: destinations. The API also takes `sourcetype` and `source` for Splunk, and `token_url` for Defender.',
+          '`GET /api/v4/system/audit?limit=&offset=&action=`: the audit log',
         ],
       },
     ],
@@ -1482,252 +1111,190 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Users',
     summary:
-      'List, create, change, deactivate and delete accounts, and set their clearance and roles.',
+      'Create, change, and delete accounts, and let people sign in through your identity provider. For administrators.',
     primaryAction: { label: 'Open Users', to: '/admin/users' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'Users is the only user-management screen in the console. It is for administrators only: the Users item (under System) and Users & roles in the user menu are shown only to administrators, and the route shows an Access restricted panel to anyone else. Every API call on the page also requires an administrator on the server; an API key needs the `E` or `C` ACL.',
-          'The page does not set clearances with caveats or groups, or the groups of a user. Use the API for those.',
+          'Create, change, and delete accounts, and let people sign in through your identity provider. Others do not see the page in the menu, and get **Access restricted** if they open its address.',
+          'If the server needs a second factor (`GANTRY_REQUIRE_MFA`) and you did not use one, the page says "Sign in with a second factor to change accounts.", and accounts cannot be changed.',
         ],
       },
       {
-        id: 'layout',
-        heading: 'Layout',
-        paragraphs: [
-          'Heading Users, a Refresh button and a Create user button. If the server needs a second factor and you did not use one, it says "Sign in with a second factor to change accounts.", and the buttons that change accounts are disabled. Rows are in username order. There is no search, filter, sort or paging.',
-        ],
+        id: 'accounts',
+        heading: 'Accounts',
         table: {
           headers: ['Column', 'Content'],
           rows: [
-            { cells: ['Username', 'Login name. `Disabled` next to it if the account is not active.'] },
-            { cells: ['Name', 'Display name, with the email underneath if there is one.'] },
-            { cells: ['Clearance', 'Badge showing the user’s maximum classification (for example `TLP:AMBER`).'] },
+            { cells: ['**Username**', 'With **Disabled** if the account is not active'] },
+            { cells: ['**Name**', 'And the email address'] },
+            { cells: ['**Clearance**', 'The highest marking that they can see'] },
             {
               cells: [
-                'Roles',
-                '`Administrator`, `Approver` and `Auditor`. `Analyst` if they have none of these. The tooltip lists every role that is stored.',
+                '**Roles**',
+                '`Administrator`, `Approver`, `Auditor`, or `Analyst` for none of these. Hover for all roles that are stored.',
               ],
             },
-            { cells: ['Signs in with', '`Password and code`, `Password only` or `Single sign-on`.'] },
-            { cells: ['Last sign-in', 'Relative time of the last sign-in, or `Never`.'] },
+            { cells: ['**Signs in with**', '`Password and code`, `Password only`, or `Single sign-on`'] },
+            { cells: ['**Last sign-in**', '`Never` if they have not signed in yet'] },
+          ],
+        },
+      },
+      {
+        id: 'create-an-account',
+        heading: 'Create an account',
+        steps: [
+          { title: 'On the tab Accounts, click Create user', body: '' },
+          {
+            title: 'Enter a Username',
+            body: 'Its spelling cannot be changed later, and the name of a deleted account cannot be used again.',
+          },
+          { title: 'Enter a Name and Email if you like', body: 'Without a name, the username is shown.' },
+          { title: 'Choose the Clearance', body: 'They cannot see anything that has a higher marking.' },
+          {
+            title: 'Tick the roles that they need',
+            body: 'Without any of these, they are an analyst: they can submit files and see what their clearance allows.',
+          },
+          {
+            title: 'Enter a First password, and give it to them in a safe way',
+            body: '**Ask for a new password at first sign-in** is ticked: until they have chosen one, they can do nothing else.',
+          },
+          { title: 'Click Create user at the end of the form', body: '' },
+        ],
+        table: {
+          headers: ['Role', 'What it allows'],
+          rows: [
+            { cells: ['**Administrator**', 'Change every setting and account, and review transfers'] },
+            { cells: ['**Approver**', 'Approve or reject transfers that somebody else submitted'] },
             {
               cells: [
-                'Actions (no visible heading)',
-                'Edit (pencil) and Delete (bin icon; disabled on your own row).',
+                '**Auditor**',
+                'See all transfers and, with the highest clearance, the audit log. Not approve.',
               ],
             },
           ],
         },
       },
       {
-        id: 'create-dialog',
-        heading: 'Create user dialog',
+        id: 'edit-an-account',
+        heading: 'Edit an account',
         paragraphs: [
-          'Footer: Cancel and Create user (Creating… while saving). Once something is entered, a click outside does nothing, and Esc and X ask before they discard it.',
+          'Click the pencil. **New password (optional)** can stay empty.',
+          'The last active administrator cannot lose the role: `This is the only active administrator; promote another user first`.',
         ],
-        table: {
-          headers: ['Field', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Username',
-                'Empty; placeholder `jdoe`',
-                'Required. Max 256 bytes. A username that was deleted before cannot be reused: `Username \'{name}\' was previously deleted and cannot be reused`. An existing username is rejected with `User \'{name}\' already exists` (409).',
-              ],
-            },
-            { cells: ['Full Name', 'Empty; placeholder `Jane Doe`', 'Blank uses the username.'] },
-            {
-              cells: [
-                'Email',
-                'Empty; placeholder `analyst@example.org`',
-                'The browser checks the format; the server stores any string. Blank is stored as no email.',
-              ],
-            },
-            {
-              cells: [
-                'Initial Password',
-                'Empty',
-                'Required. Max 1024 bytes. With `GANTRY_ISM_PASSWORD_POLICY=true`, needs at least 14 characters, or at least 10 with 3 of 4 character classes (messages begin `ISM-0421 password policy requires …`). Without that setting at least 8 characters. Hashed with Argon2id.',
-              ],
-            },
-            {
-              cells: [
-                'Clearance',
-                'Your deployment’s markings, lowest first; the unrestricted one is the default',
-                'The user’s clearance ceiling; items above it are hidden or refused. Caveats and groups cannot be chosen here.',
-              ],
-            },
-            { cells: ['Administrator', 'Unchecked', 'Can change every setting and account, and review transfers.'] },
-            { cells: ['Approver', 'Unchecked', 'Approves or rejects transfers that somebody else submitted.'] },
-            { cells: ['Auditor', 'Unchecked', 'Sees all transfers and, with the highest clearance, the audit log. Cannot approve.'] },
-            {
-              cells: [
-                'Ask for a new password at first sign-in',
-                'Checked',
-                'The user has to choose a new password before anything else. Sent as `must_change_password`.',
-              ],
-            },
-            {
-              cells: [
-                'Create user',
-                'Disabled while saving',
-                'Calls `POST /api/v4/user/{username}/` with `create_only: true`. Success: toast `Created user {username}`, the dialog closes and the table reloads (audit `user.create`). Failure: toast with the server message or `Failed to save the user`; the dialog stays open.',
-              ],
-            },
-          ],
+        callout: {
+          tone: 'warn',
+          title: 'Some changes sign people out',
+          body: 'If a change takes something away or sets a password, Gantry asks first (**Save and sign out**): they are signed out everywhere, their API keys are deleted, their share links stop working, and workflows that they made are turned off.',
         },
+        bullets: [
+          '**Reset**, next to **Two-factor authentication**, is for somebody who lost their device. Check first that it is really them who is asking. They are signed out, their API keys are deleted, and they can sign in with only their password until they set it up again.',
+          'Untick **Account is active** to keep somebody out. Their files and history stay. When they try to sign in, Gantry says that the username or password is wrong.',
+          'Your own account only has the name and email here, so that nobody locks themselves out. Change your password on Account.',
+        ],
+      },
+      {
+        id: 'delete-an-account',
+        heading: 'Delete an account',
+        paragraphs: [
+          'Click the bin, then **Delete user**. They are signed out, and their API keys stop working. It cannot be undone, and the username can never be used again. You cannot delete your own account.',
+        ],
+      },
+      {
+        id: 'not-on-this-page',
+        heading: 'Not on this page',
+        paragraphs: [
+          'Clearances with caveats or groups, and the groups of a user. Set them through the API as an administrator, for example with `POST /api/v4/user/{username}` and `{"classification": "SECRET//REL AUS, NZ"}`. Only the fields that you send change.',
+        ],
+      },
+      {
+        id: 'single-sign-on',
+        heading: 'Single sign-on',
+        paragraphs: [
+          'People can sign in with Entra ID, Okta, Keycloak, or any other provider that has OpenID Connect. The table has the providers, whether they make new accounts, and whether their second factor is trusted.',
+        ],
+      },
+      {
+        id: 'add-a-provider',
+        heading: 'Add a provider',
+        paragraphs: [
+          'The bin asks first. Before you delete a provider, make sure that an administrator can sign in with a password.',
+          'SAML does not work any more. A provider that an older version saved with it says so in the table.',
+        ],
         callout: {
           tone: 'info',
-          title: 'Existing usernames are rejected',
-          body: 'Create user sends `create_only: true`, so the server never overwrites an existing account. If the username is taken, the toast shows `User \'{username}\' already exists` (HTTP 409), the dialog stays open and nothing changes.',
+          title: 'If it does not work',
+          body: 'If it does not work, the reason is in the audit log on System status: `auth.oidc.authorize` if the page of the provider did not open, and `auth.oidc.callback` if it did.',
         },
-      },
-      {
-        id: 'edit-dialog',
-        heading: 'Edit dialog',
-        paragraphs: [
-          'Click the pencil on a row. The dialog has the fields of the create dialog, and those below. For your own account it only has the name and email, so that nobody takes away their own access by accident.',
-          'If a change takes access away or sets a password, Save asks first, because it signs the user out everywhere, deletes their API keys, revokes their share links and turns off their workflows. The last active administrator cannot be demoted or deactivated.',
-          'For people who use single sign-on, the group mappings of the provider, if there are any, set roles and clearance again at each sign-in.',
-        ],
-        table: {
-          headers: ['Field', 'Values / default', 'Effect'],
-          rows: [
-            { cells: ['New Password (optional)', 'Empty', 'They keep their password if this is empty. Not shown for people who use single sign-on.'] },
-            { cells: ['Two-factor authentication', '`on` or `not set up`', 'Reset is for somebody who lost their device. It asks first, signs them out everywhere and deletes their API keys.'] },
-            { cells: ['Account is active', 'What it is now', 'Somebody whose account is not active cannot sign in. Their files and history stay.'] },
-          ],
-        },
-      },
-      {
-        id: 'delete-dialog',
-        heading: 'Delete Operator Account confirmation',
-        paragraphs: [
-          'Message: "Permanently delete operator account {username} and revoke all active sessions and API keys?" Buttons Cancel and Delete user (Deleting… while busy; both buttons and Esc are inactive meanwhile).',
-          'Delete user calls `DELETE /api/v4/user/{username}/`. It removes the account with its sessions, API keys and MFA enrolment, and disables workflows it created (audit `user.delete`). The username can never be reused. Errors: `You cannot delete your own account` (400), `User \'{username}\' not found` (404), or `Delete failed`.',
-        ],
-      },
-      {
-        id: 'controls',
-        heading: 'Page controls',
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            {
-              cells: [
-                'Refresh',
-                '—',
-                'Calls `GET /api/v4/user/list/`. Failure: toast with the server message or `Failed to load users`.',
-              ],
-            },
-            { cells: ['Create user', '—', 'Opens the Create user dialog with defaults.'] },
-            {
-              cells: [
-                'Delete (bin icon)',
-                'Disabled on your own row',
-                'Opens the delete confirmation. If somehow triggered for yourself: toast "You cannot delete your own account."',
-              ],
-            },
-          ],
-        },
-      },
-      {
-        id: 'flow-create',
-        heading: 'Flow: create an analyst or administrator account',
         steps: [
           {
-            title: 'Open Users',
-            body: 'Use System → Users, or Users & roles in the user menu.',
-            actionLabel: 'Open Users',
-            actionTo: '/admin/users',
-          },
-          { title: 'Open the Create user dialog', body: 'Click Create user. The dialog opens.' },
-          {
-            title: 'Enter the account details',
-            body: 'Enter Username (check it is not already in the table), Full Name and Email.',
+            title: 'Register Gantry with your provider as a web application',
+            body: 'The redirect address is `https://<your-gantry-host>/api/v4/auth/oidc/callback`.',
           },
           {
-            title: 'Set the initial password',
-            body: 'Enter Initial Password and give it to the user through a secure channel. They can change it on Account.',
+            title: 'Put the client secret in an environment variable of the server whose name starts with GANTRY_OIDC_, and restart Gantry',
+            body: '',
           },
-          { title: 'Choose the clearance', body: 'Set the highest marking the user may see.' },
+          { title: 'Click Add provider and fill in the form', body: 'See the table below.' },
           {
-            title: 'Decide on administrator rights',
-            body: 'Tick Approver or Auditor for somebody who works with transfers, or Administrator. An analyst needs none of them.',
+            title: 'Open Roles and clearance from groups if your provider sends groups',
+            body: 'Each row has a group and its roles (such as `approver, admin`) or its clearance. For Entra ID, enter the object IDs of the groups. If there are any rows, they set roles and clearance again at each sign-in. **Claim that has the groups** is `groups` unless your provider calls it something else.',
           },
           {
-            title: 'Click Create user',
-            body: 'Success: toast `Created user {username}`; the row shows the clearance badge, its roles, and `Never` under Last sign-in. Failure: an ISM-0421 password policy message, `User \'{name}\' already exists`, or `Username \'{name}\' was previously deleted and cannot be reused`.',
+            title: 'More settings has the redirect address, the protocol, and the scopes',
+            body: 'Some providers, such as Okta, need the scope `groups`. Entra ID refuses it; add a groups claim to the app registration instead.',
           },
-        ],
-      },
-      {
-        id: 'flow-delete',
-        heading: 'Flow: delete a user',
-        steps: [
-          { title: 'Click the bin icon on the row', body: 'Not available on your own row.' },
-          {
-            title: 'Click Delete user',
-            body: 'Success: toast `Deleted user {username}`; the row disappears and the user’s sessions, API keys and MFA enrolment are removed at once. Failure: toast with the server message. To abandon, click Cancel or press Esc.',
-          },
-        ],
-      },
-      {
-        id: 'api-only',
-        heading: 'Tasks without console controls',
-        paragraphs: [
-          'Do these through the API as an administrator: a session cookie with the `X-XSRF-TOKEN` header, or an API key with the `E` or `C` ACL.',
+          { title: 'Click Save, sign out, and try the button on the sign-in page', body: '' },
         ],
         table: {
-          headers: ['Task', 'Request', 'Notes'],
+          headers: ['Field', 'What to enter'],
           rows: [
+            { cells: ['**Name**', 'The button on the sign-in page has this name. The ID is made from it.'] },
             {
               cells: [
-                'Set a clearance with caveats or groups',
-                '`POST /api/v4/user/{username}` with `{"classification": "SECRET//REL AUS, NZ"}`',
-                'Only the fields that you send change.',
+                '**Issuer URL**',
+                'For Entra ID, `https://login.microsoftonline.com/<tenant ID>/v2.0`. The provider\'s other addresses are looked up from it.',
               ],
             },
-            { cells: ['Set the groups of a user', '`POST /api/v4/user/{username}` with `{"groups": ["…"]}`', '—'] },
-          ],
-        },
-        callout: {
-          tone: 'info',
-          title: 'Which roles matter',
-          body: 'The server checks the role names `approver` and `auditor` (cross-domain transfer review and audit). Administrator rights come from the administrator flag; `administration` is also implied by it. `submission_create`, `submission_view` and the other `*_view`/`*_manage` names are stored labels.',
-        },
-      },
-      {
-        id: 'states',
-        heading: 'States',
-        table: {
-          headers: ['State', 'What is shown'],
-          rows: [
-            { cells: ['Loading', 'The Refresh icon spins; the table is empty until data arrives.'] },
-            { cells: ['Empty', '"No operator accounts found."'] },
-            { cells: ['Error', 'Toast with the server message or `Failed to load users`.'] },
             {
               cells: [
-                'Permission denied',
-                'Access restricted panel with `403`, Administrator access required, "This page is restricted to administrator accounts." and Back to overview. If your rights are removed while the page is open, the next call fails with `Administrator privileges required`.',
+                '**Entra tenants that may sign in**',
+                'Only there for an address that is for people of every tenant, such as one with `/common/` or `/organizations/`. Without a tenant ID here, nobody can sign in.',
               ],
             },
+            { cells: ['**Client ID**', 'From the provider'] },
+            {
+              cells: [
+                '**Variable with the client secret**',
+                'The name of the variable, not the secret. When you edit a provider, leave this empty to keep the one it has.',
+              ],
+            },
+            {
+              cells: [
+                '**Create an account when someone first signs in**',
+                'While this is off, only people who have used the provider before can sign in with it. A new account gets the lowest clearance unless a group says otherwise.',
+              ],
+            },
+            {
+              cells: [
+                '**This provider always asks for a second factor**',
+                'Tick this only if it does so for everyone, because Gantry cannot check. Entra ID needs it: it does not tell Gantry about the second factor.',
+              ],
+            },
+            { cells: ['**People can sign in with this provider**', 'Whether its button is on the sign-in page'] },
           ],
         },
       },
       {
         id: 'api',
-        heading: 'Related API endpoints',
+        heading: 'API',
+        paragraphs: ['An API key needs the `E` permission of an administrator for these.'],
         bullets: [
-          '`GET /api/v4/user/list`: all users (administrator session, or administrator API key with `E` or `C`).',
-          '`GET /api/v4/user/{username}`: one user (administrator, or the user themself).',
-          '`POST /api/v4/user/{username}`: create or update (upsert). With `create_only: true` it only creates and returns 409 if the user exists. Creating or changing another user requires an administrator; others may update only their own name, email, password (with `current_password`) and settings.',
-          '`DELETE /api/v4/user/{username}`: delete; you cannot delete yourself (administrators).',
-          '`DELETE /api/v4/user/{username}/mfa`: reset MFA (administrators; Reset in the edit dialog).',
-          '`GET` / `POST /api/v4/user/settings/{username}`: submission defaults (administrator or self).',
+          '`GET /api/v4/user/list`, `GET`, `POST`, `DELETE /api/v4/user/{username}`: accounts. With `create_only: true`, an existing account is not changed (`409`).',
+          '`DELETE /api/v4/user/{username}/mfa`: reset the second factor',
+          '`GET /api/v4/auth/sso/providers`, `PUT`, `DELETE /api/v4/auth/sso/providers/{id}`: providers',
         ],
       },
     ],
@@ -1739,224 +1306,127 @@ export const PAGES: DocPage[] = [
   {
     slug: 'console-account',
     group: 'Console reference',
-    title: 'Account and API keys',
+    title: 'Account',
     summary:
-      'Your profile, theme, password change and personal API keys: every field, what each ACL allows, and what a password change revokes.',
+      'Your own profile, theme, password, two-factor authentication, and API keys.',
     primaryAction: { label: 'Open Account', to: '/account' },
     sections: [
       {
-        id: 'purpose',
+        id: 'purpose-and-access',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open it from System → Account, or Account & API keys in the user menu. Any signed-in user can use it for their own account; the server refuses changes to another user’s account unless you are an administrator. Creating `E` (extended) keys needs administrator rights.',
-          'TOTP enrolment is not on this page; it is on Transfers → Folders & identity.',
+          'See your profile, choose a light or dark theme, change your password, set up two-factor authentication, and make API keys. Open it from the menu under your name, at the top right.',
+          '**Profile** shows your username, name, clearance, and role: `Administrator`, `Approver`, `Auditor`, or `Analyst` for somebody who has none of these. Only an administrator can change them, on Users.',
+          '**Theme** is kept in this browser, and does not follow you to another one.',
         ],
       },
       {
-        id: 'layout',
-        heading: 'Layout',
-        bullets: [
-          'Title Account.',
-          'Profile: Username, Name (falls back to the username; not editable here), Clearance (classification badge), Role (Administrator, Approver, Auditor, or Analyst for somebody who has none of these) and Two-factor authentication (On or Off, with a link to Change or Set up; Up to your identity provider for people who use single sign-on).',
-          'Theme: Dark and Light buttons.',
-          'Change password: a Local no-auth mode tag in no-auth mode, what a new password does, three fields, the rule for passwords, and Update password.',
-          'API keys: `<n> active`, a note on how to send keys, the generator (Name, What the key may do, Generate key) and a table with Key name, Permissions and Revoke.',
-          'Dialogs: API Key Created — Copy Now, and Revoke API Key.',
-        ],
-      },
-      {
-        id: 'theme',
-        heading: 'Theme',
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            { cells: ['Dark', '—', 'Sets the theme to `dark`.'] },
-            { cells: ['Light', '`light` is the default', 'Sets the theme to `light`.'] },
-          ],
-        },
-        paragraphs: [
-          'The active button is highlighted. The choice is saved in this browser (`localStorage` key `gantry.theme`), not on the server, so it does not follow you to another browser.',
-        ],
-      },
-      {
-        id: 'password',
+        id: 'change-password',
         heading: 'Change password',
-        table: {
-          headers: ['Control', 'Values / default', 'Validation and effect'],
-          rows: [
-            {
-              cells: [
-                'Current password',
-                'Empty',
-                'Any field blank: "Complete all password fields." Wrong: `Current password is incorrect`. Too many attempts: `Too many password verification attempts; please wait before retrying`.',
-              ],
-            },
-            {
-              cells: [
-                'New password',
-                'The rule is shown below the fields',
-                'Under 8 characters: "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, also needs 14 or more characters, or 10 or more with 3 of 4 character classes (`ISM-0421 password policy requires …`).',
-              ],
-            },
-            {
-              cells: [
-                'New password again',
-                'Empty',
-                'Mismatch: "New password and confirmation do not match." Checked in the browser only.',
-              ],
-            },
-            {
-              cells: [
-                'Update password',
-                'Shows Updating… while saving',
-                'Asks first (Change your password?), then calls `POST /api/v4/user/<username>/` with `{ current_password, password }`. Other errors appear as a toast or `Failed to update password`; a concurrent change gives `Account credentials changed concurrently; please re-authenticate and retry`.',
-              ],
-            },
-          ],
-        },
+        paragraphs: [
+          'People who use single sign-on change their password at their identity provider. With `--no-auth`, the form is off, and says "Gantry runs without sign-in".',
+        ],
         callout: {
           tone: 'warn',
-          title: 'Changing your password revokes your API keys',
-          body: 'The toast says "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in on this browser; every other session is signed out and every API key you own stops working. Create new API keys if you need them.',
+          title: 'What else happens',
+          body: 'You stay signed in here. You are signed out on your other devices, all of your API keys are deleted, your share links stop working, and workflows that you made are turned off.',
         },
+        steps: [
+          {
+            title: 'Enter your Current password, a New password, and the New password again',
+            body: 'The rule for passwords is below the fields: at least 8 characters, or, with `GANTRY_ISM_PASSWORD_POLICY=true`, at least 14, or 10 with three of upper case, lower case, digits, and symbols.',
+          },
+          { title: 'Click Change password, and confirm', body: '' },
+        ],
+      },
+      {
+        id: 'two-factor-authentication',
+        heading: 'Two-factor authentication',
+        paragraphs: [
+          'After your password, Gantry asks for a code from an app on your phone.',
+          'Turning it on signs you out on your other devices and deletes your API keys.',
+          'If you leave before the last step, it says "Enter a code from the app to finish". Enter a code, or click **Set up again** for a new key, or **Cancel** to stop.',
+          '**Turn off** needs your password and a code from the app or a recovery code. If you lost both, an administrator can reset it on Users.',
+        ],
+        callout: {
+          tone: 'info',
+          title: 'Single sign-on',
+          body: '**If you use single sign-on**, your identity provider asks for the second factor, and there is nothing to set up here. The page says whether the provider confirmed it at this sign-in. That matters only where the server needs a second factor (`GANTRY_REQUIRE_MFA`).',
+        },
+        steps: [
+          { title: 'Click Set up, enter Your password, and click Continue', body: '' },
+          {
+            title: 'Add the key to your authenticator app',
+            body: 'Copy the key, or the address below it (`otpauth://…`).',
+          },
+          {
+            title: 'Click Copy all and keep the 8 recovery codes',
+            body: 'Each works once if you lose the app, and Gantry shows them only now.',
+          },
+          { title: 'Enter a code from the app, and click Turn on', body: '' },
+        ],
       },
       {
         id: 'api-keys',
         heading: 'API keys',
         paragraphs: [
-          'Send a key as `Authorization: Bearer gnt_…`, or as `X-User: <username>` plus `X-Apikey: gnt_…`. A key acts as you, with your clearance.',
+          'For scripts and other programs. They send the key as `Authorization: Bearer <key>`, or as `X-User: <username>` and `X-Apikey: <key>`.',
+          'A key acts as you, with your clearance. A key with only **Write** cannot list submissions.',
+          '**Revoke** asks first. Whatever uses the key stops working at once.',
+        ],
+        steps: [
+          { title: 'Enter a Name that is not in the table yet', body: '' },
+          { title: 'Under What the key may do, tick what it needs', body: '' },
+          { title: 'Click Make a key', body: '' },
+          { title: 'Copy the key and click Done', body: 'It is shown only once; Gantry keeps only a hash of it.' },
         ],
         table: {
-          headers: ['Control', 'Values / default', 'Validation and effect'],
+          headers: ['Permission', 'API', 'What it allows'],
           rows: [
+            { cells: ['**Read**', '`R`', 'Look things up. Enough for an agent that only searches.'] },
+            { cells: ['**Write**', '`W`', 'Submit files, and change alerts and transfers that are open to you'] },
             {
               cells: [
-                'Name',
-                'Empty',
-                'Blank: "Enter an API key name." Over 128 bytes or with control characters: `API key name must be at most 128 bytes without control characters`. Sent trimmed. A name already in your table: "An API key named \"<name>\" already exists. Revoke it first or choose another name." (the server also returns 409).',
-              ],
-            },
-            {
-              cells: [
-                'What the key may do',
-                'Read (`R`), Write (`W`), Full access (`E`); Read is ticked',
-                'None selected: "Choose what the key may do." Full access is only offered to administrators. `E` as a non-administrator: `Administrator privileges with extended (\'E\') ACL are required to mint E/C API keys`.',
-              ],
-            },
-            {
-              cells: [
-                'Generate key',
-                'Shows Generating… while running',
-                'Calls `POST /api/v4/auth/apikey/`. Errors appear as a toast or `Failed to create API key`.',
-              ],
-            },
-            { cells: ['Revoke', 'Per row', 'Opens the revoke dialog.'] },
-          ],
-        },
-      },
-      {
-        id: 'acl',
-        heading: 'What each ACL allows',
-        table: {
-          headers: ['ACL', 'Allows'],
-          rows: [
-            { cells: ['`R`', '`GET`, `HEAD` and `OPTIONS` requests. A key without `R` cannot even list submissions.'] },
-            { cells: ['`W`', 'All other methods: `POST`, `PUT`, `DELETE`, `PATCH`.'] },
-            {
-              cells: [
+                '**Full access**',
                 '`E`',
-                'Treated as allowing everything (`R` and `W` included). Also required, with an administrator account, for administrator-only endpoints.',
+                'Everything that you can do, including administration, and the other two. Only administrators see it.',
               ],
             },
-            { cells: ['`C`', 'Same as `E`. Accepted by the server, but this page has no toggle for it.'] },
           ],
         },
-        callout: {
-          tone: 'info',
-          title: 'Key names must be unique',
-          body: 'A name already in the table is refused: the page shows "An API key named \"{name}\" already exists. Revoke it first or choose another name." and the server returns 409 `An API key named \'{name}\' already exists; delete it first or choose another name`. The existing key keeps working.',
-        },
       },
       {
-        id: 'dialogs',
-        heading: 'Key dialogs',
-        bullets: [
-          'API Key Created — Copy Now: subtitle is the key name; body "This secret will only be displayed once. Store it securely before closing this dialog."; shows the key (`gnt_` followed by 48 hex characters) with Copy (shows Copied for 1.6 s) and Done. A click outside does nothing, and Esc and X ask first. Closing it discards the secret; the server keeps only a hash.',
-          'Revoke API Key: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration using this credential will immediately fail authentication." Buttons Cancel and Revoke key (Revoking… while running).',
-        ],
-      },
-      {
-        id: 'flow-password',
-        heading: 'Flow: change your password',
-        steps: [
-          {
-            title: 'Open Account',
-            body: 'Use System → Account, or the user menu → Account & API keys.',
-            actionLabel: 'Open Account',
-            actionTo: '/account',
-          },
-          { title: 'Fill in the three fields', body: 'Current password, New password and New password again.' },
-          {
-            title: 'Click Update password',
-            body: 'Click Change password to confirm. Success: toast "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in here; other sessions and all your API keys are revoked. Wrong current password: `Current password is incorrect`. Mismatch, too short or blank: the browser toasts above. Weak password under the ISM policy: a toast starting `ISM-0421 password policy requires …`.',
-          },
-        ],
-      },
-      {
-        id: 'flow-create-key',
-        heading: 'Flow: create an API key',
-        steps: [
-          {
-            title: 'Enter a Name for the key',
-            body: 'Use a name that is not already in the table; a name in use is refused and the existing key is left alone.',
-          },
-          {
-            title: 'Choose what the key may do',
-            body: 'Read for a key that only looks things up, Write too if it submits files or triages alerts, or Full access for administration (administrators only).',
-          },
-          {
-            title: 'Click Generate key',
-            body: 'Success: toast `API key "<name>" generated` and the API Key Created — Copy Now dialog opens. Non-administrator with `E` selected: `Administrator privileges with extended (\'E\') ACL are required to mint E/C API keys`.',
-          },
-          {
-            title: 'Copy and store the key',
-            body: 'Click Copy, store the key in a secrets manager, then click Done. The key cannot be shown again.',
-          },
-        ],
-      },
-      {
-        id: 'flow-revoke-key',
-        heading: 'Flow: revoke an API key',
-        steps: [
-          { title: 'Click Revoke on the row', body: 'The Revoke API Key dialog opens.' },
-          {
-            title: 'Click Revoke key',
-            body: 'Success: toast `Revoked API key "<name>"` and the table reloads. Key already gone: `API key \'<name>\' not found`.',
-          },
-        ],
-      },
-      {
-        id: 'states',
-        heading: 'States',
+        id: 'messages',
+        heading: 'Messages',
         table: {
-          headers: ['State', 'What is shown'],
+          headers: ['Message', 'Meaning'],
           rows: [
-            { cells: ['Loading', 'The profile shows at once from the session; the key table is empty until your profile loads.'] },
-            { cells: ['Empty', '"No active API keys."'] },
-            { cells: ['Error', 'Profile load errors are ignored and the key table stays empty. Action errors appear as toasts.'] },
-            { cells: ['No-auth mode', 'Local no-auth mode tag; password fields disabled.'] },
+            {
+              cells: [
+                '`Current password is incorrect`, `Invalid current password`',
+                'Try again. After several attempts you have to wait.',
+              ],
+            },
+            { cells: ['`ISM-0421 password policy requires …`', 'The new password is too weak for this server'] },
+            {
+              cells: [
+                '`Invalid TOTP verification code`',
+                'Wait for the next code. Check that the clock of the phone is right.',
+              ],
+            },
+            { cells: ['`TOTP code has already been used; …`', 'Each code works once. Wait for the next one.'] },
+            { cells: ['`API key name must be at most 128 bytes without control characters`', 'Choose another name'] },
           ],
         },
       },
       {
         id: 'api',
-        heading: 'Related API endpoints',
+        heading: 'API',
         bullets: [
-          '`GET /api/v4/user/{username}/`: your profile with API key names and ACLs; key hashes are never returned (self or administrator).',
-          '`POST /api/v4/user/{username}/`: change password with `{ current_password, password }` (self or administrator).',
-          '`POST /api/v4/auth/apikey/`: create a key `{ name, acl }`; returns `{ apikey, name, acl }` once (any signed-in user; `E` and `C` need an administrator).',
-          '`DELETE /api/v4/auth/apikey/{name}/`: revoke a key (your own keys; a lower-privilege key cannot revoke a higher-privilege key).',
-          '`GET /api/v4/user/whoami/`: the fields shown in Profile.',
+          '`GET /api/v4/user/whoami`: the profile',
+          '`GET`, `POST /api/v4/user/{username}`: the names and permissions of keys, and a new password (`current_password`, `password`)',
+          '`GET /api/v4/auth/mfa/status`, `POST /api/v4/auth/mfa/enroll`, `/verify`, `/disable`: two-factor authentication, for a signed-in browser and not for API keys',
+          '`POST /api/v4/auth/apikey`, `DELETE /api/v4/auth/apikey/{name}`: make and revoke a key. A name in use gives `409`.',
         ],
       },
     ],
@@ -1977,7 +1447,7 @@ export const PAGES: DocPage[] = [
         id: 'purpose',
         heading: 'Purpose and access',
         paragraphs: [
-          'The Knowledge Centre is bundled with the console and works without a session. Open it from the sign-in page (Documentation →), the rail (System → Documentation) or the top bar (Docs). It makes no API calls apart from the session check every page load makes.',
+          'The Knowledge Centre is bundled with the console and works without a session. Open it from the sign-in page (Documentation) or the top bar (Docs). On small screens, it is in the side list too. It makes no API calls apart from the session check every page load makes.',
           'All content is static and changes only when the console is rebuilt.',
         ],
       },
@@ -2085,7 +1555,7 @@ export const PAGES: DocPage[] = [
         id: 'flow-before-sign-in',
         heading: 'Flow: read the docs before signing in',
         steps: [
-          { title: 'Click Documentation →', body: 'The link is at the bottom of the sign-in page.' },
+          { title: 'Click Documentation', body: 'The link is at the bottom of the sign-in page.' },
           { title: 'Return to sign in', body: 'Click Sign in in the top bar.' },
         ],
       },

@@ -28,7 +28,7 @@ Access rules enforced by the server (`crates/gantry-server/src/routes/transfers.
      - **Passphrase** field (only if the share has one);
      - error box (after a failed action);
      - **Available file** block with the file name and a **Download** button (read-only and read-write shares);
-     - **Select file** picker and **Upload file** button (write-only and read-write shares);
+     - **Choose file** and **Upload file** (write-only and read-write shares);
      - receipt (after a successful upload).
 
 ## Controls reference
@@ -38,7 +38,7 @@ Access rules enforced by the server (`crates/gantry-server/src/routes/transfers.
 | Theme toggle | button | light | — | Switches theme for this browser. |
 | **Passphrase** | password | Empty. Placeholder `Enter passphrase provided by sender` | Blank on upload: "This dropbox requires a passphrase." Blank on download: "This share link requires a passphrase." Wrong: `Invalid share passphrase`. Locked out: `Too many passphrase attempts; please wait before retrying`. After 10 failures: `Share link has been revoked after repeated failed passphrase attempts`. | Sent, trimmed, in the `X-Share-Passphrase` header on upload and download only. |
 | **Download** | button | Shows **Downloading…** while running | Server message in the error box, else `Download failed (HTTP <status>)`. See the server messages table. | `GET /api/v4/public/share/<token>/download`. The browser saves the file; then the share details are reloaded. |
-| **Select file** | file input (one file) | none | No file: "Select a file to upload." (the button is also disabled until a file is chosen) | Shows `<name> (<size>)`. |
+| **Choose file** | file input (one file) | none | No file: "Select a file to upload." (the button is also disabled until a file is chosen) | Shows `<name> (<size>)`. |
 | **Upload file** | submit | Shows **Uploading…** while running; disabled with no file | Server message in the error box, else `Upload rejected (HTTP <status>)`. See below. | `POST /api/v4/public/share/<token>/upload` (multipart, `file` part). |
 
 ### Server messages
@@ -84,7 +84,7 @@ Uploads are screened before being accepted: Gatekeeper profile, directional tran
 
 1. Open the link.
 2. If **Passphrase** is shown, enter the passphrase the sender gave you.
-3. Click **Select file** and choose one file.
+3. Click **Choose file** and choose one.
 4. Click **Upload file**.
    - Success: a receipt. **Received and cleared** means the file passed the checks; **Received — held for review** means it is waiting for internal review, and the **Receipt** ID identifies it. Give that ID to your contact if asked.
    - Wrong passphrase: `Invalid share passphrase`. The link is revoked after 10 wrong attempts.

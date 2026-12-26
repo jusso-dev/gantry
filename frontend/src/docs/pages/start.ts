@@ -90,7 +90,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Move files across security domains or run an external dropbox',
                 'Transfers',
-                'You need directional policies (low-to-high or high-to-low), two-person quarantine approval, watched folders, or time-limited external share links.',
+                'You need rules for which way files may go, approval by a second person, watched folders, or time-limited external share links.',
               ],
               actionLabel: 'Open Transfers',
               actionTo: '/transfers',
@@ -99,7 +99,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Work through escalated detections',
                 'Alerts',
-                'An alert is created when a submission scores at or above the alert threshold (default 500), or when the submitter ticked Raise an alert if it is malicious (on by default on Submit).',
+                'An alert is created when a submission scores at or above the alert threshold (default 500), or when the submitter asked for one.',
               ],
               actionLabel: 'Open Alerts',
               actionTo: '/alerts',
@@ -115,9 +115,9 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                'Find every control on a console screen',
+                'Read about a page of the console',
                 'Console reference',
-                'One page per console screen listing every tab, control, default and flow.',
+                'One page for each page of the console: what you can do there, and what the settings mean.',
               ],
               actionLabel: 'Open reference',
               actionTo: '/docs/console-navigation',
@@ -143,9 +143,9 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Turn on two-factor authentication',
-            body: 'Go to Transfers → Folders & identity, click `Set up`, confirm your current password, enter the Base32 secret into your authenticator app, verify a 6-digit code, and store the single-use recovery codes offline.',
-            actionLabel: 'Open Transfers',
-            actionTo: '/transfers',
+            body: 'On Account, click `Set up`, enter your password, and add the key to your authenticator app. Keep the recovery codes in a safe place, enter the 6 digits that the app shows, and click `Turn on`.',
+            actionLabel: 'Open Account',
+            actionTo: '/account',
           },
           {
             title: 'Create a scoped API key for automation',
@@ -340,7 +340,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Cross-domain and identity',
                 'TLP 2.0 and AU PSPF/ISM lattice, directional policies, Separation-of-Duties quarantine, TOTP MFA, external dropboxes, hash-chained audit log',
-                'Sentinel, Elastic, Splunk, Syslog CEF and MDE indicator sinks; Sign in with Entra ID, Okta, Keycloak and other OpenID Connect providers',
+                'Sentinel, Elastic, Splunk, CEF syslog, and Microsoft Defender; sign-in with Entra ID, Okta, Keycloak and other OpenID Connect providers',
               ],
               actionLabel: 'Transfers',
               actionTo: '/transfers',

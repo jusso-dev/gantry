@@ -161,7 +161,7 @@ export function AlertsPage() {
   const handleSetStatus = async (alertId: string, status: AlertStatus) => {
     try {
       await alertApi.setStatus(alertId, status);
-      toast.success(`Status updated to ${status}`);
+      toast.success(`Status: ${alertStatus(status)}`);
       await refreshActiveAlert(alertId);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to update status');

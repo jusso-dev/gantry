@@ -34,8 +34,8 @@ const CHEATSHEET = [
 
 function getItemLink(item: Record<string, unknown>, activeIndex: string): string {
   const kind = String(item._index || item.index || activeIndex);
-  if (item.sid) return `/submission/${item.sid}`;
   if (item.alert_id) return `/alerts?id=${encodeURIComponent(String(item.alert_id))}`;
+  if (item.sid) return `/submission/${item.sid}`;
   // A file has no page of its own, so this shows the submissions with it.
   if (item.sha256) return `/submissions?q=${encodeURIComponent(String(item.sha256))}`;
   if (kind === 'signature') return '/manage/signatures';

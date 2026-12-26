@@ -6,7 +6,7 @@
 
 ## Purpose and access
 
-The app shell is the frame around every signed-in console page: the left navigation rail, the top bar (global search, **Docs**, theme toggle, user menu), the notice that live updates have stopped, and the toast area. It also decides what to render before sign-in (connection check, sign-in page, API error page) and which routes exist.
+The app shell is the frame around every signed-in console page: the left navigation rail, the top bar (search, **Docs**, theme, user menu), the notice that live updates have stopped, and the toast area. It also decides what to render before sign-in (connection check, sign-in page, API error page) and which routes exist.
 
 Three routes sit outside the shell and do not need a session (`App.tsx:183-185`):
 
@@ -38,7 +38,7 @@ All routes from `App.tsx:132-186`.
 | `/` | Overview (`DashboardPage`) | signed in | [dashboard.md](dashboard.md) |
 | `/clean` (optional `?policy=<name>`) | Clean file | signed in | [clean-file.md](clean-file.md) |
 | `/gatekeeper` (optional `?tab=<tab>`) | Gatekeeper | signed in | [gatekeeper.md](gatekeeper.md) |
-| `/transfers` (optional `?id=<transfer_id>` or `?tab=identity`) | Transfers | signed in | [transfers.md](transfers.md) |
+| `/transfers` (optional `?tab=<tab>` or `?id=<transfer_id>`) | Transfers | signed in | [transfers.md](transfers.md) |
 | `/drives` (optional `?id=<import_id>`) | Drives | signed in | [drives.md](drives.md) |
 | `/submit` | Submit | signed in | [submit.md](submit.md) |
 | `/submissions` (optional `?q=…&verdict=…`) | Submissions | signed in | [submissions.md](submissions.md) |
@@ -58,14 +58,14 @@ All routes from `App.tsx:132-186`.
 | `/manage/workflows` | Workflows | signed in | [workflows.md](workflows.md) |
 | `/manage/badlist` | Badlist (`ListsPage kind="badlist"`) | signed in | [lists.md](lists.md) |
 | `/manage/safelist` | Safelist (`ListsPage kind="safelist"`) | signed in | [lists.md](lists.md) |
-| `/status` | System status | signed in | [status.md](status.md) |
-| `/admin/users` | Users | signed in **and** `is_admin` (`AdminRoute`) | [users.md](users.md) |
+| `/status` (optional `?tab=<tab>`) | System status | signed in | [status.md](status.md) |
+| `/admin/users` (optional `?tab=sign-on`) | Users | signed in **and** `is_admin` (`AdminRoute`) | [users.md](users.md) |
 | `/account` | Account | signed in | [account.md](account.md) |
 | `*` (anything else) | Redirects to `/` (`<Navigate replace>`) | signed in | — |
 | `/docs`, `/docs/:slug` | Knowledge Centre | public | [docs-page.md](docs-page.md) |
 | `/share/:token` | External share recipient page | public | [public-share.md](public-share.md) |
 
-Only `/admin/users` is guarded as a route in the browser. Other pages render for every user. Services, Signatures, Workflows, Badlist, Safelist and the file inspector hide their admin-only write controls from non-admins (on Badlist and Safelist the **Enabled** switch is shown but disabled). The SIEM sinks section on Status still renders for every user; its write calls fail with `403 Administrator privileges required`, which appears as an error toast. Each page reference lists which controls are affected.
+Only `/admin/users` is guarded as a route in the browser. Other pages render for every user. Services, Signatures, Workflows, Badlist, Safelist and the file inspector hide their admin-only write controls from non-admins (on Badlist and Safelist the **Enabled** switch is shown but disabled). **Watched folders** on Transfers is shown to everybody, but its calls fail with `403 Administrator privileges required` for others than administrators. Each page reference lists which controls are affected.
 
 ### Admin-only route guard
 
@@ -79,7 +79,7 @@ The rail is full height. At the top is the brand row: the Gantry logo and the wo
 
 | Section | Item label | Route | Visible to |
 | --- | --- | --- | --- |
-| **Sanitize & transfer** | **Clean file** | `/clean` | everyone |
+| **Clean & transfer** | **Clean file** | `/clean` | everyone |
 | | **Gatekeeper** | `/gatekeeper` | everyone |
 | | **Transfers** | `/transfers` | everyone |
 | | **Drives** | `/drives` | everyone |
@@ -90,7 +90,7 @@ The rail is full height. At the top is the brand row: the Gantry logo and the wo
 | | **Storage** | `/storage` | everyone |
 | | **Alerts** | `/alerts` | everyone |
 | | **Look back** | `/look-back` | approvers, auditors, administrators |
-| | **Search** | `/search` | everyone |
+| | **Search** | `/search` | everyone, on small screens |
 | **Detection** | **Services** | `/manage/services` | everyone |
 | | **Signatures** | `/manage/signatures` | everyone |
 | | **Hunt** | `/hunt` | everyone |
@@ -100,8 +100,10 @@ The rail is full height. At the top is the brand row: the Gantry logo and the wo
 | | **Safelist** | `/manage/safelist` | everyone |
 | **System** | **Status** | `/status` | everyone |
 | | **Users** | `/admin/users` | administrators only (`adminOnly`) |
-| | **Account** | `/account` | everyone |
-| | **Documentation** | `/docs` | everyone |
+| | **Account** | `/account` | everyone, on small screens |
+| | **Documentation** | `/docs` | everyone, on small screens |
+
+On larger screens (`lg` and wider), **Search**, **Account**, and **Documentation** are only in the top bar.
 
 The current route's item is highlighted. **Overview** is highlighted only on `/` itself; other items are also highlighted on sub-paths (React Router `NavLink` default).
 
@@ -130,8 +132,7 @@ Clicking the user menu button opens a dropdown (`Layout.tsx:378-421`):
 | --- | --- | --- |
 | Display name, then `@username` | always | — |
 | ` (no sign-in)` after the username | server runs with `--no-auth` | — |
-| **Account & API keys** | always | Opens `/account`. |
-| **Users & roles** | administrators only | Opens `/admin/users`. |
+| **Account** | always | Opens `/account`. |
 | **Sign out** | not in `--no-auth` mode | Signs out (see below). |
 
 The menu closes when you click outside it, press **Esc**, or choose an item.

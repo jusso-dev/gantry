@@ -419,7 +419,7 @@ export function AccountPage() {
       <Modal
         open={generatedKey !== null}
         onClose={() => setGeneratedKey(null)}
-        title="API Key Created — Copy Now"
+        title="Copy your key now"
         hasUnsaved="always"
         subtitle={generatedKey?.name}
         footer={

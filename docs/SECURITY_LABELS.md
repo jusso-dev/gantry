@@ -20,7 +20,7 @@ Labels in archives, attachments, and forwarded messages count as well.
 
 ## What a label stands for
 
-A transfer policy says which marking a label stands for, under **Security labels** when you edit it in **Transfers → Policies & submit**:
+A transfer policy says which marking a label stands for, under **Security labels** when you edit it in **Transfers → Policies**:
 
 | Label | Stands for |
 | --- | --- |
@@ -46,7 +46,7 @@ Labels can also say who may have a file:
 
 CDR takes the properties of a file out, because they name people and systems. It keeps the labels: each is written again, with nothing but its policy, level, categories, and date, or with the IDs and the name of a Purview label. So the systems behind Gantry still know how to handle the file.
 
-`Security Labels` in a [CDR policy](reference/console/policies.md) turns that off: with `Sanitise`, labels go as well.
+**Security labels** in a [CDR policy](reference/console/policies.md) turns that off: with `Sanitise`, labels go as well.
 
 ## Limits
 

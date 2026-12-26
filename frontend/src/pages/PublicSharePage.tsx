@@ -41,6 +41,14 @@ interface PublicUploadReceipt {
   };
 }
 
+/** What the server calls the file. The page does not know the name of one with a passphrase before. */
+function nameOfDownload(response: Response): string | undefined {
+  const header = response.headers.get('content-disposition') ?? '';
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(header)?.[1];
+  if (encoded) return decodeURIComponent(encoded);
+  return /filename="([^"]+)"/i.exec(header)?.[1];
+}
+
 export function PublicSharePage() {
   const { token = '' } = useParams<{ token: string }>();
   const { theme, toggleTheme } = useTheme();
@@ -177,7 +185,7 @@ export function PublicSharePage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = meta?.filename || 'shared-file.bin';
+      a.download = meta?.filename || nameOfDownload(res) || 'shared-file';
       document.body.appendChild(a);
       a.click();
       a.remove();

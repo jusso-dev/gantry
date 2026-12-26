@@ -51,13 +51,13 @@ A file that has tensors of kinds that safetensors does not have (sparse and quan
 
 ## What the policy decides
 
-Under **AI Models** in [Policies](reference/console/policies.md):
+Under **AI models** in [Policies](reference/console/policies.md):
 
 | Setting | `default` | `strict` | `permissive` |
 | --- | --- | --- | --- |
-| Models That Can Run Code (`model.pickles`) | Convert | Block | Convert |
-| Manipulated Chat Templates (`model.chat_templates`) | Take out | Block | Take out |
-| Notes in Models (`model.metadata`) | Keep | Take out | Keep |
+| Models that can run code (`model.pickles`) | Convert | Block | Convert |
+| Manipulated chat templates (`model.chat_templates`) | Take out | Block | Take out |
+| Notes in models (`model.metadata`) | Keep | Take out | Keep |
 
 ## Large models
 

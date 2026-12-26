@@ -54,7 +54,6 @@ const CONSOLE_ORDER = [
   'console-clean-file',
   'console-gatekeeper',
   'console-transfers',
-  'console-transfers-identity',
   'console-public-share',
   'console-policies',
   'console-submit',

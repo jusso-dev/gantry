@@ -1,62 +1,32 @@
 # Search
 
-> Route: `/search` (query string `?q=<query>&index=<index>`; `?query=` is also read) · Source: `frontend/src/pages/SearchPage.tsx` · Access: any signed-in user; results are filtered to the user's classification clearance
+> Route: `/search` (optional `?q=<query>&index=<index>`) · Source: `frontend/src/pages/SearchPage.tsx` · Access: any signed-in user, within their clearance
 
 ## Purpose and access
 
-**Search** runs a Lucene-style query across one Gantry index, or across all of them, and lists the matches with links to the relevant page. Any signed-in user can search. Every index only returns records whose classification the user is cleared for (`routes/search.rs`).
+Look for anything that Gantry has stored: submissions, files, results, alerts, signatures, heuristics, lists, and workflows. Everybody finds only what their clearance covers.
 
-The page can be opened from the global search field in the top bar, or with `/` ([navigation.md](navigation.md)).
+The field at the top of every page leads here, and `/` puts the cursor in it.
 
-## Layout
+## Search
 
-1. Title **Search**.
-2. Search bar: the query field (placeholder `Words, or a query such as score:>=500`), a help (`?`) button inside its right edge (tooltip `Examples of queries`), and a **Search** button.
-3. The **Examples** panel, shown when the help button is toggled on.
-4. Index tabs: **All**, **Submissions**, **Files**, **Results**, **Alerts**, **Signatures**, **Heuristics**, **Badlist**, **Safelist**, **Workflows**.
-5. The results, headed `<n> results` (or **Searching…**).
+1. Enter words, a hash, or a [query](#query-syntax), and press **Enter**.
+2. Choose where to search with the tabs: **All**, **Submissions**, **Files**, **Results**, **Alerts**, **Signatures**, **Heuristics**, **Badlist**, **Safelist**, or **Workflows**.
+3. Click a result to open it.
 
-### Result rows
+The question mark in the field shows examples. A click on one runs it.
 
-Each result is a link. The row shows:
+What you look for and the tab are in the address, so you can send somebody a link to the same search, or keep it as a bookmark. To act on alerts that match a query by itself, make a [workflow](workflows.md).
 
-- a title, from the first field present of: `params.description`, `file.name`, `name`, `title_text`, `heur_id`, `sha256`, `sid`, `alert_id`, `id`;
-- a verdict if the record has a `max_score` or `score` of 100 or more;
-- a classification badge;
-- a relative time from `times.submitted`, `reporting_ts`, `created` or `added`;
-- on **All**, the kind of record (**Submission**, **File**, **Alert** …);
-- a second line with `description`, `sha256`, `sid`, `service_name` or `query`.
+At most 40 results are shown. Make the query narrower to find the rest.
 
-Where a row links (`SearchPage.tsx:34-44`):
-
-| Record has | Opens |
+| Result | Opens |
 | --- | --- |
-| `sid` | `/submission/<sid>`. This includes alerts and anything else carrying a SID. |
-| `alert_id` and no `sid` | `/alerts?id=<alert_id>` |
-| index `signature` | `/manage/signatures`, the list only, not the rule |
-| index `heuristic` | `/manage/heuristics` |
-| index `badlist` / `safelist` | `/manage/badlist` / `/manage/safelist` |
-| index `workflow` | `/manage/workflows` |
-| anything else (files, results without `sid`) | `/submissions` |
+| A submission or an alert | The submission |
+| A file or a result | [Submissions](submissions.md) with this file |
+| A signature, heuristic, list entry, or workflow | The page that has them all |
 
-At most 40 results are shown. There is no paging and no sort control.
-
-### Facets
-
-The server returns a facet only for the **All** tab: `index`, with the number of matches in each index. The page does not show that one, because the tabs narrow down by kind already. For any other facet, a panel at the left lists up to 8 values with counts, and a click adds `<facet>:"<value>"` to the query (joined with `AND`) and runs it.
-
-## Controls reference
-
-| Control | Type | Values / default | Validation and errors | Effect / API call |
-| --- | --- | --- | --- | --- |
-| Query field | text | From `?q=` or `?query=`, else empty (meaning `*`) | Over 4096 bytes: `query exceeds maximum length of 4096 bytes`. Over 256 tokens: `query exceeds maximum token count of 256`. Syntax errors, e.g. `unexpected token at position <n>: …`, `expected 'TO' in range query for '<field>', got …`. All appear as an error toast. | — |
-| **Search** / **Enter** | submit | — | — | Sets the active query (blank becomes `*`), writes `?q=&index=` to the URL, and calls `GET /api/v4/search/<index>/?query=<q>&rows=40&offset=0`. |
-| Help (`?`) button | toggle | closed | — | Shows or hides the examples. |
-| Examples | buttons | `score:>=500`, `type:executable/*`, `labels:ransomware`, `service_name:YaraScanner AND score:>100`, `sha256:e3b0c442*`, `created:>now-7d`, `created:now-1d/d`, `owner:admin` | — | Puts the example in the field and runs it **without updating the URL**. While the URL has a `?q=`, the page goes back to that query. |
-| Index tabs | tabs | From `?index=`, else **All** | Unknown index in the URL: `unknown search index: "<name>"` | Switches index and re-runs the current query. |
-| Result rows | links | — | — | See the routing table. |
-
-### What each tab searches
+## What each tab searches
 
 | Tab | Index | Default order |
 | --- | --- | --- |
@@ -111,48 +81,14 @@ Fields with dedicated columns (`crates/gantry-store/src/datastore.rs:277-930`). 
 
 On the **All** tab a field query runs against every index, using each index's own meaning of that field. For example, `type:` means file type in Files but entry type in Badlist.
 
-## User flows
+## Messages
 
-### Run a search
-
-1. Open **Search** from the nav, or press `/` and type in the top bar.
-2. Enter a query and press **Enter** or click **Search**.
-   - Success: `<n> results` and the list.
-   - No matches: "Nothing found."
-   - Syntax error: error toast; the previous results stay.
-3. Click a result to open it.
-
-### Narrow to one index
-
-1. Run a query on **All**.
-2. The right of each row says what kind of record it is.
-3. Click the matching tab (e.g. **Alerts**). The same query runs against that index only.
-
-### Use an example
-
-1. Click the `?` button in the query field.
-2. Click an example. It runs at once and the panel closes. The URL is not updated, so copying the URL at this point will not reproduce the result; run **Search** once to update it.
-
-### Share or bookmark a search
-
-1. Run a query with **Search**.
-2. Copy the address bar, e.g. `/search?q=max_score%3A%3E%3D500&index=submission`.
-   - Opening it later runs the same search.
-
-### "Save and run a search"
-
-Search has no saved-search feature. Bookmark the URL instead. To act on alerts that match a query automatically, create a workflow ([workflows.md](workflows.md)).
-
-## States
-
-| State | What is shown |
+| Message | Meaning |
 | --- | --- |
-| Loading | **Searching…** in the header, and with a spinner in the list |
-| Empty | "Nothing found." |
-| Error | Toast with the server message, or `Search failed` |
-| Permission denied | Records above the user's clearance are left out silently |
+| `unexpected token at position <n>: …` | The query has a mistake at this place |
+| `query exceeds maximum length of 4096 bytes`, `query exceeds maximum token count of 256` | Make the query shorter |
 
-## Related API endpoints
+## API
 
 - `GET /api/v4/search/{index}/?query=&offset=&rows=&sort=`: search one index, or `all` (auth: any signed-in user; `rows` default 25, capped at 500; `q` is an alias of `query`; `sort` is not available on `all`).
 - `GET /api/v4/search/fields/`: field list per index (auth: any signed-in user).

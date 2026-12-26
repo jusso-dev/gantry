@@ -1369,7 +1369,7 @@ export function PoliciesPage() {
               className="g-btn-primary"
             >
               {creating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {creating ? 'Creating…' : 'Create Policy'}
+              {creating ? 'Creating…' : 'Create policy'}
             </button>
           </>
         }
@@ -1377,7 +1377,7 @@ export function PoliciesPage() {
         <form id="create-policy-form" onSubmit={(e) => void handleCreatePolicy(e)} className="space-y-4">
           <div>
             <label htmlFor="new-policy-name" className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-              Policy Name
+              Name
             </label>
             <input
               id="new-policy-name"
@@ -1389,13 +1389,13 @@ export function PoliciesPage() {
               className="g-input"
             />
             <p className="text-[11px] text-[var(--color-muted)] mt-1">
-              Lowercase identifier used in <code className="font-mono">?policy=&lt;name&gt;</code> API and ICAP URLs.
+              Lowercase letters, digits, and hyphens. Programs use it to choose the policy.
             </p>
           </div>
 
           <div>
             <label htmlFor="new-policy-clone" className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-              Clone Baseline From
+              Start with the settings of
             </label>
             <select
               id="new-policy-clone"

@@ -333,7 +333,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 ### `--max-file-mib` / `GANTRY_MAX_FILE_MIB`
 
 - Covers uploads, transfers, shares, drives, connectors, storage scans, and the ICAP gateway. The mail gateway takes messages of up to 25 MiB, and a bundle for a data diode has at most 32 MiB.
-- CDR policies in which nobody changed **Max Input Size** (100 MiB) follow it. In the others, that size still counts.
+- CDR policies in which nobody changed **Largest file** (100 MB) follow it. In the others, that size still counts.
 - Files are held in memory while they are checked. A video needs about twelve times its size for that, so 12 GB for one of 1 GB, and two at the same time need twice as much. It takes about 45 seconds for each GB on a fast computer.
 - Requests may take longer the larger this is: 120 seconds, and one more for every 4 MiB. A proxy in front of Gantry needs the same limits for the size and the time.
 - Some checks stop at 32 MiB of text in a document. If something is left unread, the file is held for review. Plain text, tables, and recordings of any size are read in full.
@@ -836,7 +836,7 @@ Source: `crates/gantry-core/src/sinks.rs` (`SinkManager::from_env`), created whe
 Sinks can be created two ways:
 
 - **Environment variables (this section).** Read once at start-up. Each creates an in-memory sink with a fixed ID. If a sink with that ID is already stored in the database, the environment version is not registered.
-- **Console or API.** **Status** (`/status`) → **Add sink**, or `POST /api/v4/system/sinks`. Stored in the `siem_sinks` table (encrypted when a master key is active).
+- **Console or API.** **Status** → **Connections** (`/status?tab=connections`) → **Add destination**, or `POST /api/v4/system/sinks`. Stored in the `siem_sinks` table (encrypted when a master key is active).
 
 Environment sink IDs: `env-cef-syslog`, `env-splunk-hec`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-mde-indicators`.
 
@@ -914,7 +914,7 @@ Pushes SHA-256 indicators to Defender for files that meet the minimum score. Onl
 | `GANTRY_MDE_INDICATOR_EXPIRATION_DAYS` | Unsigned integer | `90` | Indicator lifetime. |
 | `GANTRY_MDE_INDICATOR_MIN_SCORE` | Signed integer | `GANTRY_SIEM_MIN_SCORE` if set, else `500` | Minimum score to push. |
 
-Delivery limits for all sinks (fixed): 256-event queue per sink, 2 retries, 15-second HTTP timeout. Events that could not be delivered are kept, also across a restart, and sent again every 30 seconds, less often (up to every 15 minutes) to a receiver that stays down. Each sink keeps its newest 5,000. **Status** shows how many are waiting, and `GET /api/v4/system/sinks/{id}/dlq` lists them.
+Delivery limits for all sinks (fixed): 256-event queue per sink, 2 retries, 15-second HTTP timeout. Events that could not be delivered are kept, also across a restart, and sent again every 30 seconds, less often (up to every 15 minutes) to a receiver that stays down. Each sink keeps its newest 5,000. **Status** → **Connections** shows how many are waiting, and `GET /api/v4/system/sinks/{id}/dlq` lists them.
 
 ---
 
@@ -924,9 +924,9 @@ Some settings stored in the database do not hold a secret. They hold the **name*
 
 | Setting | Field | Allowed variable names | Where configured | Read when |
 | :--- | :--- | :--- | :--- | :--- |
-| OIDC/SSO provider client secret | `client_secret_env` | `GANTRY_OIDC_` followed by at least one of `A-Z 0-9 _`; at most 128 characters | **Transfers** → **Folders & identity**, or `PUT /api/v4/auth/sso/providers/{id}` | Each OIDC callback. Missing or empty: no `client_secret` is sent. |
-| MFT connector secret (SFTP, SMB, S3, SharePoint) | `mft_config.secret_env` | `GANTRY_MFT_` followed by at least one of `A-Z 0-9 _`; at most 128 characters | **Transfers** → **Folders & identity**, or `PUT /api/v4/transfer/connectors/{id}` | Each connector run. Missing: run fails with `Required MFT secret environment variable '<name>' is not set`. |
-| MDE indicator sink (API-created) | `client_secret_env` | `GANTRY_MDE_` followed by at least one of `A-Z 0-9 _`; at most 64 characters. Default `GANTRY_MDE_CLIENT_SECRET` | **Status** → **Add sink**, or `POST /api/v4/system/sinks` | Each push. When a sink reads its secret from the environment, its `token_url` must be `https://`. |
+| OIDC/SSO provider client secret | `client_secret_env` | `GANTRY_OIDC_` followed by at least one of `A-Z 0-9 _`; at most 128 characters | **Users** → **Single sign-on**, or `PUT /api/v4/auth/sso/providers/{id}` | Each OIDC callback. Missing or empty: no `client_secret` is sent. |
+| MFT connector secret (SFTP, SMB, S3, SharePoint) | `mft_config.secret_env` | `GANTRY_MFT_` followed by at least one of `A-Z 0-9 _`; at most 128 characters | `PUT /api/v4/transfer/connectors/{id}` | Each connector run. Missing: run fails with `Required MFT secret environment variable '<name>' is not set`. |
+| MDE indicator sink (API-created) | `client_secret_env` | `GANTRY_MDE_` followed by at least one of `A-Z 0-9 _`; at most 64 characters. Default `GANTRY_MDE_CLIENT_SECRET` | **Status** → **Connections** → **Add destination**, or `POST /api/v4/system/sinks` | Each push. When a sink reads its secret from the environment, its `token_url` must be `https://`. |
 
 The prefixes stop a stored setting from reading unrelated secrets such as `GANTRY_ADMIN_PASSWORD`.
 
@@ -1024,21 +1024,21 @@ These are changed at run time from the console or API, take effect without a res
 | :--- | :--- | :--- | :--- |
 | CDR policies | **Policies** (`/manage/policies`) | `/api/v4/cdr/policy`, `/api/v4/cdr/policy/{name}`, `.../reset` | Built-ins `default`, `strict`, `permissive`. Used by ICAP (`--icap-policy`), Gatekeeper profiles and transfers. |
 | Gatekeeper profiles | **Gatekeeper** (`/gatekeeper`) → **Profiles** | `/api/v4/gatekeeper/profile/{name}` | Built-ins `default`, `zero-trust`, `email-gateway`, `kiosk`. |
-| DLP policies | **Gatekeeper** → **DLP** | `/api/v4/dlp/policy/{name}` | |
-| SBOM and CVE gating | **Gatekeeper** → **SBOM & CVEs** | | Offline bundle from `GANTRY_OSV_BUNDLE_PATH` (§14). |
+| DLP policies | **Gatekeeper** → **Sensitive data** | `/api/v4/dlp/policy/{name}` | |
+| SBOM and CVE gating | **Gatekeeper** → **Vulnerabilities** | | Offline bundle from `GANTRY_OSV_BUNDLE_PATH` (§14). |
 | Threat feeds | **Gatekeeper** → **Threat feeds** | `POST /api/v4/feeds/import` | |
-| Directional transfer policies | **Transfers** (`/transfers`) → **Policies & submit** | `/api/v4/transfer/policy/{name}` | Used by `--smtp-policy`. |
+| Transfer policies | **Transfers** (`/transfers`) → **Policies** | `/api/v4/transfer/policy/{name}` | Used by `--smtp-policy`. |
 | Quarantine review | **Transfers** → **Quarantine** | `/api/v4/transfer/quarantine/...` | `--require-mfa` applies here. |
 | External shares | **Transfers** → **External shares** | `/api/v4/shares` | |
-| Connectors (watched folders, SFTP, SMB, S3, SharePoint) | **Transfers** → **Folders & identity** | `/api/v4/transfer/connectors/{id}` | Paths confined under `<data-dir>/transfers/`; secrets via `GANTRY_MFT_*` (§16). |
-| OIDC/SSO providers | **Transfers** → **Folders & identity** | `/api/v4/auth/sso/providers/{id}` | Secrets via `GANTRY_OIDC_*` (§16). Encrypted at rest when enabled. |
-| TOTP MFA (own account) | **Transfers** → **Folders & identity** | `/api/v4/auth/mfa/enroll`, `/verify`, `/disable` | Admin reset: `DELETE /api/v4/user/{username}/mfa`. |
+| Connectors (watched folders, SFTP, SMB, S3, Azure Blob, SharePoint) | **Transfers** → **Watched folders** (new ones on servers and in the cloud only through the API) | `/api/v4/transfer/connectors/{id}` | Paths confined under `<data-dir>/transfers/`; secrets via `GANTRY_MFT_*` (§16). |
+| OIDC/SSO providers | **Users** → **Single sign-on** (`/admin/users?tab=sign-on`) | `/api/v4/auth/sso/providers/{id}` | Secrets via `GANTRY_OIDC_*` (§16). Encrypted at rest when enabled. |
+| TOTP MFA (own account) | **Account** (`/account`) | `/api/v4/auth/mfa/enroll`, `/verify`, `/disable` | Admin reset: `DELETE /api/v4/user/{username}/mfa`. |
 | Services | **Services** (`/manage/services`) | `PUT /api/v4/service/{name}` | Fields: `enabled`, `timeout`, `accepts`, `rejects`, `disable_cache`, `default_result_classification`, `description`, `category`, `stage`, `config`, `submission_params`. Submitters may override only `SafelistBadlist.drop_safelisted` and `Extract.max_extracted`. |
 | Signatures, heuristics, workflows | **Signatures**, **Heuristics**, **Workflows** | `/api/v4/signature`, `/api/v4/heuristic`, `/api/v4/workflow` | |
 | Badlist and safelist | **Badlist**, **Safelist** | `/api/v4/badlist`, `/api/v4/safelist` | |
 | Users and roles | **Users** (`/admin/users`, admin only) | `/api/v4/user/{username}` | `--ism-password-policy` applies. |
 | User settings and API keys | **Account** (`/account`) | `/api/v4/user/settings/{username}`, `/api/v4/auth/apikey` | |
-| SIEM sinks | **Status** (`/status`) → **Add sink** | `/api/v4/system/sinks` | Encrypted at rest when enabled (§15). |
+| SIEM sinks | **Status** → **Connections** (`/status?tab=connections`) | `/api/v4/system/sinks` | Encrypted at rest when enabled (§15). |
 | Threat intelligence platforms (OpenCTI, MISP, TAXII 2.1) | **Gatekeeper** → **Threat feeds** | `/api/v4/intel/tip`, `/api/v4/intel/tip/{id}` | Encrypted at rest when enabled. |
 | Data diode channels | | `GET /api/v4/diode/channels` | |
 

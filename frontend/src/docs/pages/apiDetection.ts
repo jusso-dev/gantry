@@ -1267,7 +1267,7 @@ icap://<gantry-host>:1344/reqmod?policy=default`,
         id: 'smtp',
         heading: 'SMTP email gateway',
         paragraphs: [
-          'Set `GANTRY_SMTP_BIND` (for example `0.0.0.0:2525`) to start the gateway and `GANTRY_SMTP_UPSTREAM` (`host:port`) to name the smart host that receives clean or rebuilt mail. `GANTRY_SMTP_POLICY` names the directional policy (default `external-exchange`). The Gatekeeper profile is fixed at `email-gateway`.',
+          'Set `GANTRY_SMTP_BIND` (for example `0.0.0.0:2525`) to start the gateway and `GANTRY_SMTP_UPSTREAM` (`host:port`) to name the smart host that receives clean or rebuilt mail. `GANTRY_SMTP_POLICY` names the transfer policy (default `external-exchange`). The Gatekeeper profile is fixed at `email-gateway`.',
         ],
         bullets: [
           'The headers and text are first checked for protective markings, dirty words and caveats. A hit holds the whole message, and the reply is `550`.',
@@ -1404,7 +1404,7 @@ verdict           = band of the submission score`,
           'Children do not add to parents. If a child scores higher than the archive it came from, the submission takes the child’s score.',
           'Errors (timeouts, depth or file limits) never add or remove score; they appear in the error list.',
           'A user without clearance to see every result gets a `max_score` and verdict recalculated from what they can see, so two users can see different scores for one submission.',
-          'Changing safelists, signatures or services does not re-score existing results. Resubmit to get a new score.',
+          'Changing safelists, signatures or services does not re-score existing results. Scan the submission again to get a new score.',
         ],
       },
       {
@@ -2190,7 +2190,7 @@ verdict           = band of the submission score`,
             {
               cells: [
                 'Re-score after a tuning change',
-                'Resubmit. List changes already invalidate the cache; use `ignore_cache` for other changes.',
+                'Scan the submission again. List changes already invalidate the cache; use `ignore_cache` for other changes.',
                 'That submission.',
               ],
             },

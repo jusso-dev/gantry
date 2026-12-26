@@ -770,7 +770,7 @@ export function FileInspector({
               style={{ color: 'var(--verdict-critical)' }}
             >
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              CDR reconstruction failed
+              The file could not be cleaned
             </div>
             <p className="text-[var(--color-ink-2)] break-words">{cdrError}</p>
             <button
@@ -816,14 +816,14 @@ export function FileInspector({
                   }}
                 >
                   {cdrDisallowed
-                    ? 'Disallowed by CDR policy — file blocked'
+                    ? 'Blocked by the cleaning policy'
                     : cdrUnsupported
-                      ? 'Format not supported for structural CDR — not sanitized'
+                      ? 'Gantry cannot clean this kind of file'
                       : cdrReport.modified
-                        ? `Safe copy reconstructed — ${cdrReport.disarmed_items.length} active ${
-                            cdrReport.disarmed_items.length === 1 ? 'element' : 'elements'
-                          } neutralized`
-                        : 'Document structure verified clean — no active content detected'}
+                        ? `Cleaned: ${cdrReport.disarmed_items.length} ${
+                            cdrReport.disarmed_items.length === 1 ? 'thing' : 'things'
+                          } taken out or changed`
+                        : 'Nothing had to be taken out'}
                 </div>
                 <p className="text-[var(--color-ink-2)] mt-0.5">
                   {cdrDisallowed

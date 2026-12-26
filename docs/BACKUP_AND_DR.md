@@ -183,7 +183,7 @@ Then put the keys into the new volume, use it for `/data` in `docker-compose.yml
 1. `gantry --data-dir "$DATA_DIR" --verify-audit-log` exits `0` (the hash chain of the audit log is unbroken).
 2. `gantry --healthcheck` exits `0` (Gantry answers, and its database and filestore are there).
 3. `gantry --sandbox-selftest` exits `0` (the worker sandbox works, on Linux).
-4. Log in as an administrator, open **Sanitize & transfer → Policies** and **System → Status**, and run a test file through **Clean file**.
+4. Log in as an administrator, open **Clean & transfer → Policies** and **System → Status**, and run a test file through **Clean file**.
 5. Compare the last entry of the audit log with your SIEM. What happened after the backup is only there.
 
 ---

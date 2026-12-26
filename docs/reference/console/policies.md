@@ -1,398 +1,169 @@
 # Policies (CDR policies)
 
-> Derived from `frontend/src/pages/PoliciesPage.tsx`, `frontend/src/api/client.ts` (`cdrApi`), `frontend/src/components/Modal.tsx`, `frontend/src/context/ToastContext.tsx`, `crates/gantry-server/src/routes/cdr.rs`, `crates/gantry-server/src/routes/mod.rs`, `crates/gantry-server/src/auth.rs`, `crates/gantry-models/src/cdr.rs` and `crates/gantry-store/src/datastore.rs`.
+> Route: `/manage/policies` (optional `?policy=<name>`) · Source: `frontend/src/pages/PoliciesPage.tsx`, `crates/gantry-server/src/routes/cdr.rs`, `crates/gantry-models/src/cdr.rs` · Access: any signed-in user can look; only administrators can change policies
 
 ![CDR policies page](../../assets/screenshots/07-cdr-policies.png)
 
 ## Purpose and access
 
-The Policies page lists, inspects and edits the named **Content Disarm and Reconstruction (CDR) policies**. Each policy holds:
+A CDR policy says what cleaning takes out of a file, what it leaves in, and what gets a file blocked. [Clean file](clean-file.md), the profiles of the [Gatekeeper](gatekeeper.md), the web gateway, and the API use these policies. The page is in the group **Clean & transfer**.
 
-- a per-element action (`Allow`, `Sanitise` or `Disallow`) for PDF, Office (OOXML), HTML/SVG and image files, text and labels, AI models, and video, sound and phone pictures;
-- archive (ZIP) recursion rules and limits;
-- engine resource limits.
+Others than administrators see all settings, but cannot change them. Every change is in the audit log.
 
-**Who uses these policies:** the **Clean file** page (`/clean`), the `?policy=<name>` parameter of the CDR API and ICAP, and Gatekeeper profiles (through their CDR policy name).
+Three policies come with Gantry:
 
-**Navigation:** sidebar group "Sanitize & transfer", item `Policies`, route `/manage/policies`. The router does not restrict this route, so any signed-in user can open the page.
+| Policy | What it is for |
+| --- | --- |
+| `default` | Takes out active content and hidden details, and keeps the pictures and the text |
+| `strict` | Blocks files with macros, scripts, or other active content instead of cleaning them |
+| `permissive` | Keeps links, pictures, and document details, and takes out macros and scripts |
 
-**Deep link:** `/manage/policies?policy=<name>` opens the page with that policy selected. Selecting a policy in the rail rewrites the `?policy=` query parameter (history `replace`, so no extra back-button entry).
+## Work with policies
 
-### Who can do what
+**Look at one.** Click its name. Hover over a name for its description. **Try it** opens [Clean file](clean-file.md) with the policy, as it is saved.
 
-The page reads `user.is_admin` from `AuthContext`. The backend enforces each call on its own.
+**Change one.** Choose an action for each rule, and click **Save policy**. Until then, it says **Not saved yet**. If you go to another policy without saving, Gantry asks first, but it does not if you leave the page. A change counts from the next file on.
 
-| Capability | UI gating | Backend extractor | Non-admin result if called directly |
+**Make one.** Click **New policy**, enter a **Name**, and choose under **Start with the settings of** which policy it starts as a copy of. Names have lower-case letters, digits, `-`, and `_`; anything else becomes `-`. Then change its rules.
+
+**Go back.** **Reset** gives a policy that came with Gantry its first settings again. **Delete** removes one of your own. Both ask first. A policy that a Gatekeeper profile still uses cannot be deleted; the message names the profiles.
+
+## What the actions mean
+
+| Action | API | What happens |
+| --- | --- | --- |
+| **Allow** | `allow` | It stays in the file, and the report says so |
+| **Sanitise** | `sanitise` | It is taken out or made harmless, and the file is built again |
+| **Disallow** | `disallow` | The whole file is blocked |
+
+## Rules
+
+The last column has the settings that the policies come with: `default` / `strict` / `permissive`, with **a** for Allow, **s** for Sanitise, and **d** for Disallow.
+
+### PDF documents
+
+| Rule | Field | What it is about | d / s / p |
 | --- | --- | --- | --- |
-| List policies, view a policy | All users | `AuthUser` | Allowed |
-| Open `All codes` | All users | `AuthUser` | Allowed |
-| `New policy`, `Save policy`, `Reset`, `Delete`, editing any control | Buttons are shown only to administrators. For other users every control is rendered disabled. | `AdminUser` | 403 `Administrator privileges required` |
+| **JavaScript** | `pdf.javascript` | Code that runs when somebody opens or uses the PDF | s / d / s |
+| **Active actions** | `pdf.actions` | Things that a PDF does by itself, such as starting a program or sending a form | s / d / s |
+| **Forms** | `pdf.acroform` | Fields to fill in, including the XFA kind | s / s / s |
+| **Attached files** | `pdf.embedded_files` | Files inside the PDF | s / d / s |
+| **Links to the outside** | `pdf.external_links` | Links to web pages and to files on other computers | s / s / a |
+| **Links inside the document** | `pdf.internal_hyperlinks` | Links from one page to another | s / s / a |
+| **Pictures** | `pdf.embedded_images` | Pictures on the pages. Sanitise makes them anew. | a / s / a |
+| **Digital signatures** | `pdf.digital_signatures` | A cleaned PDF is another file, so its signatures are no longer valid | s / s / a |
+| **Extreme values** | `pdf.value_outside_reasonable_limits` | Numbers and nesting far beyond what real documents have, meant to crash a reader | s / d / s |
+| **Document details** | `pdf.metadata` | Author, program, dates, and paths | s / s / a |
 
-With an API key, `AdminUser` also requires the `E` (extended) ACL. Otherwise the call returns 403 `API key lacks required 'E' (extended/admin) ACL`. The console uses the session cookie, so this only matters for direct API use.
+### Microsoft Office
 
-**Read-only notice:** non-administrators see `Only administrators can change policies.` under the header.
-
-**Separation of duties:** none. A single administrator can create, edit and delete policies. There is no approval step. Every save, reset and delete is written to the audit log with the actions `cdr.policy.save`, `cdr.policy.reset` and `cdr.policy.delete`.
-
-## Layout
-
-From top to bottom:
-
-1. **Page header**
-   - Title `CDR policies`.
-   - Buttons on the right: `All codes`, `Try it`, and `New policy` (administrators only).
-2. **Read-only notice** (non-administrators only).
-3. **Two-column workspace.** The columns stack on narrow screens.
-   - **Left rail:** one button per policy.
-   - **Right workspace:** shown once a policy is loaded.
-     1. **Active policy header card**, containing:
-        - the policy name;
-        - `Not saved yet` while the draft is edited;
-        - the description input;
-        - action buttons.
-     2. `PDF documents` (10 rules)
-     3. `Microsoft Office (OOXML)` (14 rules)
-     4. `HTML & SVG` (5 rules)
-     5. `Images (JPEG / PNG / GIF / BMP / WebP)` (3 rules)
-     6. `Text & Labels` (2 rules)
-     7. `AI Models` (3 rules)
-     8. `Video, Sound & Phone Pictures` (2 rules)
-     9. `Archives (ZIP)` (10 controls)
-     10. `Engine resource limits` (5 limits and a checkbox)
-4. **Modals** (opened on demand): `Create Custom CDR Policy` and `CDR Item ID Catalogue`.
-
-There are no tabs on this page.
-
-### Policy rail
-
-- Each entry shows the policy name. Its description is the tooltip.
-- The selected entry has a grey background.
-- **Order:** the server sorts built-ins first, then by name (`ORDER BY is_builtin DESC, name ASC`). The rail keeps that order. Newly created policies are appended to the end until the page reloads.
-- A policy counts as built-in if the server marks it `builtin`, or its name is `default`, `strict` or `permissive`. Built-in policies have a `Reset` button, custom ones a `Delete` button.
-
-## Controls
-
-### Page header
-
-| Control | Type | Who sees it | Action |
+| Rule | Field | What it is about | d / s / p |
 | --- | --- | --- | --- |
-| `All codes` | Button | All users | Opens the `CDR Item ID Catalogue` modal. The first open calls `GET /api/v4/cdr/catalogue/`; after that the result is cached for the page's lifetime, unless the last load failed. |
-| `Try it` | Link | All users | Opens `/clean?policy=<selected>`, the Clean file page with the selected policy. It uses the policy as it is saved, not unsaved edits. |
-| `New policy` | Button | Administrators | Opens `Create Custom CDR Policy`. The clone source is pre-set to the currently selected policy. |
+| **Macros** | `ooxml.macros` | VBA code, which can do anything that the user can | s / d / s |
+| **ActiveX controls** | `ooxml.activex` | Small programs inside the document | s / d / s |
+| **Embedded files** | `ooxml.embedded_files` | Other files inside the document | s / d / s |
+| **Outside links and templates** | `ooxml.external_links` | Links to web pages, and content or templates that are loaded from elsewhere | s / s / a |
+| **Links inside the document** | `ooxml.internal_hyperlinks` | Links to bookmarks, slides, and sheets | s / s / a |
+| **Data connections** | `ooxml.dde` | DDE, queries, and links to other workbooks. They can run commands. | s / d / s |
+| **Fields that load content** | `ooxml.field_codes` | Fields that fetch pictures, text, or data when the document opens | s / s / a |
+| **Pictures** | `ooxml.embedded_images` | Pictures in the document. Sanitise makes them anew. | a / s / a |
+| **Embedded fonts** | `ooxml.embedded_fonts` | Damaged fonts can attack the program that shows them | s / s / a |
+| **Comments** | `ooxml.review_comments` | What reviewers wrote, and who they are | s / s / a |
+| **Tracked changes** | `ooxml.tracked_changes` | Text that was deleted or changed, and by whom | s / s / a |
+| **Hidden sheets and data** | `ooxml.hidden_data` | Hidden sheets, slides, and data that nobody sees in the document | s / s / a |
+| **Digital signatures** | `ooxml.digital_signatures` | A cleaned document is another file, so its signatures are no longer valid | s / s / a |
+| **Document details** | `ooxml.metadata` | Author, company, dates, and versions | s / s / a |
 
-### Active policy header card
+### HTML and SVG
 
-| Control | Type | Default | Validation | Action / API |
-| --- | --- | --- | --- | --- |
-| Description | Text input | The policy's stored description | None in the UI; the backend stores any string | Edits the draft, and `Not saved yet` appears. Disabled for non-administrators. |
-| `Reset` | Button, built-in policies only, administrators only | — | Backend accepts only `default`, `strict`, `permissive` | `POST /api/v4/cdr/policy/{name}/reset/`. Overwrites the stored policy with the server's shipped preset. Asks first (**Reset this policy?**). Disabled while saving or resetting; shows a spinner while running. |
-| `Delete` | Danger button, custom policies only, administrators only | — | Backend rejects built-in names (400) and policies still used by a Gatekeeper profile (409) | `DELETE /api/v4/cdr/policy/{name}/`. Asks first (**Delete this policy?**). Disabled while saving or deleting. |
-| `Save policy` / `Saving…` | Primary button, administrators only | — | See [Backend validation and clamping](#backend-validation-and-clamping) | `PUT /api/v4/cdr/policy/{name}/` with the full draft. Enabled even when nothing has changed. Disabled only while a save is running. |
+| Rule | Field | What it is about | d / s / p |
+| --- | --- | --- | --- |
+| **Scripts** | `html_svg.scripts` | Code that runs when the page or picture is shown | s / d / s |
+| **Embedded pages and objects** | `html_svg.embedded_objects` | Frames and objects that load other content | s / d / s |
+| **Event handlers** | `html_svg.event_handlers` | Code that runs on a click, or as soon as the page loads | s / s / s |
+| **Outside addresses** | `html_svg.external_uris` | Links and content from elsewhere, and links that run code | s / s / s |
+| **XML entities** | `html_svg.xml_entities` | Definitions that can read files of the server, or grow until it runs out of memory | s / d / s |
 
-### Rule matrices (PDF, OOXML, HTML & SVG, Images, Text, AI models, Recordings)
+### Pictures
 
-Every rule row has:
+| Rule | Field | What it is about | d / s / p |
+| --- | --- | --- | --- |
+| **Picture details** | `images.metadata` | Where, when, and with which camera a picture was taken, and notes in it | s / s / a |
+| **Data after the end** | `images.trailing_data` | Anything that follows the picture in the file, a place to hide a second file | s / d / s |
+| **QR codes** | `images.qr_codes` | In pictures, PDFs, and Office documents. Sanitise paints over them. | a / s / a |
 
-- a label;
-- a description;
-- a three-way segmented control: **`Allow` | `Sanitise` | `Disallow`**.
+### Text and labels
 
-The control's accessible name is `<section title>: <rule label>`. Non-administrators see it disabled. If a stored value is missing, the control shows `Sanitise`.
+| Rule | Field | What it is about | d / s / p |
+| --- | --- | --- | --- |
+| **Hidden instructions for an AI** | `text.hidden_ai_instructions` | White, tiny, or invisible text that tells an AI what to do. Sanitise takes it out, and blocks the file if that is not possible. Other hidden text stays. | s / d / a |
+| **Security labels** | `text.security_labels` | Labels of Microsoft Purview and STANAG 4774. Allow keeps them, so that other systems still know how to handle the file. See [Security labels](../../SECURITY_LABELS.md). | a / a / a |
 
-What the three actions mean (from `PolicyAction` in `crates/gantry-models/src/cdr.rs`):
+### AI models
 
-| UI option | Stored value | Effect |
-| --- | --- | --- |
-| `Allow` | `allow` | The element passes through unchanged and is logged in `allowed_items` or `content_items`. |
-| `Sanitise` | `sanitise` | The element is stripped or neutralised and a clean file is rebuilt. |
-| `Disallow` | `disallow` | The whole file is rejected (logged in `issue_items`) and the outcome becomes `Disallowed`. |
+| Rule | Field | What it is about | d / s / p |
+| --- | --- | --- | --- |
+| **Models that can run code** | `model.pickles` | PyTorch models and other Python pickles. Sanitise makes safetensors of the weights, and blocks the file if that is not possible. | s / d / s |
+| **Manipulated chat templates** | `model.chat_templates` | Templates that run code, wait for certain words, or tell the model to work against its user | s / d / s |
+| **Notes in models** | `model.metadata` | Who made the model, from what, and how it was trained | a / s / a |
 
-The backend also accepts `sanitize` and `remove` (meaning sanitise), `pass_through` and `passthrough` (allow), and `disallow_archive` and `block` (disallow), but only in `archive.on_disallowed_member`. Rule fields must be exactly `allow`, `sanitise` or `disallow`; any other value fails JSON deserialisation.
+See [AI models](../../AI_MODELS.md).
 
-The "Server default" column gives the values in the shipped presets as seeded by the server (`CdrPolicy::preset_*`), as D / S / P = `default` / `strict` / `permissive`. a = Allow, s = Sanitise, d = Disallow.
+### Video, sound, and phone pictures
 
-#### `PDF documents`
+| Rule | Field | What it is about | d / s / p |
+| --- | --- | --- | --- |
+| **Notes on recordings** | `media.metadata` | Where and when something was recorded, with which device, by whom, and its title | s / s / s |
+| **Other tracks** | `media.other_tracks` | Subtitles, chapters, places, and time codes. Many players do not show them. | s / s / s |
 
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `JavaScript` | `pdf.javascript` | s / d / s |
-| `Active Actions` | `pdf.actions` | s / d / s |
-| `AcroForm / XFA` | `pdf.acroform` | s / s / s |
-| `Embedded Files` | `pdf.embedded_files` | s / d / s |
-| `External Links` | `pdf.external_links` | s / s / a |
-| `Internal Hyperlinks` | `pdf.internal_hyperlinks` | s / s / a |
-| `Embedded Images` | `pdf.embedded_images` | a / s / a |
-| `Digital Signatures` | `pdf.digital_signatures` | s / s / a |
-| `Out-of-Range Values` | `pdf.value_outside_reasonable_limits` | s / d / s |
-| `Metadata` | `pdf.metadata` | s / s / a |
+The picture and the sound stay as they are. See [Video, sound, and pictures of phones](../../RECORDINGS.md).
 
-#### `Microsoft Office (OOXML)`
+### Archives (ZIP)
 
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `VBA Macros` | `ooxml.macros` | s / d / s |
-| `ActiveX Controls` | `ooxml.activex` | s / d / s |
-| `Embedded OLE Files` | `ooxml.embedded_files` | s / d / s |
-| `External Links & Templates` | `ooxml.external_links` | s / s / a |
-| `Internal Hyperlinks` | `ooxml.internal_hyperlinks` | s / s / a |
-| `DDE & Data Connections` | `ooxml.dde` (saved as both `dde` and `dde_connections`) | s / d / s |
-| `Field Codes` | `ooxml.field_codes` | s / s / a |
-| `Embedded Images` | `ooxml.embedded_images` | a / s / a |
-| `Embedded Fonts` | `ooxml.embedded_fonts` | s / s / a |
-| `Review Comments` | `ooxml.review_comments` | s / s / a |
-| `Tracked Changes` | `ooxml.tracked_changes` | s / s / a |
-| `Hidden Data & Sheets` | `ooxml.hidden_data` | s / s / a |
-| `Digital Signatures` | `ooxml.digital_signatures` | s / s / a |
-| `Document Metadata` | `ooxml.metadata` | s / s / a |
+The values are the same in all three policies, unless the table says otherwise.
 
-#### `HTML & SVG`
+| Setting | Field | What it does | At first |
+| --- | --- | --- | --- |
+| **Clean files in archives** | `archive.recursive` | Every file in an archive is cleaned with this policy, and a new ZIP is made of them | On |
+| **Archives in archives** | `archive.max_depth` | How deep Gantry looks (1 to 16) | 3 |
+| **Most files in an archive** | `archive.max_files` | An archive with more is not cleaned (1 to 5,000) | 64 |
+| **Largest size when unpacked (MB)** | `archive.max_uncompressed_bytes` | All files of an archive together (1 to 4,096) | 500 |
+| **Most archives inside** | `archive.max_nested_archives` | Counted at every depth (1 to 1,000) | 50 |
+| **Programs** | `archive.executables` | Programs, scripts, and installers in an archive | s / d / s |
+| **Unsafe paths** | `archive.unsafe_entry_paths` | Names that would write a file outside the folder that it is unpacked to | s / d / s |
+| **Files that are not allowed** | `archive.on_disallowed_member` | What happens to an archive with a file in it that is not allowed: **Take the file out** (`sanitise`), **Block the archive** (`disallow`), or **Leave the file as it is** (`allow`) | Take out, in `strict` block |
+| **List of files** | `archive.write_manifest` | The new archive has a `manifest.json` that says what happened to each file | On |
+| **Notes in place of files** | `archive.write_placeholders` | A text file takes the place of each file that was taken out, and says why | On |
 
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `Scripts` | `html_svg.scripts` | s / d / s |
-| `Embedded Objects / Iframes` | `html_svg.embedded_objects` | s / d / s |
-| `Inline Event Handlers` | `html_svg.event_handlers` | s / s / s |
-| `External / JS URIs` | `html_svg.external_uris` | s / s / s |
-| `XML Entities / DTD` | `html_svg.xml_entities` | s / d / s |
+### Limits
 
-#### `Images (JPEG / PNG / GIF / BMP / WebP)`
+| Setting | Field | What it does | At first |
+| --- | --- | --- | --- |
+| **Largest file (MB)** | `sys.max_input_bytes` | Larger files are not cleaned (1 to 2,048). The outcome is **Blocked by the policy**, with the code `SYS-TOOLARGE`. 100 stands for what [`--max-file-mib`](../CONFIGURATION.md) allows. | 100 |
+| **Largest part of a file (MB)** | `sys.max_stream_bytes` | Of one picture, page, or sheet, once unpacked (1 to 2,048) | 50 |
+| **Most objects in a file** | `sys.max_object_count` | Objects in a PDF, or elements in an Office file (10 to 5,000,000) | 100,000 |
+| **Largest growth when unpacked** | `sys.max_expansion_ratio` | How many times larger something may get. This stops zip bombs (1 to 10,000). | 100 |
+| **Most seconds for a file** | `sys.timeout_secs` | Cleaning that takes longer is stopped, and the file is blocked (1 to 600) | 30 |
 
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `EXIF / XMP / Text Metadata` | `images.metadata` (saved as both `images` and `image`) | s / s / a |
-| `Trailing Polyglot Data` | `images.trailing_data` | s / d / s |
-| `QR Codes` | `images.qr_codes` | a / s / a |
-
-#### `Text & Labels`
-
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `Hidden Instructions for an AI` | `text.hidden_ai_instructions` | s / d / a |
-| `Security Labels` | `text.security_labels` | a / a / a |
-
-`Sanitise` takes out white, tiny, or invisible text that tells an AI what to do, and messages spelled with invisible characters. Other hidden text stays. If the text cannot be taken out, the file is blocked.
-
-`Security Labels` are those of Microsoft Purview and STANAG 4774. `Allow` keeps them in Office files and PDFs, written again with nothing but the label, while the other properties go. See [Security labels](../../SECURITY_LABELS.md).
-
-#### `AI Models`
-
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `Models That Can Run Code` | `model.pickles` | s / d / s |
-| `Manipulated Chat Templates` | `model.chat_templates` | s / d / s |
-| `Notes in Models` | `model.metadata` | a / s / a |
-
-`Sanitise` converts models that can run code to safetensors, and blocks those that cannot be converted. It takes bad templates out of GGUF models, and notes on who made a model out of all kinds. See [AI models](../../AI_MODELS.md).
-
-#### `Video, Sound & Phone Pictures`
-
-| Label | Key | Server default D / S / P |
-| --- | --- | --- |
-| `Notes on Recordings` | `media.metadata` | s / s / s |
-| `Other Tracks` | `media.other_tracks` | s / s / s |
-
-The files are written again with nothing but their pictures and sound, which stay as they are. See [Video, sound, and pictures of phones](../../RECORDINGS.md).
-
-### `Archives (ZIP)`
-
-The header reads `10 controls`. Each control has a risk badge (`High`, `Medium` or `Low`), which is informational only and hard-coded in the page.
-
-| Control | Type | UI range / options | Server default D / S / P | Backend clamp | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `Recursive CDR` (High) | Toggle showing `Enabled` / `Disabled` | on / off | on / on / on | — | Saved as both `recursive` and `recursive_cdr`. "Unpack archive members, apply this CDR policy recursively to every supported file, and rebuild a clean ZIP." |
-| `Max Depth` (Medium) | Number | 1–16 | 3 / 3 / 3 | 1–16 | "Maximum nested archive depth before halting recursion (zip-bomb guard)." |
-| `Max Files` (Medium) | Number | 1–5000 | 64 / 64 / 64 | 1–5000 | "Maximum member count processed per archive submission." |
-| `Max Uncompressed (MB)` (High) | Number, in MiB (×1,048,576) | 1–4096 | 500 / 500 / 500 | 1 KiB – 4 GiB | Shown rounded to the nearest whole MB. "Cumulative decompressed byte ceiling across all archive entries." |
-| `Max Nested Archives` (Medium) | Number | 1–1000 | 50 / 50 / 50 | 1–1000 | "Total nested archive containers unpacked within a single top-level archive." |
-| `Executables Inside Archive` (High) | Allow / Sanitise / Disallow | three-way | s / d / s | — | Saved as both `executables` and `strip_executables`. Covers PE, ELF, Mach-O, script and installer binaries. |
-| `Unsafe Entry Paths / Zip Slip` (High) | Allow / Sanitise / Disallow | three-way | s / d / s | — | Covers directory traversal (`../`), absolute paths, drive prefixes and null-byte paths. |
-| `On Disallowed Member` (High) | Select | `Remove disallowed member` (`sanitise`), `Disallow entire archive` (`disallow`), `Pass through unchanged` (`allow`) | Remove / Disallow / Remove | Must parse as an action (see below) | "Action when a nested member violates policy: strip the offending member or block the entire archive." |
-| `Write manifest.json` (Low) | Toggle | on / off | on / on / on | — | Adds a `manifest.json` to the rebuilt archive, listing every rebuilt and failed member. |
-| `Write .txt Placeholders` (Low) | Toggle | on / off | on / on / on | — | Replaces removed or disallowed members with explanatory `.txt` notice files. |
-
-Allowed values for `on_disallowed_member`:
-
-- `sanitise`, `sanitize`, `remove`
-- `allow`, `pass_through`, `passthrough`
-- `disallow`, `disallow_archive`, `block`
-
-Anything else returns 400 `Invalid CDR policy action '<value>'; expected 'sanitise', 'allow', or 'disallow'`. The UI only ever sends `sanitise`, `disallow` or `allow`.
-
-### `Engine resource limits`
-
-The header reads `5 limits`.
-
-| Control | UI range | Server default (all three presets) | Backend clamp | Help text |
-| --- | --- | --- | --- | --- |
-| `Max Input Size (MB)` | 1–2048 MiB | 100 MiB | 1 KiB – 2 GiB | "Maximum raw file size accepted by the CDR engine." |
-| `Max Stream Size (MB)` | 1–2048 MiB | 50 MiB | 1 KiB – 2 GiB | "Decompressed byte limit for individual PDF/OOXML streams." |
-| `Max Objects` | 10–5,000,000 | 100,000 | 10 – 5,000,000 | "Maximum indirect PDF objects or XML nodes parsed per file." |
-| `Max Expansion Ratio` | 1–10,000 | 100 | 1.0 – 10,000; must be finite and ≥ 1.0, otherwise 400 `sys.max_expansion_ratio must be a finite number >= 1.0` | "Abort inflation if uncompressed-to-compressed ratio exceeds this threshold." |
-| `Wall-Clock Timeout (secs)` | 1–600 | 30 | 1–600 | "Hard wall-clock budget for completing reconstruction of a single file." |
-
-Every server preset uses the same `sys` limits (`SysPolicyLimits::default()`). A `Max Input Size` of 100 MiB stands for what [`--max-file-mib`](../CONFIGURATION.md) allows. A file larger than `Max Input Size` is not refused at upload. Instead the engine returns outcome `Disallowed` with item `9001 SYS-TOOLARGE`.
-
-Below the limits is the checkbox `Malware-scan ICAP traffic` (`sys.icap_malware_scan`), with the text "Turn off only if another product scans this traffic. Files are still disarmed. Transfers, email, and connectors are always scanned."
-
-### Number-field behaviour
+**Scan ICAP traffic for malware** (`sys.icap_malware_scan`) is on. Turn it off only if another product scans this traffic. Files are still cleaned, and transfers, email, and connectors are always scanned.
 
 A number that is out of range is corrected when you leave the field.
 
-### `Create Custom CDR Policy` modal
+## Codes in the reports
 
-It closes on `Cancel`, the `×` button (`Close modal`), a backdrop click or `Escape`. Once something was typed, a backdrop click does nothing, and `×` and `Escape` ask first (**Close without saving?**).
+Every kind of finding has a number and a code that never change, such as `#1001` and `PDF-JS`, so that you can use them in rules of your SIEM. **All codes** lists them, with a search field and a filter for the category.
 
-| Control | Type | Default | Validation | Notes |
-| --- | --- | --- | --- | --- |
-| `Policy Name` | Text, required, placeholder `e.g. finance-ingress` | empty | Browser `required`. On submit the name is trimmed and lower-cased, and every run of characters outside `a-z 0-9 _ -` is replaced with one `-`. If the result is empty: toast `Enter a valid policy name (letters, numbers, hyphens, underscores).` If it matches an existing name in the rail: toast `Policy "<name>" already exists.` | Help: "Lowercase identifier used in `?policy=<name>` API and ICAP URLs." The cleaned name is what gets saved, so `Finance Ingress!` becomes `finance-ingress-`. |
-| `Clone Baseline From` | Select listing every policy in the rail | The policy selected when the modal opened | — | The new policy copies the clone source's **current draft in the rail list**, that is, the last loaded or saved state, not unsaved edits. |
-| `Description` | Textarea, 2 rows, placeholder `e.g. Strictly blocks VBA macros and external templates for inbound vendor invoices.` | empty | — | If left blank, the description is set to `Custom CDR policy cloned from <source>.` |
-| `Cancel` | Button | — | — | Closes the modal and keeps what was typed. |
-| `Create Policy` / `Creating…` | Submit button | — | — | `PUT /api/v4/cdr/policy/{cleaned-name}/` with the cloned rules and `builtin: false`. |
-
-The backend accepts letters, digits, `-`, `_` and `.` (lower-cased). The UI turns `.` into `-`, so a dotted name can be created only through the API.
-
-### `CDR Item ID Catalogue` modal
-
-`All codes` opens it. It lists the numeric item IDs that XML and JSON CDR reports use. It is wider than the other modals (`max-w-4xl`).
-
-| Control | Type | Behaviour |
-| --- | --- | --- |
-| Search | Text, placeholder `Search by numeric ID (#2001), code, category, or description…` | Client-side filter, not case-sensitive. Matches the numeric ID (with or without `#`), code, category, risk level or description. |
-| Category | Select: `All Categories` plus every distinct category, sorted | Shown only once entries have loaded. Filters by exact category, for example `pdf.javascript`, `archive.unsafe_entry_paths` or `sys.limits`. |
-| Footer count | Text | `Showing <n> of <total> items` |
-| `Close` | Button | Closes the modal. Search and category stay set if you reopen it. |
-
-Table columns, in order:
-
-| Column | Shows |
+| Numbers | About |
 | --- | --- |
-| `ID` | Shown as `#<id>` |
-| `Code` | For example `PDF-JS` |
-| `Category` | Badge |
-| `Risk` | Badge: high, medium or low |
-| `Description` | Text |
+| 1001 to 1013 | PDF |
+| 2001 to 2017 | Office |
+| 3001 to 3005 | HTML and SVG |
+| 4001 to 4004 | Pictures |
+| 5001 to 5006 | Archives |
+| 6001 to 6013 | Email, CSV, RTF, OpenDocument, and watermarks |
+| 9001 to 9006 | Limits, and kinds of files that cannot be cleaned |
 
-The server catalogue holds 64 entries (`crates/gantry-models/src/cdr.rs`):
+## API
 
-| ID range | Area | Entries |
-| --- | --- | --- |
-| 1001–1013 | PDF | 13 |
-| 2001–2017 | OOXML / Office | 17 |
-| 3001–3005 | HTML / SVG | 5 |
-| 4001–4004 | Images | 4 |
-| 5001–5006 | Archives | 6 |
-| 6001–6013 | Email, CSV, RTF, OpenDocument and watermark | 13 |
-| 9001–9006 | System limits and unsupported type | 6 |
-
-## User flows
-
-### 1. Inspect a policy (any user)
-
-1. Open **Sanitize & transfer → Policies**. The rail shows `Loading policies…` with a spinner, then lists the policies.
-2. The selected policy is chosen in this order:
-   1. the `?policy=` query parameter;
-   2. otherwise `default`;
-   3. if that name is not in the list, the first policy.
-3. Click a policy in the rail. The workspace loads that policy. If you have unsaved edits, it asks before it discards them. The URL changes to `?policy=<name>`.
-4. Read each section. Non-administrators see all controls disabled.
-
-### 2. Tune a built-in policy (administrator)
-
-1. Select `default`, `strict` or `permissive`. The buttons are `Reset` and `Save policy`.
-2. Change any rule, toggle, select, number or the description. `Not saved yet` appears next to the policy name.
-3. Click `Save policy`. The button shows `Saving…`.
-4. **Success:** toast `Saved CDR policy "<name>"`. The server's response replaces the draft, so any clamped values now show the stored value, and `Not saved yet` goes away.
-5. **Failure:** red toast with the server message. The draft and `Not saved yet` stay. Common messages:
-   - 403 `Administrator privileges required` (session no longer admin)
-   - 400 `sys.max_expansion_ratio must be a finite number >= 1.0`
-   - 400 `Invalid CDR policy action '…'`
-   - a JSON deserialisation error
-   - if there is no server message, `Failed to save policy "<name>"`
-
-The change applies to subsequent CDR runs, ICAP requests and Gatekeeper evaluations that name this policy.
-
-### 3. Reset a built-in policy to shipped defaults (administrator)
-
-1. Select a built-in policy.
-2. Click `Reset`, then `Reset policy`.
-3. **Success:** toast `Reset "<name>" policy to built-in defaults`. The draft is replaced with the server preset.
-4. **Failure:** toast with the server message, or `Failed to reset policy "<name>"`.
-
-Reset discards unsaved edits as well as stored changes.
-
-### 4. Create a policy by cloning (administrator)
-
-1. Optionally select the policy you want as the baseline first.
-2. Click `New policy`.
-3. Enter `Policy Name`. Optionally change `Clone Baseline From` and enter a `Description`.
-4. Click `Create Policy`.
-5. **Validation failures (no request sent):**
-   - empty after cleaning: `Enter a valid policy name (letters, numbers, hyphens, underscores).`
-   - name already in the rail: `Policy "<name>" already exists.`
-6. **Success:**
-   - the modal closes and clears its name and description fields;
-   - toast `Created CDR policy "<name>"`;
-   - the new policy is appended to the rail, selected, and written into the URL.
-7. **Failure:** toast with the server message (for example 400 `CDR policy name must be non-empty and contain only alphanumeric, '-', '_', or '.' characters`) or `Failed to create policy "<name>"`. The modal stays open.
-8. Edit the new policy's rules and click `Save policy` (flow 2).
-
-### 5. Edit a custom policy (administrator)
-
-This is the same as flow 2, except the secondary button is `Delete` instead of `Reset`.
-
-### 6. Delete a custom policy (administrator)
-
-1. Select a custom policy.
-2. Click `Delete`, then `Delete policy`.
-3. **Success:** toast `Deleted custom policy "<name>"`. The policy leaves the rail and the first remaining policy is selected.
-4. **Failure:**
-   - 409 `Cannot delete CDR policy '<name>': still referenced by Gatekeeper profile(s): <list>`. Change those profiles' CDR policy on the Gatekeeper page first.
-   - 404 `CDR policy '<name>' not found`.
-   - 400 `Cannot delete built-in CDR policy '<name>'`. The UI hides `Delete` for built-ins, so this only occurs through the API.
-
-### 7. Look up a CDR item ID
-
-1. Click `All codes`. The modal shows `Loading CDR item ID catalogue…` the first time.
-2. Type an ID (`2001` or `#2001`), a code (`PDF-JS`), a category or words from the description, or pick a category.
-3. If nothing matches: `No catalogue items match your search.`
-4. If loading fails, the modal shows the error, or `Unable to load CDR item ID catalogue from server.` Closing and reopening the modal retries.
-
-### 8. Test a policy
-
-1. Click `Try it`.
-2. The Clean file page opens with the policy already selected in `Policy`. Run a file. See [Clean file](clean-file.md).
-
-## States and errors
-
-| State | What the user sees |
-| --- | --- |
-| Loading | The rail shows a spinner and `Loading policies…`. The workspace is empty until a draft is set. |
-| List request fails | `The policies could not be loaded: …` and **Try again**. Nothing can be edited until they are loaded. |
-| Non-administrator | `Only administrators can change policies.` `New policy`, `Save policy`, `Reset` and `Delete` are hidden. Every input, toggle, select and segmented button is disabled. |
-| Unsaved edits | `Not saved yet`. Switching to another policy asks first (**Discard your changes?**). Nothing warns before leaving the page. |
-| Toasts | They disappear after 4.5 seconds and can be dismissed. |
-
-### Backend validation and clamping
-
-`PUT /api/v4/cdr/policy/{name}` (`put_policy`, `merge_policy_input` in `cdr.rs`):
-
-- **Name:** trimmed and lower-cased. It must be non-empty and contain only ASCII letters and digits, `-`, `_` or `.`.
-- **Base:** the stored policy, or the built-in preset for that name, or the `default` preset. Any field missing from the request keeps its base value.
-- **`builtin` flag:** set by the server from the name (`default`, `strict`, `permissive`). The client's value is ignored.
-- **Clamping:** numeric values are silently clamped to the backend ranges in the tables above. Out-of-range values are clamped, not rejected (apart from `max_expansion_ratio` below 1, which is rejected).
-- **`schema_version`:** at least 1.
-- **Response:** the stored policy, plus the compatibility aliases `builtin`, `images`, `ooxml.dde`, `archive.recursive` and `archive.executables`.
-
-## Related API endpoints
-
-| Method and path | Auth | Used for |
-| --- | --- | --- |
-| `GET /api/v4/cdr/policy` | `AuthUser` | Rail list |
-| `PUT /api/v4/cdr/policy/{name}` | `AdminUser` | `Save policy`, `Create Policy` |
-| `DELETE /api/v4/cdr/policy/{name}` | `AdminUser` | `Delete` |
-| `POST /api/v4/cdr/policy/{name}/reset` | `AdminUser` | `Reset` |
-| `GET /api/v4/cdr/catalogue` | `AuthUser` | `All codes` |
-| `GET /api/v4/cdr/policy/{name}` | `AuthUser` | Not called by this page; available for direct use |
-
-The client sends these paths with a trailing `/`. The server strips trailing slashes before routing (`NormalizePath::trim_trailing_slash`).
+- `GET /api/v4/cdr/policy`, `/{name}`, `GET /api/v4/cdr/catalogue`: any signed-in user
+- `PUT`, `DELETE /api/v4/cdr/policy/{name}`, `POST /api/v4/cdr/policy/{name}/reset`: administrators. Fields that a request leaves out keep their value, and numbers that are out of range are corrected without a message.

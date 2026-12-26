@@ -305,7 +305,7 @@ export function WorkflowsPage() {
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="score:>=800 AND yara:ransom*"
+              placeholder="score:>=800 AND labels:ransomware"
               className="g-input font-mono"
             />
           </Field>

@@ -74,7 +74,7 @@ gantry --convert-model /models/net.pt   # writes /models/net.safetensors`,
         id: 'policy',
         heading: 'Decide what happens',
         paragraphs: [
-          'Under `AI Models` in `Policies`, choose whether models that can run code are converted, blocked, or let through, whether manipulated chat templates are taken out, and whether notes on who made a model stay. `strict` blocks the first two, and takes out the notes.',
+          'Under `AI models` in `Policies`, choose whether models that can run code are converted, blocked, or let through, whether manipulated chat templates are taken out, and whether notes on who made a model stay. `strict` blocks the first two, and takes out the notes.',
         ],
       },
     ],

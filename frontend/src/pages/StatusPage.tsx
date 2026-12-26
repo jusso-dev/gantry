@@ -338,7 +338,7 @@ export function StatusPage() {
     if (!isAdmin) return;
     const trimmedName = sinkName.trim();
     if (!trimmedName) {
-      toast.error('Sink name is required');
+      toast.error('Give it a name.');
       return;
     }
 
@@ -456,12 +456,12 @@ export function StatusPage() {
         ...payload,
         audit_events: sinkAuditEvents && sinkKind !== 'mde_indicators',
       });
-      toast.success(`Added SIEM sink "${trimmedName}"`);
+      toast.success(`Added ${trimmedName}`);
       setAddOpen(false);
       resetAddForm();
       await loadSinks();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to add SIEM sink');
+      toast.error(err instanceof Error ? err.message : 'It could not be added');
     } finally {
       setAddBusy(false);
     }
@@ -491,7 +491,7 @@ export function StatusPage() {
     setDeletingId(sink.id);
     try {
       await systemApi.deleteSink(sink.id);
-      toast.success(`Removed sink "${sink.name}"`);
+      toast.success(`Deleted ${sink.name}`);
       await loadSinks();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : `Failed to remove sink ${sink.name}`);
@@ -906,7 +906,7 @@ export function StatusPage() {
               <p id="sink-audit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
                 Sends every entry, whatever the minimum score, including sign-ins, changes to settings,
                 and transfer reviews. Account names and the addresses that people sign in from are sent.
-                File names are not. To change this later, delete the sink and add it again.
+                File names are not. To change this later, delete the destination and add it again.
               </p>
             </div>
           )}

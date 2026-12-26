@@ -1486,7 +1486,7 @@ function DirectionalTransferTab({
       await onTransferSubmitted();
 
       if (normalized.outcome === 'released') {
-        toast.success(`Transfer "${filename}" passed directional & Gatekeeper gates and was released.`);
+        toast.success(`${filename} is released`);
       } else if (normalized.outcome === 'quarantined') {
         toast.info(
           `Transfer "${filename}" placed in quarantine${normalized.quarantine_id ? ` (${normalized.quarantine_id})` : ''}.`
@@ -2764,7 +2764,8 @@ export function TransfersPage() {
     { id: 'send', label: 'Send a file' },
     { id: 'policies', label: 'Policies' },
     { id: 'shares', label: 'External shares' },
-    { id: 'folders', label: 'Watched folders' },
+    // The server answers these questions for administrators only.
+    ...(isAdmin ? [{ id: 'folders', label: 'Watched folders' }] : []),
   ];
   const activeTab = tabs.some((tab) => tab.id === wantedTab) ? wantedTab : 'quarantine';
 

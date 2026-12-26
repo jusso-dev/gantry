@@ -77,7 +77,7 @@ export function SubmissionsPage() {
     e.stopPropagation();
     try {
       const next = await submissionApi.resubmit(sid);
-      toast.success(`Resubmitted as ${next.sid}`);
+      toast.success('Scanning again');
       navigate(`/submission/${next.sid}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Resubmit failed');

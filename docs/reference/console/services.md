@@ -1,128 +1,74 @@
 # Services
 
-> Route: `/manage/services` · Source: `frontend/src/pages/ServicesPage.tsx` · Access: any signed-in user can view; only administrators can enable, disable or configure services
+> Route: `/manage/services` · Source: `frontend/src/pages/ServicesPage.tsx`, `crates/gantry-services/src` · Access: any signed-in user can look; only administrators can change services
 
-![Analysis services page](../../assets/screenshots/05-services.png)
+![Services page](../../assets/screenshots/05-services.png)
 
 ## Purpose and access
 
-The Services page lists every analysis service registered with the server, in the order in which a file goes through them, with how often each ran and failed. Administrators use it to switch services on or off and to edit a service's timeout, file-type filters and configuration JSON.
-
-| Who | What they can do |
-| --- | --- |
-| Any signed-in user | View the service list (`GET /api/v4/service/all/`). For non-administrators the server replaces every `config` value with `[REDACTED]`, drops hidden submission parameters and redacts sensitive ones (`crates/gantry-server/src/routes/service.rs:29-46`, `:116-129`). The page does not display `config` to non-administrators anyway. |
-| Administrator (`is_admin`) | Everything above, plus the enable/disable switch and the **Configure** dialog (`PUT /api/v4/service/{name}/`, handler requires `AdminUser`, `service.rs:200-206`). An API key also needs the `E` or `C` ACL for the update call. |
-
-The UI decides which controls to render from `user.is_admin` (`ServicesPage.tsx:24`). Non-administrators never see the switch or **Configure** button, so they cannot trigger a 403 from this page.
-
-The nav item is **Services** under **Detection**. The page heading is **Analysis services**.
-
-## Layout
-
-### Header
-
-- Heading: **Analysis services**
-- **Refresh** button (icon spins while loading).
-
-### Notice for non-administrators
-
-`Only administrators can change services.`
-
-### Table
-
-One table, with a row above the services of each stage, in this fixed order (`ServicesPage.tsx:11-20`). Stages with no services are not shown. A service with no stage is treated as `CORE`.
-
-| Stage | Heading in the table |
-| --- | --- |
-| `FILTER` | **First: known files** |
-| `EXTRACT` | **Then: what is inside** |
-| `CORE` | **Then: analysis** |
-| `SECONDARY` | **Then: deeper analysis and outside services** |
-| `POST` | **Last: results** |
-
-Within each stage services appear in the order returned by the server, which is alphabetical by name (`ORDER BY name ASC`, `crates/gantry-store/src/datastore.rs:2482`). There is no sort or filter control.
+The scanners and tools that look at a submission, in the order in which a file goes through them. See what each one does, how often it ran and failed, and turn it on or off. The page is **Detection → Services**.
 
 | Column | Content |
 | --- | --- |
-| **Name** | Service name. Below it, for a service that needs an antivirus engine or an outside service: **Does not answer**, or **Not set up**, which leads to [System status](status.md) with the settings that it needs. |
-| **What it does** | Service description. |
-| **Runs** | `stats.runs` (or `stats.total_runs`), locale-formatted; `0` when absent. Below it, `{n} failed` when there were errors. |
-| Settings (no visible heading) | Administrators: enable/disable switch and **Configure** button. Others: **Off** for a service that is disabled. |
+| **Name** | **Does not answer** below it means that the engine behind the service cannot be reached |
+| **What it does** | |
+| **Runs** | And how many **failed**, if there are any |
+| Settings | For administrators, a switch and **Configure**. Others see **Off** for a service that is off. |
 
-### Configure dialog (administrators only)
+A service that needs an engine or an account of yours says **Not set up** instead, which leads to [System status](status.md#health). There, **Not set up** has the settings that it needs.
 
-Opened by **Configure**. Title `Configure {service name}`. Contains the four fields below and footer buttons **Cancel** and **Save changes** (`Saving…` while the request is in flight). The dialog closes on **Cancel**, the close (X) button, the backdrop, or the Escape key, and discards edits. Once something was changed, a click on the backdrop does nothing, and X and Escape ask first (**Close without saving?**).
+## The services
 
-## Controls reference
+| When | Service | What it does |
+| --- | --- | --- |
+| **First: known files** | `SafelistBadlist` | Checks the hash of a file against the safelist and the badlist |
+| **Then: what is inside** | `Extract` | Opens archives, disk images, emails, and PDF attachments. What is inside goes through the same checks. |
+| **Then: analysis** | `BinaryInspector` | Looks inside Windows, Linux, and macOS programs for packing, strange sections, and suspicious calls |
+| | `Characterize` | Says what a file really is, and whether that fits its name |
+| | `ClamAV` | Scans files with your ClamAV server |
+| | `FrankenStrings` | Finds addresses, paths, and hidden commands in the text of a file |
+| | `HiddenTextAnalyzer` | Finds text that nobody sees, and instructions for an AI that reads the file |
+| | `IcapMultiAv` | Scans files with antivirus products that speak ICAP, such as Sophos, ESET, Symantec, Trellix, and Trend Micro |
+| | `MetaDefenderCore` | Scans files with your own OPSWAT MetaDefender Core |
+| | `MicrosoftDefender` | Scans files with Microsoft Defender on this server |
+| | `ModelInspector` | Says what an AI model is, and finds those that run code when they are opened, or that work against their users |
+| | `ProactiveDlp` | Finds keys and tokens, card and account numbers, government IDs, and personal data |
+| | `QrCodeReader` | Reads QR codes, and reports where they lead |
+| | `ScriptDocAnalyzer` | Finds macros, scripts, and other active content in documents, PDFs, shortcuts, web pages, and scripts |
+| | `VulnSbom` | Lists the software in a file, and its known vulnerabilities |
+| | `YaraScanner` | Checks files against the signatures on the [Signatures](signatures.md) page |
+| **Then: deeper analysis and outside services** | `CapeSandbox` | Runs files in your CAPEv2 sandbox, and reports what they did |
+| | `MetaDefender` | Looks up the hash of a file in OPSWAT MetaDefender Cloud |
+| | `MicrosoftDefenderCloud` | Looks up the hash of a file in Microsoft Defender for Endpoint |
+| | `VirusTotal` | Looks up the hash of a file in VirusTotal |
+| **Last: results** | `CdrSanitizer` | Makes a clean copy of documents, pictures, video, sound, emails, AI models, and archives |
 
-### Page controls
+External workers that you attach are in the same table. The [detection reference](../DETECTION_REFERENCE.md) has every service with its findings and scores.
 
-| Control | Type | Values / default | Validation and errors | Effect / API call |
-| --- | --- | --- | --- | --- |
-| **Refresh** | Button | — | Load failure shows an error toast with the server message, or `Failed to load services`. | `GET /api/v4/service/all/` and `GET /api/v4/av/health` |
-| Enable/disable switch (aria-label `Enable {name}` / `Disable {name}`) | Toggle (`role="switch"`) | Reflects `enabled` | Rendered only for administrators. On failure: error toast with the server message or `Failed to update {name}`. | `PUT /api/v4/service/{name}/` with `{ "enabled": true|false }`. Success toast `{name} enabled` / `{name} disabled`. Takes effect immediately with no confirmation. Disabling also drains that service's pending external-worker queue (`crates/gantry-core/src/registry.rs:703-711`). |
-| **Configure** | Button | — | Rendered only for administrators. | Opens the Configure dialog, pre-filled from the current service spec. |
+## Turn a service on or off
 
-### Configure dialog fields
+Use the switch at the end of its row. It counts at once, without a question. A service that is off never runs, also if somebody picks it on [Submit](submit.md).
 
-| Control | Type | Values / default | Validation and errors | Effect / API call |
-| --- | --- | --- | --- | --- |
-| **Timeout (seconds)** | Number input | Pre-filled with the service timeout, or `60` if unset. HTML `min=5`, `max=600`. | The min/max are HTML hints only: the dialog is not a `<form>`, so they are not enforced on save. An empty or `0` value is replaced with `60` as you type (`ServicesPage.tsx:277`). The server rejects `0` with `Service timeout must be greater than 0` and accepts any other positive integer. | Sent as `timeout`. |
-| **Accepts Regex** | Text input | Pre-filled with `accepts`, or `.*` if empty. | Server trims it and rejects an empty value: `Service 'accepts' regex cannot be empty`. The server does **not** check that the pattern compiles on this endpoint. An invalid pattern is saved, and at dispatch time the service is then skipped for every file (`crates/gantry-core/src/dispatcher.rs:1998-2004`). | Sent as `accepts`. Matched against the identified file type (for example `document/pdf`). `.*` or empty means all types. |
-| **Rejects Regex** | Text input | Pre-filled with `rejects`, or empty. | None. Blank clears it. An invalid pattern is saved and ignored at dispatch (`dispatcher.rs:2009-2014`). | Sent as `rejects`. File types matching it are skipped. |
-| **Service Config JSON** | Textarea (8 rows, monospace) | Pre-filled with the service `config` object, pretty-printed; `{}` when empty. | Client: must parse as JSON, otherwise error toast `Config must be valid JSON.` and nothing is sent. Server: the value must be a JSON object. Valid JSON that is not an object (for example `[]` or `5`) is rejected by request deserialisation; behaviour unclear from source: axum's default JSON rejection is plain text, so the toast probably reads `HTTP 422 Unprocessable Entity`. Each string value is checked for SSRF (`service.rs:60-114`): any value beginning `http://` or `https://`, and any value whose key contains `url`, `uri`, `endpoint`, `webhook`, `proxy`, or equals/ends with `host`, must pass the outbound URL validator. Error texts include `Service config '{key}' must use http:// or https:// scheme`, `Service config '{key}' contains forbidden host characters`, and the validator's messages such as `SIEM sink host '{host}' is blocked (cloud metadata / link-local address)`. | Sent as `config`. **Replaces** the whole config map (not a merge). |
-| **Cancel** | Button | — | — | Closes the dialog without saving. |
-| **Save changes** | Button | Disabled while saving | On failure: error toast with server message or `Failed to save service config`; the dialog stays open. | `PUT /api/v4/service/{name}/` with `{ timeout, accepts, rejects, config }`. Success toast `Updated {name} configuration`, dialog closes, list reloads. Each update writes a `service.update` audit entry. |
+## Change the settings of a service
 
-Fields accepted by the API but not editable in the UI: `disable_cache`, `default_result_classification`, `description`, `category`, `stage`, `submission_params` (`service.rs:174-198`).
+1. Click **Configure**.
+2. Change what you need:
 
-## User flows
+   | Field | What it does |
+   | --- | --- |
+   | **Timeout (seconds)** | How long the service may take for one file |
+   | **Kinds of files to look at (pattern)** | The file types that it gets, such as `document/.*`. `.*` is all. |
+   | **Kinds of files to leave out (pattern)** | File types that it does not get |
+   | **Settings (JSON)** | Settings of the service itself, such as `{ "addr": "clamav.internal:3310" }` for ClamAV. They replace all that were there. Addresses that Gantry must not connect to are refused. |
 
-### View services and their health
+3. Click **Save changes**.
 
-1. Open **Detection → Services**.
-2. Read the table. Each row shows what the service does, how often it ran, and how often it failed. **Does not answer** means that its engine cannot be reached.
-3. Select **Refresh** to reload the numbers.
-   - Failure: error toast with the server message.
+Check a pattern before you save it: one with a mistake is not refused. With a mistake in **Kinds of files to look at (pattern)**, the service gets no files at all.
 
-### Enable or disable a service (administrator)
+Each change is in the audit log, with the values before and after.
 
-1. Open **Detection → Services**.
-2. Find the service.
-3. Select the switch at the end of its row.
-   - Success: toast `{name} enabled` or `{name} disabled`, and the switch changes.
-   - Failure: toast with the server message, for example `Administrator privileges required` (if your admin status was removed after the page loaded) or `Service '{name}' not found`. The switch stays in its previous state.
+## API
 
-Enabling a service only makes it eligible; new submissions still pick services from **More options → Services** on the Submit page, which pre-selects every enabled service.
-
-### Edit a service's timeout, file-type filters and configuration (administrator)
-
-1. Select **Configure** on the service.
-2. Change **Timeout (seconds)** to the number of seconds the service may run per file.
-3. Change **Accepts Regex** to restrict which file types the service receives (for example `document/.*`). Leave `.*` for all.
-4. Optionally enter a **Rejects Regex** to exclude file types (for example `document/office/.*`). Clear it to remove the exclusion.
-5. Edit **Service Config JSON**. Keep it a JSON object, for example `{ "addr": "clamav.internal:3310" }` for the ClamAV service (the config keys of the built-in external connectors are ClamAV `addr`, MetaDefender `api_key` and VirusTotal `api_key`).
-6. Select **Save changes**.
-   - Success: toast `Updated {name} configuration`; dialog closes and the list reloads.
-   - Failure (invalid JSON): toast `Config must be valid JSON.`; nothing is sent.
-   - Failure (server validation): toast with the message, for example `Service 'accepts' regex cannot be empty` or `Service config 'url' must use http:// or https:// scheme`. The dialog stays open with your edits.
-7. To abandon edits, select **Cancel**, the X button, the backdrop, or press Escape.
-
-## States
-
-| State | What is shown |
-| --- | --- |
-| Loading | The **Refresh** icon spins. No skeleton; the table appears when data arrives. |
-| Empty | `No services.` (only after loading finishes with zero services). |
-| Error | Error toast with the server message or `Failed to load services`. The list keeps any previously loaded data. |
-| Permission denied | Non-administrators see `Only administrators can change services.`, and **Off** at a disabled service instead of controls. There is no 403 page; the list itself is readable by every signed-in user. |
-
-Toasts dismiss automatically after 4.5 seconds; at most five are visible.
-
-## Related API endpoints
-
-- `GET /api/v4/service/all/` — list all services, sorted by name (auth: any signed-in user; `config` redacted unless effective admin).
-- `GET /api/v4/av/health` — whether the antivirus engines and outside services answer (auth: any signed-in user).
-- `GET /api/v4/service/{name}/` — one service (auth: any signed-in user; redacted unless admin). Not called by this page.
-- `PUT /api/v4/service/{name}/` — partial update: `enabled`, `timeout`, `accepts`, `rejects`, `disable_cache`, `default_result_classification`, `description`, `category`, `stage` (`FILTER|EXTRACT|CORE|SECONDARY|POST`), `config`, `submission_params` (auth: admin session, or admin API key with `E`/`C` ACL).
-- `GET /api/v4/service/constants/` — stages, categories (`Antivirus`, `Dynamic Analysis`, `External`, `Extraction`, `Filtering`, `Internet Connected`, `Networking`, `Static Analysis`) and suggested accepted formats (auth: any signed-in user). Not called by this page.
+- `GET /api/v4/service/all`: any signed-in user. Only administrators see `config`.
+- `PUT /api/v4/service/{name}`: administrators. It also takes `disable_cache`, `default_result_classification`, `description`, `category`, `stage`, and `submission_params`.
+- `GET /api/v4/av/health`: whether the engines answer

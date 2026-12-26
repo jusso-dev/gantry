@@ -2,423 +2,285 @@
 
 > **Gantry is open-source software** (Apache License 2.0). The full source is public at [github.com/yumaitau/gantry](https://github.com/yumaitau/gantry), and every feature in this guide is free to use. See [Open Source & Licensing](OPEN_SOURCE.md).
 >
-> **Need every option?** This guide covers everyday workflows. For every page, control and flow in detail, see the [Console Reference](reference/README.md#console-reference).
+> **Need every option?** This guide covers everyday work. For every page in detail, see the [Console Reference](reference/README.md#console-reference).
 
-Welcome to **Gantry**. This guide walks you step-by-step through every day-to-day workflow in the Gantry web console — whether you just need a safe copy of an untrusted attachment, are investigating a suspicious file, or need to move documents across security domains.
+This guide goes through everyday work in the Gantry console, step by step: getting a safe copy of a file, finding out whether a file is malicious, and moving files from one system to another.
 
 ---
 
 ## Which page should I use?
 
-If you are opening Gantry for the first time, start here. Pick what you are trying to do and go straight to that page in the left sidebar:
-
-| What I want to do | Sidebar section → Page | Route |
+| What I want to do | Where | Address |
 | --- | --- | --- |
-| "I just want a safe, cleaned copy of an untrusted file" | **Sanitize & transfer → Clean file** | `/clean` |
-| "I want to investigate whether a file, URL, hash, or snippet is malicious" | **Triage → Submit** & **Submissions** | `/submit`, `/submissions` |
-| "I want to screen a file through DLP + CDR + SBOM/CVE + Threat Intel in one pass" | **Sanitize & transfer → Gatekeeper** | `/gatekeeper` |
-| "I need to move a file across security domains, approve a quarantined transfer, or send/receive via an external dropbox" | **Sanitize & transfer → Transfers** | `/transfers` |
-| "I want to work through high-severity detections" | **Triage → Alerts** | `/alerts` |
-| "I want to look up a hash, IOC, domain, or past scan" | **Triage → Search** (or press `/` anywhere) | `/search` |
-| "I want a high-level view of recent activity and alerts" | **Triage → Overview** | `/` |
+| Get a safe copy of a file | **Clean & transfer → Clean file** | `/clean` |
+| Find out whether a file, address, hash, or piece of text is malicious | **Triage → Submit** | `/submit` |
+| Look at earlier results | **Triage → Submissions** | `/submissions` |
+| Send a file to another system, approve one, or exchange files with somebody outside | **Clean & transfer → Transfers** | `/transfers` |
+| Bring files from a USB drive | **Clean & transfer → Drives** | `/drives` |
+| Look for sensitive data or known vulnerabilities in a file | **Clean & transfer → Gatekeeper** | `/gatekeeper` |
+| Work through what was found | **Triage → Alerts** | `/alerts` |
+| Look up a hash, a name, or an address | The field at the top of every page | `/search` |
+| See what happened lately | **Triage → Overview** | `/` |
 
-![Gantry Overview Dashboard](assets/screenshots/01-dashboard.png)
+![Gantry Overview](assets/screenshots/01-dashboard.png)
 
-> **Tip — Navigating the layout**
-> - The **left sidebar** groups pages into **Sanitize & transfer**, **Triage**, **Detection**, and **System**. You can click **Collapse** at the bottom of the sidebar for more screen space.
-> - **Not updating** at the bottom of the sidebar means that the connection for live updates is cut off. New results do not show up by themselves until it is back.
-> - Press `/` anywhere (when you are not typing in a form field) to jump directly into the top search bar.
+> **Finding your way**
+> - The list at the left has the pages in four groups: **Clean & transfer**, **Triage**, **Detection**, and **System**. **Collapse** at the bottom makes it narrow.
+> - Search, the documentation, the theme, and your account are at the top. On a small screen, they are in the list too.
+> - Press `/` to jump to the search field.
+> - **Not updating** at the bottom of the list means that new results do not show up by themselves until the connection is back.
 
 ---
 
-## Step 1: Signing In & Securing Your Account
+## Step 1: Signing in and securing your account
 
 ### 1.1 Signing in
 
-![Gantry Sign In Screen](assets/screenshots/00-login.png)
+![Gantry sign-in page](assets/screenshots/00-login.png)
 
-1. Open Gantry in your browser. If you are not signed in, you will land on the **Sign in** screen.
-2. Enter your **Username** and **Password**, then click **Sign in**.
-3. If two-factor authentication (TOTP MFA) is enabled on your account, an **Authenticator code** box appears:
-   - Open your authenticator app (e.g., 1Password, Authy, Google Authenticator, KeePassXC), type the current 6-digit code, and click **Verify and sign in**.
-   - **Lost your phone?** Click **Use recovery code**, enter one of the single-use `XXXX-XXXX-XXXX` recovery codes you saved during enrollment, and click **Verify and sign in**.
+1. Open Gantry in your browser, enter your **Username** and **Password**, and click **Sign in**. If your organisation uses single sign-on, click **Continue with …** instead.
+2. If you use two-factor authentication, enter the code from your authenticator app and click **Verify and sign in**. If you lost your phone, click **Use recovery code** and enter one of the codes that you kept.
+3. If somebody else gave you the password, Gantry asks you to choose a new one.
 
-> **Note:** On a brand-new install, the initial `admin` password comes from the `GANTRY_ADMIN_PASSWORD` environment variable. If that was not set on a local (loopback) install, Gantry generated a random password and saved it to `bootstrap-admin-password.txt` in the data directory. Change your password and enable MFA as soon as you sign in.
+> **New installation:** the first account is `admin`. Its password is what `GANTRY_ADMIN_PASSWORD` had at the first start. If that was not set, Gantry made one, and wrote it to `bootstrap-admin-password.txt` in its data directory.
 
-### 1.2 Enabling Two-Factor Authentication (TOTP 2FA)
+### 1.2 Two-factor authentication
 
-We strongly recommend turning on TOTP 2FA — especially if you approve quarantined transfers or handle sensitive files.
+Turn it on, most of all if you approve transfers.
 
-1. In the left sidebar, go to **Sanitize & transfer → Transfers** (`/transfers`).
-2. Click the **Folders & identity** tab at the top.
-3. In the **Two-factor authentication** panel, click **Set up**, enter your current password under **Confirm your current password**, and click **Generate secret**.
-4. Under **Add this to your app, and keep the recovery codes**:
-   - Add the **Base32 secret** (click **Copy**) or **Provisioning URI** (`otpauth://...`, click **Copy URI**) into your authenticator app.
-   - **Important:** Click **Copy all codes** and save the **8 single-use recovery codes** offline (in a password manager or printed in a locked safe). **They are shown only once.** If you lose your authenticator device and do not have a recovery code, an administrator will need to reset your MFA (**Users**, **Edit**, **Reset**).
-5. Under **2. Verify 6-digit authenticator code**, enter the 6-digit code now showing in your authenticator app and click **Verify & activate**.
-6. Your status changes to **On**, and Gantry shows how many recovery codes remain.
+1. Click your name at the top right, and then **Account**.
+2. Under **Two-factor authentication**, click **Set up**, enter your password, and click **Continue**.
+3. Add the key to your authenticator app.
+4. Click **Copy all** and keep the 8 recovery codes in a safe place. Each works once if you lose the app, and Gantry shows them only now.
+5. Enter the 6 digits that the app shows, and click **Turn on**.
 
-If you reload the page before verifying, the panel shows **Enter a code from the app to finish** and still lets you enter a code. To turn MFA off later, click **Disable MFA** and enter a current code (or a recovery code) and your current password.
+If you lose both the app and the codes, an administrator can reset it. If you use single sign-on, your identity provider asks for the second factor, and there is nothing to set up here.
 
-### 1.3 Account Settings, Theme, Password & API Keys
+### 1.3 Password, theme, and API keys
 
-Go to **System → Account** (`/account`), or click your name in the top-right corner and choose **Account & API keys**.
+All of these are on **Account** too.
 
-- **Profile**: Check your username, name, clearance, role (for example `Analyst`, `Approver`, or `Administrator`), and whether two-factor authentication is on.
-- **Switching light / dark theme**:
-  - Click **Dark** or **Light** in the **Theme** panel, **or**
-  - Click the **sun / moon icon** in the top-right bar from any page in Gantry.
-- **Changing your password**:
-  1. In the **Change password** panel, enter your **Current password**, your **New password** (minimum 8 characters), and the **New password again**.
-  2. Click **Update password**, then **Change password**. You stay signed in on this browser, but Gantry signs out your other sessions and revokes **all** your API keys (it also revokes external shares you created and disables workflows you created). Create new API keys if you need them.
-- **Creating an API key** (for CLI tools, CI/CD pipelines, or MCP clients):
-  1. In the **API keys** panel, enter a descriptive **Name** (for example `ci_scanner` or `mcp_agent_key`).
-  2. Under **What the key may do**, tick what the key needs (**Read** is ticked at first). Use a name that is not already in the table: a name in use is refused, so revoke the old key first if you want to reuse it.
-     - **Read** (`R`): view submissions, alerts, reports
-     - **Write** (`W`): submit files, clean files, update alerts
-     - **Full access** (`E`): everything that you can do, including administration. Only administrators can create such keys.
-  3. Click **Generate key**.
-  4. In the **API Key Created — Copy Now** dialog, click **Copy** and store the key securely — **it is only displayed once**.
-  5. Use the key in API requests with either `X-User` + `X-Apikey` headers or `Authorization: Bearer <key>`.
-  6. To retire an old key, click **Revoke** next to it in the API keys table and confirm.
+- **Change password** signs you out on your other devices, deletes all of your API keys, stops your share links, and turns off workflows that you made.
+- **Theme** switches between dark and light. So does the sun or moon at the top.
+- **API keys** are for scripts and other programs:
+  1. Enter a **Name**, and tick **What the key may do**. **Read** is enough to look things up. **Write** can also submit files and change alerts. **Full access** is for administration, and only administrators see it.
+  2. Click **Make a key**, copy it, and click **Done**. It is shown only once.
+  3. Programs send it as `Authorization: Bearer <key>`.
+  4. **Revoke** stops a key at once.
 
 ---
 
-## Step 2: Cleaning an Untrusted File (CDR)
+## Step 2: Getting a safe copy of a file
 
-**When to use this:** You received a PDF, Office document, image, HTML/SVG file, or ZIP archive from outside and simply want a safe, working copy to open — without waiting for a full malware investigation.
+Somebody sent you a file, and you want to open it without a risk. Cleaning (CDR, content disarm and reconstruction) does not guess whether a file is good or bad. It takes the file apart, leaves out macros, scripts, and hidden data, and builds a new one from the rest.
 
-**How it works:** **CDR (Content Disarm & Reconstruction)** does not try to guess whether a file is "good" or "bad." Instead, it takes the file apart, strips out active or risky elements (macros, embedded JavaScript, external links, hidden objects, dangerous metadata), and rebuilds a brand-new, clean file from scratch.
+![Gantry Clean file page](assets/screenshots/03-cdr-disarm.png)
 
-![Gantry Clean File (CDR) Page](assets/screenshots/03-cdr-disarm.png)
-
-### Step-by-step
-
-1. Open **Sanitize & transfer → Clean file** (`/clean`).
-2. Drag and drop your file onto the drop zone, or click it to choose one.
-   - **Supported formats:** PDF, Office documents (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`, `.dotm`, `.xltm`, `.ppsm`), HTML (`.html`, `.htm`), SVG, images (`.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.webp`, `.heic`, `.avif`), video and sound (`.mp4`, `.mov`, `.m4a`, `.3gp`, `.mp3`, `.wav`), and ZIP archives (`.zip`).
-3. Select a **Policy**:
-   - `default` — Balanced protection for everyday business files (strips macros, scripts, and active content while keeping normal layout and text).
-   - `strict` — Maximum lockdown for high-risk or high-security environments (removes links, metadata, comments, and blocks risky structures).
-   - `permissive` — Lighter touch when you need to preserve more document features while still disarming obvious executable payloads.
-   - *(Optional)* Click **Policies** in the header to see exactly what each policy removes, allows, or blocks.
+1. Open **Clean & transfer → Clean file**.
+2. Drop the file on the page, or click to choose one. Gantry cleans PDFs, Office and OpenDocument files, web pages, pictures, video and sound, emails, archives, AI models, and more.
+3. Choose a **Policy**:
+   - `default` takes out active content and hidden details, and keeps the pictures and the text.
+   - `strict` blocks files with macros, scripts, or other active content instead of cleaning them.
+   - `permissive` keeps links, pictures, and document details, and takes out macros and scripts.
 4. If the file is locked, enter its **File password (optional)**.
 5. Click **Clean file**.
 
-### Understanding the 4 outcomes
-
-Once finished, Gantry displays one of four outcomes at the top of the report:
-
-| Outcome | What it means | Can I download a clean file? |
+| Result | What it means | What to do |
 | --- | --- | --- |
-| **Cleaned** | Active or risky elements were found, removed, and the file was rebuilt safely. | **Yes** — click **Download clean file**. |
-| **Nothing to take out** | The file has nothing that the policy removes. | **Yes** — click **Download clean file**. |
-| **Blocked by the policy** | The file violated a hard rule in the selected policy (for example a blocked format or forbidden embedded object). | **No** — blocked by policy; no output is emitted. |
-| **Gantry cannot clean this kind of file** | Gantry cannot structurally rebuild this file type (for example a compiled `.exe` binary). | **No** — use **Submit** (`/submit`) to analyze it instead. |
+| **Cleaned** | Something was taken out | **Download clean file** |
+| **Nothing to take out** | The file has nothing that the policy removes | **Download clean file** |
+| **Blocked by the policy** | The file has something that the policy does not allow, or it is locked | Read **Why it is blocked**. Enter the password, or choose another policy. |
+| **Gantry cannot clean this kind of file** | For example a program | [Submit](#step-3-finding-out-whether-a-file-is-malicious) it to have it analysed |
 
-### Reading the report & downloading your clean file
-
-- Click **Download clean file** to save the rebuilt copy. Compare **SHA-256 before** and **SHA-256 after**: when a file is rebuilt, the SHA-256 changes because you are getting a freshly built file.
-- Use the three tabs below to inspect what changed:
-  - **What changed**: Tables for **Taken out** (macros, scripts, external references), **Left in, because the policy allows it**, **Repaired**, and **Why it is blocked**. Each is only there if it has something to list.
-  - **XML report**: Full structured XML audit report (with **Copy XML** and **Download**).
-  - **JSON report**: Full machine-readable JSON report (with **Copy JSON** and **Download**).
-
-### Working with recursive ZIP archives
-
-When you upload a `.zip` file, Gantry unpacks it recursively (including nested ZIPs), runs CDR on every file inside, normalizes any unsafe paths (such as `../` path traversal attempts), and repacks a clean ZIP. The **What changed** tab adds two archive-specific panels:
-
-- **Archive manifest**: Splits entries into **Rebuilt entries** (flagging any **Path normalised** renames) and **Failed or disallowed entries** (explaining why a member was blocked and whether a placeholder text note was written in its place).
-- **Files in the archive**: A table with the name, type, result, original → clean size, and number of findings of each file.
+**What changed** lists what was **Taken out**, what the policy left in, and what was **Repaired**. For an archive, it has the result of every file in it. The XML and JSON reports are for other programs.
 
 ---
 
-## Step 3: Submitting & Investigating a Suspicious File
+## Step 3: Finding out whether a file is malicious
 
-**When to use this:** You suspect a file, link, hash, or script might be malicious and want deep multi-engine analysis (YARA, PE/ELF/Office inspection, archive extraction, heuristics, MITRE ATT&CK mapping, hex/strings inspection).
+### 3.1 Submit it
 
-### 3.1 Submitting a target (`/submit`)
+1. Open **Triage → Submit**.
+2. On the tab **File**, drop one or more files. Or paste an address, the SHA-256 of a file that Gantry has, or a script on the tab **URL, hash, or text**. Gantry does not open an address; it only looks at the address itself.
+3. Add a **Description (optional)**, such as a case number.
+4. Enter the **File password (optional)** if a PDF, ZIP, or 7z file is locked.
+5. Choose the **Classification**. With a high one, such as `TLP:RED`, nothing about the file is sent to outside services.
+6. Click **Start analysis**. The result opens, and fills in while the services work.
 
-1. Open **Triage → Submit** (`/submit`).
-2. Choose an input tab:
-   - **File upload**: Drag and drop one or more files (binaries, documents, archives, scripts) or click **Choose files**. You can queue a multi-file batch and remove any item with the trash icon.
-   - **URL, hash, or text**: Paste a URL (`https://...`), a 64-character SHA-256 hash, or a raw text/script snippet (such as suspicious PowerShell or JavaScript). Optionally give it a **Name** (e.g., `stage1.ps1`).
-3. Fill in the parameters:
-   - **Description (optional)**: Add a ticket ID, case number, or brief note so teammates know why this was scanned.
-   - **File password (optional)**: For an encrypted PDF, ZIP or 7z.
-   - **Classification**: Pick the handling level — `TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, or `TLP:RED` (or your organization's PSPF levels if configured). **Keep `TLP:RED` for strictly confidential artifacts** so external enrichment stays disabled.
-   - **Days to keep it**: How long Gantry retains the submission (`1–365`, default `30`).
-4. Open **More options** if you need them:
-   - **Archives in archives to open**: How many layers deep Gantry unpacks nested archives and embedded objects (`1–10`, default `5`; the server raises `0` to `1`).
-   - **Scan files on the safelist too**: Runs every service even on a file that is on the safelist.
-   - **Scan again, even if the result is known**: Forces a fresh scan instead of reusing cached results for the same SHA-256 (tick this after adding new YARA rules or threat feeds).
-   - **Raise an alert if it is malicious**: When ticked (the default), Gantry creates an alert in **Alerts** (`/alerts`) for this submission **whatever its score**. When unticked, an alert is still created if the score reaches the alert threshold (default `500`).
-   - **Services**: All enabled analysis services are pre-selected and grouped by category. Click **All**, **None**, or any category or service to choose which engines run.
-5. Click **Start analysis**. Gantry opens the live submission detail page (`/submission/:sid`) and streams results over WebSocket as each service finishes.
+**More options** has how deep archives are unpacked, whether files are scanned again although the result is known, which **Services** look at the file, and **Raise an alert even if nothing is found**. Without that, only a score from 500 on raises an alert.
 
-> **Finding past scans:** Go to **Triage → Submissions** (`/submissions`) to browse all historical scans, filter by name, hash or submitter or with the verdict buttons (`All`, `Malicious`, `Suspicious`, `Info`, `Safe`), or quickly **Resubmit** or **Delete** an entry. The filters are kept in the address, so you can send somebody a link to the same list. Only an administrator or the person who made a submission can delete it.
+For a quick look, drop files on **Quick scan** on the **Overview**.
 
-### 3.2 Reading the investigation results (`/submission/:sid`)
+### 3.2 Read the result
 
-![Gantry Submission Detail Page](assets/screenshots/02-submission-detail.png)
+![Gantry submission page](assets/screenshots/02-submission-detail.png)
 
-#### The 5-tier Verdict Score Scale
+The number at the top is the highest score of a file in the submission. The [detection reference](reference/DETECTION_REFERENCE.md) says how it adds up.
 
-A file's score is the sum of every heuristic that fired on it, and the submission's score is the highest file score (see the [Detection & Scoring Reference](reference/DETECTION_REFERENCE.md) for details):
-
-| Score range | Verdict badge | What it means |
+| Verdict | Score | What it means |
 | --- | --- | --- |
-| `< 0` | **Safe** | Known benign or matched on your **Safelist**. |
-| `0 – 99` | **Info** | Informational findings only; nothing malicious detected. |
-| `100 – 499` | **Suspicious** | Unusual traits, anomalies, or low-confidence signals worth a closer look. |
-| `500 – 999` | **Malicious** | Strong indicators of malicious intent (signature, YARA, or high-confidence heuristic hit). |
-| `>= 1000` | **Highly malicious** (`highly_malicious`) | Severe or multi-engine confirmed threat. The submission header shows **HIGHLY MALICIOUS**; some badges elsewhere label this tier **Critical**. |
+| **Safe** | below 0 | On your safelist |
+| **Info** | 0 to 99 | Nothing malicious was found |
+| **Suspicious** | 100 to 499 | Unusual. Take a closer look. |
+| **Malicious** | 500 to 999 | Strong signs of malware |
+| **Critical** | 1,000 or more | Known malware, or several strong signs |
 
-#### Navigating the submission workspace
+1. **Detection summary** has the techniques, heuristics, and indicators of all files. Click one to highlight the files that it comes from.
+2. **Files** has what was submitted and what was unpacked from it. Click a file to see it at the right.
+3. **Results** has a part for each service that found something, and names the others in one line.
+4. **Text** is what a person sees of the file, without sensitive data. **Hex** and **Strings** are for a closer look. **Errors** is only there if a service failed.
 
-1. **Header bar**: Shows the overall score block, classification badge, state, when and by whom it was submitted, SID (with copy button), and the buttons **Scan again**, **Export** and **Delete**.
-2. **Detection summary**: Lists all **MITRE ATT&CK** techniques, **Heuristics**, and **Indicators** discovered across the entire submission.
-   - **Pro tip:** Click any MITRE ATT&CK technique, heuristic, or indicator to **highlight the exact file(s) under Files** that produced it. Click **Clear highlight** to reset.
-3. **Files** (left pane): Displays the submitted file and every child file extracted from archives, macros, or droppers, along with each file's type, size, and individual score. Click any file in the tree to inspect it on the right.
-4. **File Inspector** (right pane):
-   - **Hashes**: Copy the `SHA-256`, `SHA-1`, `MD5`, or `ssdeep` hash.
-   - **Buttons** (top-right of the File Inspector):
-     - **Clean file**: Preview a CDR report and download a cleaned copy right from the investigation.
-     - **Download**: Get the file as a **ZIP with the password “infected”**, as a **CaRT, which cannot be run**, or **As it is** *(handle with extreme care on a sandboxed machine)*.
-     - **Add to badlist** / **Add to safelist**: *(Administrators only; other users do not see these buttons.)* Click either button, type a short reason, and save to add the file's hashes to Gantry's **Badlist** (always flag as malicious in future scans) or **Safelist** (mark as trusted/benign).
-   - **Five inspection tabs**:
-     - **Analysis Results**: Collapsible cards for each service (sorted highest score first), including any **Extracted Files** (click a filename to jump straight to it) and **Supplementary Artifacts** you can download.
-     - **Text**: Read what a person sees of the file, without sensitive data, and what an assistant would get.
-     - **Hex Viewer**: Inspect raw hexadecimal bytes and ASCII side-by-side in 2 KB chunks using **Previous 2 KB** and **Next 2 KB**.
-     - **Strings Viewer**: Search extracted ASCII and UTF-16 strings using **Filter extracted strings…** and adjust **Min length** to cut down noise.
-     - **Errors**: View any service timeouts or parser errors for the selected file.
+For the selected file:
+
+- **Clean file** shows what cleaning would take out, and has a clean copy.
+- **Download** has the file as a ZIP with the password `infected`, as CaRT, which cannot be run, or as it is. Open malware only on a computer that is made for it.
+- **Add to badlist** and **Add to safelist** are for administrators. From then on, every file with this hash is malicious, or safe.
+
+At the top, **Scan again** analyses the same files once more, and **Export** saves the results as JSON or STIX.
+
+### 3.3 Find it again
+
+**Triage → Submissions** has everything that was submitted. Type a name, a hash, or a submitter, or choose a verdict. The filters are in the address, so you can send somebody a link to the same list. **Delete** is there for administrators, and for your own submissions.
 
 ---
 
-## Step 4: Triaging Alerts
+## Step 4: Working through alerts
 
-**When to use this:** Submissions that reach the alert threshold (default score `500`), and any submission made with **Raise an alert if it is malicious** ticked (the default on **Submit**), generate alerts so your SOC or analyst team can review, prioritise, label, and close them systematically.
+A submission raises an alert if its score is 500 or more, or if somebody asked for one.
 
-![Gantry Alerts Triage Page](assets/screenshots/04-alerts-triage.png)
+![Gantry alerts page](assets/screenshots/04-alerts-triage.png)
 
-### Step-by-step
+1. Open **Triage → Alerts**. Narrow the list with the text field, the status, the priority, or the verdict.
+2. Click an alert, and then **Claim ownership**, so that others know that you are on it.
+3. Look at the file and the **Indicators**. **Open submission** has the whole analysis.
+4. Give **Your verdict**. It is an opinion next to those of others, and does not change the status.
+5. Set the **Status** (**To assess**, **Triaged**, **Malicious**, or **Not malicious**) and the **Priority**, and add **Labels** such as `PHISHING`.
 
-1. Open **Triage → Alerts** (`/alerts`).
-2. Narrow the queue with the filter bar:
-   - Type a name, hash, indicator, or label into the search box and press Enter.
-   - Use the dropdowns for status (**Any status**, `Assess`, `Triaged`, `Malicious`, `Non-malicious`), priority (**Any priority**, `Low`, `Medium`, `High`, `Critical`), and verdict (**Any verdict**, `Malicious`, `Suspicious`, `Info`, `Safe`). There is no verdict option for scores of `1000` or more (`highly_malicious`), and **Malicious** does not include them, so those alerts only appear under **Any verdict**.
-   - The filters are kept in the address, so you can send somebody a link to the same list.
-3. Click any row to open the alert in a drawer:
-   - Click **Submission** in the top-right of the drawer to open the full `/submission/:sid` analysis in one click.
-   - Click **Claim ownership** so teammates know you are working the alert.
-   - Set **Status** (for example move from `Assess` → `Triaged` → `Malicious` or `Non-malicious`) and adjust **Priority** as needed.
-   - Record **Your verdict** by clicking **Malicious** or **Not malicious** (displays running team vote counts). Votes are recorded alongside the alert; they do not change its score or score-based verdict.
-   - Add tracking tags under **Labels** (type a label like `PHISHING` or `RANSOMWARE` and click **Add**; click the `×` on any tag to remove it).
-   - Inspect **File**, **Indicators** (Attribution, YARA, AV/Signatures, MITRE ATT&CK, Heuristics, Behaviors, Domains, IP Addresses, URLs/URIs), and the **Event audit log** at the bottom.
+**Export STIX** saves the alert for threat intelligence platforms, and **History** says who changed what.
 
-### Batch actions
-
-Need to process a wave of related alerts at once?
-1. Tick the checkboxes on the left of each alert row (or the top header checkbox to select all visible rows).
-2. Use the batch bar that appears above the table to **Set status…**, **Set priority…**, **Add label…** + **Add**, or **Claim ownership** for all selected alerts in a single action. Click **Clear** to deselect.
+To change several at once, tick them, and use the bar that appears above the list.
 
 ---
 
-## Step 5: Using Gatekeeper, DLP & SBOM Checks
+## Step 5: Checking a file for sensitive data and vulnerabilities
 
-**When to use this:** You want to run a file through Gantry's full multi-gate policy engine — verifying true file type, checking threat score, scanning/redacting sensitive data (DLP), disarming active content (CDR), checking software dependencies for known CVEs (SBOM), and checking indicator reputation — all from one place.
+**Clean & transfer → Gatekeeper** has the checks that files go through before they may leave.
 
-Open **Sanitize & transfer → Gatekeeper** (`/gatekeeper`). It is organized into **4 tabs**:
+![Gantry Gatekeeper page](assets/screenshots/08-gatekeeper.png)
 
-![Gantry Gatekeeper Workbench](assets/screenshots/08-gatekeeper.png)
+### Would this file get through?
 
-### Tab 1: Profiles (all checks in one)
+On the tab **Profiles**, under **Try a file**, choose a **Profile** and a file, and click **Check file**. The answer is **Allowed**, **Cleaned**, **Held**, or **Blocked**, and the table below says what each check did. Nothing is sent anywhere.
 
-A **Gatekeeper profile** bundles all five checks for a specific channel (built-in profiles include `default`, `zero-trust`, `email-gateway`, and `kiosk`).
+| Profile | What it is for |
+| --- | --- |
+| `default` | Everyday files. Threats are blocked, and locked archives are held. |
+| `zero-trust` | Uploads from the web. Sensitive data is blacked out, and anything doubtful is blocked. |
+| `email-gateway` | Attachments of emails. Threats and locked archives are held, and sensitive data is blocked. |
+| `kiosk` | Files from USB sticks and other media. The strictest one. |
 
-1. Read the table of profiles at the top to see what each one does about a **Wrong file type**, a **Threat score**, **Sensitive data**, **Vulnerabilities**, and **Locked archives**, and what files are **Cleaned with**.
-2. Under **Try a file**, pick the **Profile** that you want to test.
-3. Choose **Upload file** (click **Select file**) or **Paste text** (you can click one of the safe built-in samples, `Clean CSV`, `Formula + PII CSV`, or `Spoofed .pdf`, to see how Gatekeeper reacts).
-4. Click **Check file**.
-5. Read the results:
-   - **Verdict banner**: Shows the final decision (`Allow`, `Sanitize`, `Quarantine`, or `Block`), the detected file type (with `not what its name says` if the extension does not match), the threat score, how much sensitive data and how many vulnerabilities were found, and any blocked reasons.
-   - If the file passed and was sanitized or redacted, click **Download clean output** (or **Download redacted output**).
-   - The table below shows exactly what each check did: **File type**, **Threat score**, **Sensitive data**, **Cleaning**, and **Vulnerabilities**.
+### Does this file have sensitive data?
 
-### Tab 2: Sensitive data (Data Loss Prevention & Redaction)
+1. On the tab **Sensitive data**, under **Look for sensitive data**, choose a **Policy**, and a file or a piece of text.
+2. Tick **Black out what is found** if you want a copy without it.
+3. Click **Scan**. The table says what was found and where, with most of each match hidden.
 
-Use the **Sensitive data** tab to catch and scrub secrets, payment card numbers, government IDs (such as Australian TFN, Medicare numbers, and US SSNs), and PII before sharing a document.
+Gantry looks for keys and tokens, card and bank numbers, government IDs, personal data, and patterns that an administrator added.
 
-1. Read the table of **DLP policies** at the top. It shows whether **Keys and passwords**, **Card and bank numbers**, **Government IDs**, and **Personal data** are set to `Allow`, `Detect`, `Redact`, or `Block`. Administrators can make a policy with **New policy** and change one with **Edit**.
-2. Under **Look for sensitive data**, pick the **Policy**, and choose **Paste text** (click **Load sample** to test with safe synthetic data) or **Upload file** (supports `.txt`, `.csv`, `.html`, `.docx`, `.xlsx`, `.pdf`).
-3. Tick **Black out what is found** if you want Gantry to automatically replace sensitive values with the policy's redaction marker (for example `[REDACTED]`).
-4. Click **Scan**.
-5. Read how much was found, whether the file is blocked, and the table of findings (real secrets are masked in the table so they are not exposed on screen).
-6. If there is a redacted copy, click **Show result** to check it inline or **Download** to save it.
+### Does this software have known vulnerabilities?
 
-### Tab 3: Vulnerabilities (Software Supply-Chain Inspection)
+On the tab **Vulnerabilities**, choose a lock file, an archive, or a Windows program, and click **Check file**. You get the packages in it, their known vulnerabilities, and the versions that fix them. **Download as CycloneDX** saves the list as a software bill of materials.
 
-Use the **Vulnerabilities** tab to inspect third-party software packages, archives, or Windows binaries for known security vulnerabilities — completely offline using Gantry's local OSV advisory database.
+### Is this address or hash known?
 
-1. Choose **Upload file** (drag & drop or click **Select file**) or **Paste manifest** (includes sample buttons for `package-lock.json`, `requirements.txt`, and `Cargo.lock`).
-   - **Supported inputs:** `Cargo.lock`, `package-lock.json`, `requirements.txt`, `pom.xml`, `go.mod`, `composer.lock`, and the lock files of Yarn, pnpm, Poetry, uv, Pipenv, Bundler, NuGet, and Gradle; archives (`.zip`, `.jar`, `.tar.gz`), and Windows PE binaries (`.exe`, `.dll`).
-2. Click **Check file**.
-3. Review the two tables:
-   - **Vulnerabilities**: Shows each advisory (CVE/GHSA), severity, package & ecosystem, **Installed** version vs **Fixed** version, and a plain summary.
-   - **Packages**: Filterable list of every extracted dependency with its version, ecosystem, Package URL (**PURL**), and source path.
-4. Click **Download as CycloneDX** to download a standard `sbom.cdx.json` manifest for compliance or procurement records.
-
-### Tab 4: Threat feeds (Indicator Lookup)
-
-1. The **MetaDefender Cloud** panel at the top is only there if optional cloud enrichment is configured. Without it, Gantry runs 100% locally with zero outbound calls.
-2. Under **Look up an indicator** (bottom-right panel):
-   - Select its **Kind**: `IP`, `Domain`, `URL`, or `Hash` (MD5, SHA-1, or SHA-256).
-   - Choose the **Classification** (`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, or `TLP:RED`).
-     > **Privacy guarantee:** For a marking such as **TLP:RED**, Gantry sends nothing to outside services. Only the local badlist is checked, and the answer is `Blocked Tlp` if it has no match.
-   - Paste the indicator into **Indicator** and click **Look up**.
-   - Review the verdict, how many sources know the indicator as malicious, and the threat categories.
-3. *(Administrators only)* **Import a threat feed** on the bottom-left loads offline MalwareBazaar, ThreatFox, YARA, OSV and STIX 2.1 bundles into Gantry's local datastore. Choose a **Format**, paste the feed under **Content** or click **Load from file**, then click **Import feed**; below, it says how many entries were imported and skipped.
+On the tab **Threat feeds**, under **Look up an indicator**, choose the **Kind** and the **Classification**, enter the indicator, and click **Look up**. With a high classification, only your own badlist is asked.
 
 ---
 
-## Step 6: Cross-Domain Transfers, Quarantine Approvals & External Dropboxes
+## Step 6: Sending and approving files
 
-**When to use this:** You need to move a file between security zones (for example from a corporate network into a restricted enclave, or out to an external partner), review a file held in quarantine, or set up a secure external link so someone without a Gantry account can upload or download a file.
+**Clean & transfer → Transfers** has five tabs: **Quarantine**, **Send a file**, **Policies**, **External shares**, and **Watched folders**.
 
-Open **Sanitize & transfer → Transfers** (`/transfers`). It has **4 tabs**: **Quarantine**, **Policies & submit**, **External shares**, and **Folders & identity**.
+![Gantry Transfers page](assets/screenshots/09-transfers.png)
 
-![Gantry Transfers & Quarantine Page](assets/screenshots/09-transfers.png)
+### 6.1 Send a file
 
-### 6.1 Sending a file (**Policies & submit** tab)
+1. Open the tab **Send a file**, and choose the file.
+2. Choose the **Transfer policy**. It fills in **From** and **To**. The tab **Policies** says what each one allows.
+3. Choose the **Gatekeeper profile** that checks the file.
+4. Set the **Marking of the file** and the **Marking where it goes**. They decide whether the file goes up or down.
+5. Say **Why the file is needed**. It is required.
+6. Tick **Urgent** if somebody should look at it soon. It is then always held for a reviewer.
+7. Click **Send file**.
 
-Gantry enforces **transfer policies** depending on where a file is coming from and where it is going:
-- `low_to_high` (**To higher**) — moving data into a higher-trust or higher-classification domain (typically sanitized via Deep CDR).
-- `high_to_low` (**To lower**) — moving data down to a lower-classification domain (strictly controlled; usually requires human approval and DLP clearance).
-- `lateral` (**Same level**) — moving between peer domains at the same level.
-- `external_ingress` (**From outside**) — bringing files in from external entities.
-- `external_egress` (**To outside**) — sending files out to external recipients.
+If the file is locked, its password goes under **More options**.
 
-**Step-by-step:**
+| Outcome | What it means |
+| --- | --- |
+| **Released** | It passed. **Download cleaned file** has the result if the file was changed. |
+| **Held for review** | Somebody else has to decide. **Open transfer** shows why. |
+| **Blocked** | It was refused. **Checks** says why. |
 
-1. Click the **Policies & submit** tab.
-2. Read the table of **Transfer policies** at the top (such as `one-way-low-to-high`, `bidirectional-controlled`, and `external-exchange`). It shows which way files may go under each, and what is asked for **Before release**.
-3. Under **Send a file**:
-   - Choose **Upload file** (click **Choose file**) or **Paste text**.
-   - Pick the **Transfer policy** that matches your transfer, and the **Gatekeeper profile**. If the policy has domains, they are filled in for you (it does not change the markings).
-   - Check **From**, **To**, **Marking of the file**, and **Marking where it goes**.
-   - *(Optional)* Fill in **Why the file is needed**, and tick **Urgent** if the transfer is time-sensitive.
-   - *(Optional)* Under **For programs**, click **UUID** next to **Idempotency key** if you want Gantry to guarantee this transfer cannot be accidentally duplicated on retry, or enter a **Callback URL** for automated downstream notifications.
-4. Click **Send file**.
-5. Read the outcome next to the form:
-   - **Released**: Passed every policy and Gatekeeper check. Click **Download cleaned file** if a cleaned file was produced.
-   - **Held for review**: Waits for a person (common for transfers to a lower marking, encrypted archives, or DLP matches). Click **Open transfer** to view it in the **Quarantine** tab.
-   - **Blocked**: Rejected outright by policy; read **Why it is held** and **Checks** to see why.
+### 6.2 Approve a file
 
-### 6.2 Reviewing & approving a quarantined item (**Quarantine** tab)
+> **You cannot approve your own file.** Somebody else with the role approver or administrator has to do it. That is so for administrators too, and for files that came through a share or folder of yours.
 
-> **Why can't I approve my own file? (Separation of Duties)**
->
-> Gantry strictly enforces **Separation of Duties (SoD)**: **the person who submitted a transfer can never approve, remediate, or reject their own release.**
->
-> A transfer that you submitted says `from you`. If you open it, Gantry says *"You sent this file, so somebody else has to approve it."*, and there are no approval buttons. Ask a **different** colleague who has the `approver` or `admin` role to review and release it. This guarantees two independent sets of eyes on every controlled cross-domain release.
+1. Open the tab **Quarantine**. The number says how many files wait.
+2. Click a transfer. Read who sent it, where it goes, for what, and **Why it is held**.
+3. Click **Look at the content** and read to the end. It shows the text as it would leave, with markings and sensitive data highlighted, and lists what the file hides.
+4. Enter the **Reason for your decision**.
+5. Choose **Approve and release**, **Mark remediated** (it was solved in another way), or **Reject**. In the last two cases, the file that is held is deleted.
 
-**Step-by-step (for an `approver` or `admin` reviewing someone else's transfer):**
+If the policy asks for more than one approval, the file is released when enough people have approved.
 
-1. Click the **Quarantine** tab (the tab counter shows how many transfers are currently **Pending review**).
-2. Use the status filter buttons (`All`, `Pending review`, `Released`, `Rejected`, `Remediated`, `Expired`) or type a name, submitter, or domain to find the transfer.
-3. Click the transfer in the list to see it on the right.
-4. Carefully inspect:
-   - **Submitter**, **Direction**, **Domains** (`source → target`), and **Marking** (`source → target`)
-   - **Policy**, **Gatekeeper profile**, **SHA-256**, **Purpose**, and **Kept until**
-   - **Why it is held**
-   - The text of the file as it would leave (**Look at the content**). Some policies ask for this before you approve.
-5. Type a clear **Reason for your decision** (required) documenting your verification, declassification authority, or reason for rejection.
-6. *(Optional, administrators only)* Tick **Urgent override** only when performing an emergency release outside normal approval windows — this flags the audit log for a security officer.
-7. Choose your decision:
-   - **Approve and release** — Authorises release. Once approved, the **Download** button becomes available. If the policy needs more than one approver, the transfer stays in **Pending review** until enough different approvers have approved, and the panel says who has.
-   - **Mark remediated** — Marks the hold as resolved in another way, without releasing the file. As with a rejected transfer, the held copy is then deleted.
-   - **Reject** — Permanently denies the transfer.
+**Urgent override** is for administrators and emergencies. It releases a file although checks failed, if the policy allows that, and flags the audit log for a security officer.
 
-### 6.3 Creating & using External Shares / Dropboxes (**External shares** tab & `/share/:token`)
+### 6.3 Exchange files with somebody outside
 
-External shares let vendors, partners, or regulated entities safely upload files into Gantry — or download an approved file — through a simple web page, **without needing a Gantry account**. Every uploaded file is automatically scanned by the Gatekeeper profile you assign.
+A share is a link with which somebody without an account can send or download files.
 
-#### Creating a share link (Gantry operator)
+1. Open the tab **External shares**.
+2. Enter **Who it is for**, and choose what **They can** do: `send files`, `download a file`, or `do both`. Downloading needs an approver or administrator, and the SHA-256 of the file.
+3. Choose the **Gatekeeper profile**, how long the link works, and how often.
+4. Add a **Passphrase (optional)**, and send it another way than the link, such as by phone.
+5. Click **Create share**, and then **Copy link**. Gantry cannot show it again.
 
-1. Click the **External shares** tab.
-2. In the **Create share** form on the left:
-   - **Who it is for** *(required)*: For example `ACME Regulated Entity`.
-   - **Title (optional)**: Friendly label shown to the external user (e.g., `Q4 Compliance Submissions`).
-   - **They can** (downloading needs the `approver` or `admin` role):
-     - `send files` — External party can upload files only.
-     - `download a file` — External party can download one specific file (enter the 64-character **SHA-256 of the file**).
-     - `do both` — External party can both download and upload.
-   - **Gatekeeper profile**: The profile that will automatically screen any uploaded file.
-   - **Hours until it expires** (default `24`, `1`–`8760`) and **How often it can be used** (default `1`): Limit how long and how many times the link works.
-   - **Passphrase (optional)**, recommended: Set a passphrase and send it to the recipient over a **different channel** (for example SMS or phone call) than the link itself.
-   - **Days to keep files** and **Why they are kept**: Set the compliance/audit retention period.
-3. Click **Create share**.
-4. **Copy the link right away!** A banner appears at the top with the **Token** and the **Link** (`/share/<token>`). The token is stored as a one-way hash and **shown only once** — click **Copy link** (or **Copy token**) before dismissing the banner.
-5. In the **External shares** list on the right, you can see which shares are expired, used up, or revoked, how often each was used (`Used 1 of 5 times`), and the files they sent with their Gatekeeper outcomes, or click **Revoke** at any time to disable a link immediately.
+The list says how often each share was used and what was sent. **Revoke** stops a link at once.
 
-#### What the external sender or recipient sees (`/share/:token`)
-
-When the external partner opens your link in their browser, they see the clean **Gantry / File exchange** page (no login needed):
-- The page header displays the **Entity name**, **Folder**, access mode, **Expires** timestamp, and **Uses remaining**.
-- If you configured a passphrase, they enter it in the **Passphrase** box first.
-- **For download links:** They see the **Available file** name and click **Download**.
-- **For upload dropboxes:** They click **Select file**, choose their file, and click **Upload file**. Gantry runs the Gatekeeper profile automatically and displays a receipt:
-  - **Received and cleared** — Accepted and cleared automatically (shows filename, size, and SHA-256).
-  - **Received — held for review** — Accepted and placed in your **Quarantine** queue for analyst approval (also shows the Quarantine **Receipt** ID so they can reference it if they contact you).
+The other side opens the link, enters the passphrase, and clicks **Download**, or **Choose file** and **Upload file**. They then read **Received and cleared**, or **Received — held for review** with a number that they can give you.
 
 ---
 
-## Step 7: Searching Everything
+## Step 7: Finding anything
 
-**When to use this:** You need to find whether a SHA-256 hash, domain, IP, filename, YARA rule, or label has ever appeared anywhere in Gantry.
-
-### Quick search from anywhere
-
-Press `/` anywhere in Gantry (as long as your cursor is not inside an input box) to jump straight to the top search bar, type your query, and press **Enter**.
-
-### Advanced search (`/search`)
-
-Open **Triage → Search** (`/search`):
-
-1. Enter a keyword or a **Lucene query** in the search bar and click **Search**.
-2. Click the **`?` icon** inside the right side of the search bar to open **Examples** of queries — clicking one runs it immediately.
-3. Use the **index tabs** under the search bar to scope results to a specific dataset:
-   `All` · `Submissions` · `Files` · `Results` · `Alerts` · `Signatures` · `Heuristics` · `Badlist` · `Safelist` · `Workflows`
-4. On the **All** tab, the right of each row says what kind of record it is.
-
-### Useful Lucene query examples
+Press `/` on any page, type, and press **Enter**. The tabs narrow the results to submissions, files, results, alerts, signatures, heuristics, the lists, or workflows. The question mark in the search field shows examples.
 
 | Query | What it finds |
 | --- | --- |
-| `max_score:>=500` | Submissions with a Malicious or Critical score |
-| `score:>=500` | Alerts or service results scoring 500 or higher |
-| `state:completed` | Completed submissions |
-| `file.sha256:e3b0c442*` | Alerts or records matching a SHA-256 prefix |
-| `sha256:e3b0c442*` | Prefix hash lookup across all indexes |
-| `al.yara:*` | Alerts that matched at least one YARA rule |
-| `type:executable/*` | All executable file types (wildcards supported) |
-| `labels:RANSOMWARE` | Alerts tagged with the `RANSOMWARE` label |
-| `service_name:YaraScanner AND score:>100` | Combine conditions with `AND`, `OR`, and `NOT` |
+| `invoice` | Everything with this word |
+| `max_score:>=500` | Submissions that are malicious or critical |
+| `sha256:e3b0c442*` | Hashes that start like this |
+| `labels:RANSOMWARE` | Alerts with this label |
+| `al.yara:*` | Alerts for which a YARA rule matched |
+| `type:executable/*` | Programs |
+| `created:>now-7d` | Submissions and results of the last seven days |
+| `service_name:YaraScanner AND score:>100` | Both conditions. `OR` and `NOT` work too. |
+
+What you look for is in the address, so you can send somebody a link to it. [Search](reference/console/search.md) has all fields.
 
 ---
 
-## Glossary of Common Terms
+## Words that you will meet
 
-| Term | Plain-English Meaning |
+| Word | Meaning |
 | --- | --- |
-| **CDR** *(Content Disarm & Reconstruction)* | Taking a file apart, removing all potentially dangerous active content (macros, scripts, embedded objects, links), and rebuilding a brand-new safe file from the clean content. |
-| **DLP** *(Data Loss Prevention)* | Automatically scanning files and text for sensitive information — such as API keys, credit card numbers, Tax File Numbers, Medicare numbers, SSNs, and PII — so it can be flagged, redacted, or blocked before leaving your network. |
-| **SBOM** *(Software Bill of Materials)* | A complete ingredient list of every open-source library or software component inside a project, archive, or binary (exported by Gantry in standard **CycloneDX 1.5 JSON** format) so you can check for known CVEs. |
-| **TLP / PSPF** *(Traffic Light Protocol / Protective Security Policy Framework)* | Sensitivity labels that govern who may see or share a file. TLP uses `TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, and `TLP:RED`. Australian government deployments may use PSPF markings (`OFFICIAL`, `OFFICIAL:Sensitive`, `PROTECTED`, `SECRET`). `TLP:RED` keeps analysis strictly local. |
-| **SoD** *(Separation of Duties)* | A security control ensuring no single person can both submit a cross-domain file transfer and approve its release. A second authorized `approver` or `admin` must always review quarantined transfers. |
-| **ICAP** *(Internet Content Adaptation Protocol)* | A standard network protocol that lets web proxies, email gateways, and file servers automatically send files to Gantry for scanning or CDR cleaning in transit. |
-| **YARA** | A pattern-matching language used by security analysts to write rules that identify specific malware families, suspicious strings, or byte sequences inside files. |
-| **CaRT** *(Compressed and RC4 Transport)* | A neutered malware file wrapper that encrypts and compresses a suspicious sample so it cannot accidentally execute on an analyst's workstation while being shared or archived. |
-| **IOC** *(Indicator of Compromise)* | An artifact left behind by an attack — such as a file hash (SHA-256), IP address, domain name, or URL — used to search for related threats. |
-| **OSV** *(Open Source Vulnerabilities)* | An open database of security advisories (CVEs and GHSAs) across software ecosystems (npm, PyPI, Cargo, Maven, Go, Composer) that Gantry queries offline during SBOM checks. |
-| **TOTP** *(Time-Based One-Time Password)* | The standard 6-digit rotating code generated every 30 seconds by authenticator apps for two-factor authentication (2FA). |
+| **CDR** (content disarm and reconstruction) | Taking a file apart, leaving out what could be dangerous, and building a new one from the rest. The console says "cleaning". |
+| **DLP** (data loss prevention) | Looking for sensitive data, such as card numbers, tax file numbers, or keys, before a file leaves |
+| **SBOM** (software bill of materials) | The list of software in a file or project |
+| **TLP** and **PSPF** | Markings that say who may see a file. TLP goes from `TLP:CLEAR` to `TLP:RED`. Australian agencies use `OFFICIAL`, `OFFICIAL: Sensitive`, `PROTECTED`, `SECRET`, and `TOP SECRET`. |
+| **Separation of duties** | Nobody can both send a file and approve it |
+| **ICAP** | How web proxies and other gateways send files to Gantry |
+| **YARA** | A language for rules that recognise malware |
+| **CaRT** | A wrapper for malware, so that nobody runs it by mistake |
+| **Indicator** (IOC) | A hash, address, or domain that points to an attack |
+| **TOTP** | The 6 digits of an authenticator app, which change every 30 seconds |

@@ -2,7 +2,7 @@
 
 > **Gantry is open-source software** under the [Apache License 2.0](../../LICENSE). Source: [github.com/yumaitau/gantry](https://github.com/yumaitau/gantry). Every feature documented here is free to use. See [Open Source & Licensing](../OPEN_SOURCE.md).
 
-This manual is the exhaustive reference for Gantry: every configuration option, every API endpoint, every console page with all of its controls and step-by-step user flows, and exactly how files are scored. It is written from the source code. Where the code's behaviour is unclear or looks like a defect, the page says so instead of guessing.
+This manual is the exhaustive reference for Gantry: every configuration option, every API endpoint, every page of the console and what you can do on it, and exactly how files are scored. It is written from the source code. Where the code's behaviour is unclear or looks like a defect, the page says so instead of guessing.
 
 For guided, task-based walkthroughs start with the [User & Analyst Guide](../USER_GUIDE.md) or the [Administrator & Deployment Guide](../ADMIN_GUIDE.md). Come here when you need the full detail.
 
@@ -16,12 +16,12 @@ For guided, task-based walkthroughs start with the [User & Analyst Guide](../USE
 
 ## Console reference
 
-One page per screen in the web console. Each lists who can use it, the layout, every control with its options and defaults, numbered user flows including failure paths, and the API endpoints behind it.
+One page for each page of the console: who can use it, what you can do there, what the settings mean, and the API endpoints behind it.
 
 | Area | Page | Route |
 | --- | --- | --- |
 | Getting around | [Navigation and app shell](console/navigation.md) | all |
-| | [Sign in](console/login.md) | `/login` |
+| | [Sign in](console/login.md) | any, without a session |
 | | [Overview (dashboard)](console/dashboard.md) | `/` |
 | | [Knowledge Centre](console/docs-page.md) | `/docs` |
 | Clean and analyse | [Clean file](console/clean-file.md) | `/clean` |
@@ -45,6 +45,6 @@ One page per screen in the web console. Each lists who can use it, the layout, e
 | Administration | [Policies (CDR policies)](console/policies.md) | `/manage/policies` |
 | | [Users](console/users.md) | `/admin/users` |
 | | [System status](console/status.md) | `/status` |
-| | [Account and API keys](console/account.md) | `/account` |
+| | [Account](console/account.md) | `/account` |
 
 Exact routes for every page are listed in [Navigation and app shell](console/navigation.md).

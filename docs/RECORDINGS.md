@@ -40,12 +40,12 @@ A video of a minute can have 100 MB, which is the most that Gantry takes unless 
 
 ## Settings
 
-Under **Video, Sound & Phone Pictures** in [Policies](reference/console/policies.md):
+Under **Video, sound, and phone pictures** in [Policies](reference/console/policies.md):
 
 | Rule | default | strict | permissive |
 | --- | --- | --- | --- |
-| Notes on Recordings (`media.metadata`) | Take out | Take out | Take out |
-| Other Tracks (`media.other_tracks`) | Take out | Take out | Take out |
+| Notes on recordings (`media.metadata`) | Take out | Take out | Take out |
+| Other tracks (`media.other_tracks`) | Take out | Take out | Take out |
 
 With `Allow`, the notes or tracks stay as they are, and nobody has checked them.
 
