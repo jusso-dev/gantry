@@ -31,7 +31,8 @@ pub(super) fn brands(
     let major = body.get(..4).filter(is_known).unwrap_or(usual);
     let mut out = major.to_vec();
     out.extend([0; 4]);
-    let others = body.get(8..).unwrap_or_default().chunks_exact(4);
+    let (others, _) = body.get(8..).unwrap_or_default().as_chunks::<4>();
+    let others = others.iter().map(<[u8; 4]>::as_slice);
     let mut others: Vec<&[u8]> = others.filter(is_known).collect();
     if !others.contains(&major) {
         others.insert(0, major);
@@ -61,7 +62,7 @@ impl Sizes {
             let at = |n: usize| match bits {
                 4 => rows
                     .get(n / 2)
-                    .map(|b| u32::from(if n % 2 == 0 { b >> 4 } else { b & 15 })),
+                    .map(|b| u32::from(if n.is_multiple_of(2) { b >> 4 } else { b & 15 })),
                 8 => rows.get(n).map(|b| u32::from(*b)),
                 16 => be16(rows, n * 2).map(u32::from),
                 _ => None,
@@ -302,12 +303,14 @@ fn chunks(stbl: &[Part], samples: usize, entries: usize) -> Result<Vec<Chunk>, S
     let wrong = || "The index does not fit the recording".to_string();
     let places: Vec<u64> = match one(stbl, b"co64")? {
         Some(part) => {
-            let rows = table(part.body, 8)?[8..].chunks_exact(8);
-            rows.filter_map(|row| be64(row, 0)).collect()
+            let (rows, _) = table(part.body, 8)?[8..].as_chunks::<8>();
+            rows.iter().map(|row| u64::from_be_bytes(*row)).collect()
         }
         None => {
-            let rows = table(needed(stbl, b"stco")?.body, 4)?[8..].chunks_exact(4);
-            rows.filter_map(|row| be32(row, 0).map(u64::from)).collect()
+            let (rows, _) = table(needed(stbl, b"stco")?.body, 4)?[8..].as_chunks::<4>();
+            rows.iter()
+                .map(|row| u32::from_be_bytes(*row).into())
+                .collect()
         }
     };
     let runs = &table(needed(stbl, b"stsc")?.body, 12)?[8..];
