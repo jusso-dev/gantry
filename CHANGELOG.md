@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Long presentations and workbooks can be transferred.** Documents with more than 512 parts, such as decks of more than 80 slides, were always held. The checks now read all of them. The malware scan looks at the XML of a document as one file instead of thousands, so a workbook with 400 sheets takes less than a second instead of running out of time. Archives may have up to 2,000 files instead of 500.
 - **PDFs of any length can be transferred.** Every PDF with more than 256 pages was held, and so was every scan over 32 MB, because the check for sensitive data stopped there. A report of 2,000 pages now takes about 4 seconds. Comments and properties at the end of long PDFs are checked too, where the check stopped without saying so before.
 - **Large files can be transferred.** Every file over 10 MB was held without a malware scan, and a phone makes one of 100 MB in a minute. Files are now scanned whatever their size, and a video of 100 MB is released after about 5 seconds. `GANTRY_MAX_FILE_MIB` lets Gantry take files of up to 2 GB instead of 100 MB, wherever they come from. Connectors stopped at 50 MB, and now follow it. Console and shares say when a file is too large before it is sent.
 - **Presentations keep their videos.** Video and sound in Office files were thrown away when the file was cleaned. They now stay in PowerPoint, Word, and OpenDocument files and in EPUB books, cleaned like other recordings. A part of a file may be larger than 50 MB if it does not grow when it is unpacked.
@@ -156,7 +157,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Presentations with videos over 25 MB are scanned and released.** The malware scan passed over larger parts of a file, which held it. It now looks at parts as large as the largest file that Gantry takes.
-- **Cleaning a large file is no longer cut off after 30 seconds.** Unless a CDR policy says otherwise, a file gets one more second for each MB. Requests may take up to 245 seconds, so a proxy in front of Gantry has to wait as long.
+- **Cleaning a large file is no longer cut off after 30 seconds.** Unless a CDR policy says otherwise, a file gets one more second for each MB. Requests may take up to 275 seconds, so a proxy in front of Gantry has to wait as long.
 - **Files are still cleaned while Gantry is being upgraded.** Once its program file was replaced, everything that is opened in the sandbox was held until the restart, because the sandbox could not start (Linux).
 - A file of random data, or an encrypted one, could take 20 seconds and 4 GB of memory in the marking check. It now takes 2 seconds and 0.4 GB.
 - **Mails that Outlook saved only as formatted text are checked.** Gantry could not read their text, so transfers with them were always held.

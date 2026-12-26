@@ -20,7 +20,7 @@ use super::{
     MIN_EXPANSION_FLOOR_BYTES,
 };
 
-const MAX_OOXML_ENTRIES: usize = 2_048;
+const MAX_OOXML_ENTRIES: usize = 10_000;
 const MAX_OOXML_EMBED_DEPTH: u32 = 9;
 const MAX_OOXML_NESTED_PACKAGES: usize = 32;
 

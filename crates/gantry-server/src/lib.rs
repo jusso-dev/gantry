@@ -75,7 +75,7 @@ pub fn upload_limit() -> usize {
 
 /// How long a malware scan before a release may take. Larger files take longer.
 pub fn seconds_to_scan(bytes: usize) -> u64 {
-    30 + bytes as u64 / (4 << 20)
+    60 + bytes as u64 / (4 << 20)
 }
 
 /// How long a request may take. A file is scanned and cleaned before the answer.

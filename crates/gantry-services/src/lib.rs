@@ -577,6 +577,40 @@ mod tests {
         assert!(reason.contains("'video.mp4' is larger than"), "{reason}");
     }
 
+    #[tokio::test]
+    async fn the_xml_of_a_long_document_is_passed_on_as_one_file() {
+        let slides: Vec<(String, String)> = (1..=1500)
+            .map(|n| {
+                (
+                    format!("ppt/slides/slide{n}.xml"),
+                    format!("<?xml version=\"1.0\"?><p:sld>Site {n}</p:sld>"),
+                )
+            })
+            .collect();
+        let mut program = vec![0u8; 0x200];
+        program[..2].copy_from_slice(b"MZ");
+        let mut parts: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", b"<?xml version=\"1.0\"?><Types/>"),
+            // Somebody can call anything XML.
+            ("ppt/embeddings/notes.xml", &program),
+        ];
+        parts.extend(
+            slides
+                .iter()
+                .map(|(name, xml)| (name.as_str(), xml.as_bytes())),
+        );
+        let out = extracted("sites.pptx", make_zip(&parts)).await;
+        assert!(!out.temp_data_updates.contains_key(SCAN_INCOMPLETE_KEY));
+        let names: Vec<&str> = out
+            .extracted
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(names, ["ppt_embeddings_notes.xml", "sites.pptx.parts.xml"]);
+        let joined = String::from_utf8(out.extracted[1].data.to_vec()).unwrap();
+        assert!(joined.starts_with("<?xml") && joined.contains("<p:sld>Site 1500</p:sld>"));
+    }
+
     /// A PDF with scripts of three kinds and two attached files.
     fn make_pdf_with_contents() -> lopdf::Document {
         use lopdf::{dictionary, Object, Stream};

@@ -51,7 +51,7 @@ const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PDF_TEXT_BYTES: usize = 128 * 1024 * 1024;
 /// Most bytes unpacked from one file, however its archives are nested.
 const MAX_UNPACKED_BYTES: usize = 128 * 1024 * 1024;
-const MAX_CONTAINER_ENTRIES: usize = 512;
+const MAX_CONTAINER_ENTRIES: usize = 10_000;
 const MAX_ZIP_RECURSION_DEPTH: usize = 3;
 
 /// A single Microsoft Purview (MIP) sensitivity label extracted from OOXML or PDF metadata.

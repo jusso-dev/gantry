@@ -57,7 +57,7 @@ test('the analysis says what a model is and what it does', async ({ page }) => {
 test('a policy says what happens to models', async ({ page }) => {
   await page.goto('/manage/policies');
   const models = page.locator('section').filter({ has: page.getByRole('heading', { name: 'AI Models' }) });
-  for (const rule of ['Models That Can Run Code', 'Manipulated Chat Templates', 'Notes in Models']) {
+  for (const rule of ['Models that can run code', 'Manipulated chat templates', 'Notes in models']) {
     await expect(models.getByText(rule, { exact: true })).toBeVisible();
   }
 });

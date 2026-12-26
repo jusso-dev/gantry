@@ -18,7 +18,7 @@ use super::{
     ReportCollector, DRAWING_REMOVED, MIN_EXPANSION_FLOOR_BYTES,
 };
 
-const MAX_ODF_ENTRIES: usize = 2_048;
+const MAX_ODF_ENTRIES: usize = 10_000;
 const MAX_MIMETYPE_BYTES: u64 = 256;
 const ODF_MIMETYPE_PREFIX: &str = "application/vnd.oasis.opendocument.";
 

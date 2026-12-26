@@ -9,6 +9,7 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::{
     generate_sid, AnalysisResult, ContainedFile, ResultSection, Submission, SubmissionFile,
     SubmissionParams, SubmissionState, SubmissionTimes, SubmissionVerdictVotes, Verdict,
+    MOST_EXTRACTED,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,9 +18,6 @@ use crate::dispatcher::{compute_expiry_ts, file_info_from_ident, EphemeralDispat
 use crate::error::{CoreError, CoreResult};
 use crate::ingester::GantryEngine;
 use crate::release_scan::EngineRun;
-
-/// Most embedded files unpacked from one file during an ingress scan.
-const MAX_RELEASE_SCAN_FILES: u32 = 500;
 
 fn default_ingress_timeout_secs() -> u64 {
     30
@@ -268,12 +266,12 @@ impl GantryEngine {
         params.services.excluded = opts.excluded_services.clone();
         // The default limits suit triage. A scan that gates release has to cover large archives,
         // because anything it leaves out holds the whole file.
-        params.max_extracted = MAX_RELEASE_SCAN_FILES;
+        params.max_extracted = MOST_EXTRACTED;
         params.service_spec.insert(
             "Extract".to_string(),
             BTreeMap::from([(
                 "max_extracted".to_string(),
-                serde_json::Value::from(MAX_RELEASE_SCAN_FILES),
+                serde_json::Value::from(MOST_EXTRACTED),
             )]),
         );
         if !username.trim().is_empty() {

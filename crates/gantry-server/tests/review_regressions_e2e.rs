@@ -183,17 +183,14 @@ async fn transfer_scans_archive_members_even_after_the_archive_was_cached() {
 #[tokio::test]
 async fn partially_scanned_archive_is_held() {
     let env = env();
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for i in 0..600 {
-        zw.start_file(
-            format!("f{i}.txt"),
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        write!(zw, "note {i}").unwrap();
+    // Deeper than anything is taken out.
+    let mut zip = b"a note".to_vec();
+    let mut name = "note.txt".to_string();
+    for depth in 0..12 {
+        zip = zip_of(&name, &zip, None);
+        name = format!("{depth}.zip");
     }
-    let zip = zw.finish().unwrap().into_inner();
-    let r = env.submit("many.zip", &zip, json!({})).await;
+    let r = env.submit("deep.zip", &zip, json!({})).await;
     assert_eq!(r["released"], false);
     let details = r["transfer"]["reason_details"].to_string();
     assert!(details.contains("scan incomplete"), "{details}");

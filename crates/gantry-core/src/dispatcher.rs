@@ -14,7 +14,7 @@ use gantry_models::{
     OntologyHeuristic, OntologyNetwork, OntologyRecord, OntologyResults, OntologyService,
     OntologySubmission, ResultSection, SectionHeuristic, ServiceSpec, ServiceStage, Signature,
     Submission, SubmissionEvent, SubmissionFull, SubmissionParams, SubmissionState,
-    SubmissionSummary, SummaryAttack, SummaryHeuristic, SummaryTag, Verdict,
+    SubmissionSummary, SummaryAttack, SummaryHeuristic, SummaryTag, Verdict, MOST_EXTRACTED,
 };
 use gantry_services::{
     ExtractedArtifact, ListLookup, ListMatch, ServiceRequest, SignatureProvider,
@@ -364,7 +364,7 @@ impl Dispatcher {
         let max_extracted = if submission.params.max_extracted == 0 {
             self.config.default_max_extracted
         } else {
-            submission.params.max_extracted.min(500)
+            submission.params.max_extracted.min(MOST_EXTRACTED)
         };
         let max_supplementary = submission.params.max_supplementary.min(500);
         let max_total_extracted_bytes = self
@@ -3158,7 +3158,7 @@ pub(crate) fn build_effective_service_params(
             let sanitized_val = if spec.name.eq_ignore_ascii_case("Extract")
                 && k.trim().eq_ignore_ascii_case("max_extracted")
             {
-                let max_cap = u64::from(params.max_extracted.clamp(1, 500));
+                let max_cap = u64::from(params.max_extracted.clamp(1, MOST_EXTRACTED));
                 let clamped = v.as_u64().unwrap_or(50).clamp(1, max_cap);
                 serde_json::Value::from(clamped)
             } else {

@@ -70,7 +70,7 @@ pub use storage::{StorageObject, StorageRun, StorageScan, StoreAction};
 pub use submission::{
     FileTreeNode, ServiceSelection, Submission, SubmissionFile, SubmissionFull, SubmissionParams,
     SubmissionState, SubmissionSummary, SubmissionTimes, SubmissionVerdictVotes, SummaryAttack,
-    SummaryHeuristic, SummaryTag,
+    SummaryHeuristic, SummaryTag, MOST_EXTRACTED,
 };
 pub use transfer::{
     check_separation_of_duties, hmac_sha256_hex, is_zip_slip_path_bytes, user_can_approve,

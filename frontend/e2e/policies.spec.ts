@@ -23,7 +23,7 @@ test('policies that cannot be loaded are not made up', async ({ page }) => {
 
 test('a number can be typed, and is corrected when the field is left', async ({ page }) => {
   await page.goto('/manage/policies?policy=strict');
-  const objects = page.getByRole('spinbutton', { name: /Max Objects/i });
+  const objects = page.getByRole('spinbutton', { name: 'Most objects in a file' });
   await objects.click();
   await objects.press('ControlOrMeta+a');
   await page.keyboard.type('2500');

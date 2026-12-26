@@ -341,7 +341,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
             },
             { cells: ['Login body', '8 KiB', '`POST /api/v4/auth/login`'] },
             { cells: ['Request time', '15 s', 'Paths starting `/api/v4/auth/` or `/api/v4/user/`'] },
-            { cells: ['Request time', '245 s, and more if `--max-file-mib` is larger', 'All other `/api/` paths'] },
+            { cells: ['Request time', '275 s, and more if `--max-file-mib` is larger', 'All other `/api/` paths'] },
             {
               cells: [
                 'Request time',
@@ -1451,7 +1451,7 @@ verdict           = band of the submission score`,
           headers: ['Limit', 'Default'],
           rows: [
             { cells: ['Maximum extraction depth', '5 (submission `max_depth`; 0 means 5; capped at 10)'] },
-            { cells: ['Maximum extracted files per submission', '100 (`max_extracted`; 0 means 100; capped at 500)'] },
+            { cells: ['Maximum extracted files per submission', '100 (`max_extracted`; 0 means 100; capped at 2,000)'] },
             { cells: ['Maximum supplementary files', '100 (capped at 500)'] },
             { cells: ['Maximum single extracted file', '`max_file_size` (100 MiB) unless `ignore_size`'] },
             { cells: ['Maximum total extracted bytes', 'The larger of 2 × `max_file_size` and 256 MiB'] },

@@ -350,7 +350,7 @@ fn merge_submission_params(
     base.submitter = user.username.clone();
     base.psid = None;
     base.max_depth = base.max_depth.clamp(1, 10);
-    base.max_extracted = base.max_extracted.clamp(1, 500);
+    base.max_extracted = base.max_extracted.clamp(1, gantry_models::MOST_EXTRACTED);
     base.max_supplementary = base.max_supplementary.clamp(1, 500);
     base.ttl = base.ttl.clamp(1, 365);
     if !is_effective_admin {

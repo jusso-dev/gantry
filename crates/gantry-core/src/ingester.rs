@@ -11,7 +11,7 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::{
     generate_sid, Alert, FileTreeNode, LiveEvent, Submission, SubmissionEvent, SubmissionFile,
     SubmissionFull, SubmissionParams, SubmissionState, SubmissionSummary, SubmissionTimes,
-    SubmissionVerdictVotes, Verdict,
+    SubmissionVerdictVotes, Verdict, MOST_EXTRACTED,
 };
 use gantry_store::{
     BlobStore, Datastore, DeletedSubmission, EventHub, LocalFileStore, Storage, SubmissionFileEdge,
@@ -906,7 +906,7 @@ impl GantryEngine {
         // replay privileged admin `service_spec`, `ignore_size`, `groups`, or unbounded limits.
         params.groups = user_groups;
         params.max_depth = params.max_depth.clamp(1, 10);
-        params.max_extracted = params.max_extracted.clamp(1, 500);
+        params.max_extracted = params.max_extracted.clamp(1, MOST_EXTRACTED);
         params.max_supplementary = params.max_supplementary.clamp(1, 500);
         params.ttl = params.ttl.min(3650);
         if !is_admin {

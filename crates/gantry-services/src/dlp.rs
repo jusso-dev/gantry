@@ -47,7 +47,7 @@ const SERVICE_VERSION: &str = "0.1.0";
 
 /// How many archives or emails deep DLP looks inside a file.
 const MAX_NESTING: usize = 5;
-const MAX_ZIP_ENTRIES: usize = 512;
+const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_ZIP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Most bytes unpacked from files inside one file, however deeply they are nested.
 const MAX_NESTED_BYTES: usize = 64 * 1024 * 1024;

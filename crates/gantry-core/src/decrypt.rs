@@ -12,7 +12,7 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 const MAX_PASSWORDS_TRIED: usize = 32;
-const MAX_ARCHIVE_ENTRIES: usize = 512;
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 
 /// The most that the files of a locked archive may have together.
 fn most_unpacked() -> usize {

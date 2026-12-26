@@ -27,9 +27,11 @@ const SERVICE_VERSION: &str = "0.1.0";
 /// Default maximum number of children extracted from a single container.
 const DEFAULT_MAX_EXTRACTED: usize = 50;
 /// Files that are taken out of one file at most, whatever the settings say.
-const MOST_INSIDE: usize = 500;
+const MOST_INSIDE: usize = gantry_models::MOST_EXTRACTED as usize;
 /// Maximum total archive entries inspected per container to prevent O(entries) CPU/memory DoS.
-const MAX_INSPECTED_ENTRIES: usize = 1024;
+const MAX_INSPECTED_ENTRIES: usize = 10_000;
+/// The XML of a document is passed on in files of about this size.
+const JOINED_SIZE: usize = 16 << 20;
 /// Maximum summary rows and `file.name.extracted` tags recorded per container.
 const MAX_SUMMARY_ROWS: usize = 200;
 /// Maximum number of candidate passwords tried against encrypted archives.
@@ -435,6 +437,12 @@ fn extract_zip(
         ));
     }
     let mut decrypt_attempts: usize = 0;
+    // A document has a part of XML for each page, sheet, and list, often thousands. They say little
+    // on their own, and looking at each as a file takes minutes, so they are passed on together.
+    let is_document = ["[Content_Types].xml", "mimetype"]
+        .iter()
+        .any(|name| archive.index_for_name(name).is_some());
+    let mut joined = Vec::new();
 
     for i in 0..count {
         if state.bomb_detected || state.limit_reached(params.max_extracted) {
@@ -611,6 +619,14 @@ fn extract_zip(
                     });
                     break;
                 }
+                if is_document && is_plain_xml(&raw_name, &member_bytes) {
+                    if joined.len() + member_bytes.len() > JOINED_SIZE {
+                        record_joined(state, out, params, std::mem::take(&mut joined));
+                    }
+                    joined.extend(&member_bytes);
+                    joined.extend(format!("\n<!-- {safe_name} -->\n").as_bytes());
+                    continue;
+                }
                 let desc = format!("Extracted from ZIP archive ({})", params.file_name);
                 record_extracted_member(state, out, params, safe_name, member_bytes, desc);
                 if state.bomb_detected {
@@ -630,6 +646,33 @@ fn extract_zip(
             None => {}
         }
     }
+    record_joined(state, out, params, joined);
+}
+
+/// Whether a part of a document is XML that can be put together with others.
+fn is_plain_xml(name: &str, bytes: &[u8]) -> bool {
+    let name = name.to_ascii_lowercase();
+    let is_named_so = [".xml", ".rels", ".vml", ".rdf"]
+        .iter()
+        .any(|end| name.ends_with(end));
+    is_named_so
+        && std::str::from_utf8(bytes).is_ok()
+        && identify_bytes_with_name(bytes, Some(&name)).file_type == "code/xml"
+}
+
+/// Pass on the XML parts of a document as one file.
+fn record_joined(
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+    params: &ExtractParams,
+    joined: Vec<u8>,
+) {
+    if joined.is_empty() {
+        return;
+    }
+    let (name, _) = sanitize_member_name(&format!("{}.parts.xml", params.file_name), params);
+    let description = format!("The XML parts of {}", params.file_name);
+    record_part(state, out, params, name, joined, description);
 }
 
 /// Where a TAR says what it is.

@@ -57,6 +57,9 @@ pub struct ServiceSelection {
     pub rescan: Vec<String>,
 }
 
+/// The most files that are taken out of one submission, whatever it asks for.
+pub const MOST_EXTRACTED: u32 = 2000;
+
 fn default_max_extracted() -> u32 {
     100
 }

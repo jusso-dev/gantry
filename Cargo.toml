@@ -130,3 +130,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
+[profile.dev.package.rqrr]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
