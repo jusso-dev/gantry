@@ -1235,3 +1235,49 @@ export interface AuditLogEntry {
   outcome: string;
   detail: Record<string, unknown>;
 }
+
+/** What became of a file from a drive. */
+export type DriveFileState = 'released' | 'held' | 'rejected' | 'left_out' | 'gone';
+
+export interface DriveFile {
+  /** Where it was on the drive. */
+  path: string;
+  size: number;
+  transfer_id: string | null;
+  /** Why it was not sent, if it was not. */
+  why: string;
+  /** Where its cleaned copy belongs on the other drive. */
+  copy_to: string | null;
+  copied_at: string | null;
+  copied_sha256: string | null;
+  state: DriveFileState;
+}
+
+/** Files that somebody took from a drive, and the counts of what became of them. */
+export interface DriveImport {
+  id: string;
+  label: string;
+  reason: string;
+  username: string;
+  policy_name: string;
+  profile_name: string;
+  source_domain: string;
+  target_domain: string;
+  classification: string;
+  target_classification: string;
+  started_at: string;
+  copied_at: string | null;
+  counts: Record<'files' | 'copied' | DriveFileState, number>;
+}
+
+export interface DriveImportAndFiles extends DriveImport {
+  files: DriveFile[];
+}
+
+/** The three files that go into `folder` on the other drive. */
+export interface SignedDriveList {
+  folder: string;
+  sums: string;
+  signature_b64: string;
+  about: string;
+}
