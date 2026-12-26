@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use server::Server;
 use tower::ServiceExt;
 
-const LETTER: &str = "<html><body><h1>Minutes</h1><p>Handling: TLP:GREEN. Card 4111 1111 1111 1111, project Falcon.</p><p style=\"color:#fff\">Nobody sees these few words here.</p><script>alert(1)</script></body></html>";
+const LETTER: &str = "<html><body><h1>Minutes</h1><p>Handling: TLP:GREEN, project Falcon.</p><p style=\"color:#fff\">Nobody sees these few words here.</p><script>alert(1)</script></body></html>";
 
 /// Submit a transfer that somebody has to approve, and return its ID.
 async fn transfer(server: &Server, who: &str, name: &str, bytes: &[u8]) -> String {
@@ -105,7 +105,6 @@ async fn a_reviewer_sees_the_file_that_leaves_and_what_is_in_it() {
             .collect::<Vec<_>>()
     };
     assert_eq!(of("marking"), ["TLP:GREEN"]);
-    assert_eq!(of("sensitive"), ["4111 1111 1111 1111"]);
     // Which words the policy looks for is only for administrators.
     assert!(of("word").is_empty());
     assert!(
@@ -131,6 +130,26 @@ async fn a_reviewer_sees_the_file_that_leaves_and_what_is_in_it() {
     let log = server.engine.db().list_audit_logs(50, 0, None).unwrap().0;
     let log = serde_json::to_string(&log).unwrap();
     assert!(log.contains("transfer.look"), "{log}");
+}
+
+#[tokio::test]
+async fn a_reviewer_is_told_if_the_file_was_not_cleaned() {
+    let (server, admin) = ready().await;
+    // Sensitive data stops the file before it is cleaned.
+    let letter = LETTER.replace("project Falcon", "card 4111 1111 1111 1111");
+    let id = transfer(&server, &admin, "minutes.html", letter.as_bytes()).await;
+    let path = format!("quarantine/{id}/content");
+    let (_, content) = call(&server, &admin, "get", &path, &Value::Null).await;
+    assert_eq!(content["is_cleaned"], false);
+    let found = content["found"].as_array().unwrap().iter();
+    assert_eq!(
+        found.filter(|f| f["kind"] == "sensitive").count(),
+        1,
+        "{content}"
+    );
+    let hidden = content["hidden"].as_array().unwrap();
+    assert!(!hidden.is_empty(), "it is still in there: {content}");
+    assert_eq!(content["hidden_before"], json!([]));
 }
 
 #[tokio::test]

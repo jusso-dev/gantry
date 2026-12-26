@@ -27,7 +27,7 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
     name: policy, allow_low_to_high: true, allow_lateral: true, require_human_approval_low_to_high: true,
     max_target_classification: 'TLP:RED', require_look_before_approval: true,
   });
-  const letter = `<html><body><h1>Minutes ${stamp}</h1><p>Handling: TLP:GREEN. Card 4111 1111 1111 1111.</p>
+  const letter = `<html><body><h1>Minutes ${stamp}</h1><p>Handling: TLP:GREEN.</p>
     <p style="color:#fff">Nobody sees these few words here.</p></body></html>`;
   const sent = await page.request.post('/api/v4/transfer/submit', {
     headers,
@@ -53,7 +53,6 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   const dialog = other.getByRole('dialog', { name: `minutes-${stamp}.html` });
   await expect(dialog.getByRole('region', { name: 'Text of the file' })).toContainText(`Minutes ${stamp}`);
   await expect(dialog.locator('mark', { hasText: 'TLP:GREEN' })).toBeVisible();
-  await expect(dialog.locator('mark', { hasText: '4111 1111 1111 1111' })).toBeVisible();
   await expect(dialog.getByText('This is the cleaned file, as it would leave.')).toBeVisible();
   await expect(dialog.getByText(/hidden, white, or tiny text/)).toBeVisible();
   await dialog.getByRole('button', { name: /^TLP:GREEN/ }).click();

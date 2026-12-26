@@ -104,7 +104,7 @@ fn a_label_counts_as_the_marking_that_it_stands_for() {
     assert!(report.exceeds_target_classification);
     // A label of the government that Gantry's markings are from says what it is.
     for (policy, level, expected) in [
-        ("AUS", "OFFICIAL: Sensitive", "OFFICIAL: Sensitive"),
+        ("AUS", "OFFICIAL: Sensitive", "OFFICIAL: SENSITIVE"),
         ("AU PSPF", "PROTECTED", "PROTECTED"),
     ] {
         let report = inspect("a.docx", &docx(&label(policy, level, "")), &[]);

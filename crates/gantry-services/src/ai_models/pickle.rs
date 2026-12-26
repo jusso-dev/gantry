@@ -301,7 +301,7 @@ impl Reader {
                     let id = *self.memo.get(&key).ok_or("refers to nothing")?;
                     self.stack.push(id);
                 }
-                b'p' | b'q' | b'r' => {
+                b'p'..=b'r' => {
                     let key = memo_key(code, arg)?;
                     let top = self.top()?;
                     self.memo.insert(key, top);
