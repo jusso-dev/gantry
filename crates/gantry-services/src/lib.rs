@@ -33,6 +33,7 @@ mod pdf_strips;
 pub mod pdf_text;
 mod pe_ordinals;
 pub mod picture_text;
+pub mod pictures_to_show;
 mod qr_code_reader;
 pub mod qr_codes;
 pub mod safe_text;

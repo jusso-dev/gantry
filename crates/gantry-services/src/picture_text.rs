@@ -34,8 +34,8 @@ const MIN_SIDE: u32 = 1400;
 const MAX_PIXELS: u64 = 120_000_000;
 const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 /// Too small to hold a word that anyone could read.
-const MIN_WIDTH: u32 = 24;
-const MIN_HEIGHT: u32 = 8;
+pub(crate) const MIN_WIDTH: u32 = 24;
+pub(crate) const MIN_HEIGHT: u32 = 8;
 const MAX_TIFF_PAGES: usize = 200;
 /// Results kept, because the marking and DLP checks each read the same file.
 const KEEP_RESULTS: usize = 256;
@@ -246,7 +246,7 @@ pub fn is_picture(bytes: &[u8], name: &str) -> bool {
     picture_format(bytes, name).is_some()
 }
 
-fn picture_format(bytes: &[u8], name: &str) -> Option<PictureFormat> {
+pub(crate) fn picture_format(bytes: &[u8], name: &str) -> Option<PictureFormat> {
     // Every other kind starts with something that gives it away.
     let is_tga = bytes.ends_with(b"TRUEVISION-XFILE.\0")
         || std::path::Path::new(name)
@@ -361,7 +361,7 @@ fn read_all_in_pdf(doc: &Document, inline: &InlinePictures) -> Option<PictureTex
     all
 }
 
-fn decode_limits() -> Limits {
+pub(crate) fn decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     limits
@@ -642,7 +642,7 @@ pub(crate) fn to_grey(picture: DynamicImage) -> GrayImage {
 }
 
 /// Where each page of a TIFF starts, as its header would give it, and whether the last was found.
-fn tiff_pages(bytes: &[u8]) -> (Vec<[u8; 4]>, bool) {
+pub(crate) fn tiff_pages(bytes: &[u8]) -> (Vec<[u8; 4]>, bool) {
     let big_endian = bytes.starts_with(b"MM");
     let u16_at = |at: usize| {
         let raw = bytes.get(at..at + 2)?.try_into().ok()?;
@@ -692,7 +692,7 @@ fn setting<'a>(
         .find_map(|key| dict.get_deref(key, doc).ok())
 }
 
-fn stored_pictures(doc: &Document) -> impl Iterator<Item = (ObjectId, &lopdf::Stream)> {
+pub(crate) fn stored_pictures(doc: &Document) -> impl Iterator<Item = (ObjectId, &lopdf::Stream)> {
     doc.objects.iter().filter_map(|(id, object)| {
         let stream = object.as_stream().ok()?;
         let kind = stream.dict.get_deref(b"Subtype", doc);
@@ -703,7 +703,7 @@ fn stored_pictures(doc: &Document) -> impl Iterator<Item = (ObjectId, &lopdf::St
 
 /// The page that `strips` are cut from, or `None` if they do not go together or one of them cannot
 /// be opened in full.
-fn joined_strips(doc: &Document, strips: &[ObjectId]) -> Option<GrayImage> {
+pub(crate) fn joined_strips(doc: &Document, strips: &[ObjectId]) -> Option<GrayImage> {
     let mut width = 0;
     let mut rows = Vec::new();
     for id in strips {
