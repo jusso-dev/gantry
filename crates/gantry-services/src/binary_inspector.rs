@@ -970,7 +970,7 @@ impl GantryService for BinaryInspectorService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Parses PE (32/64/DLL), ELF (32/64), and Mach-O executables with goblin to inspect headers, section entropy/RWX permissions, packer artifacts, and suspicious API imports.",
+            "Looks inside Windows, Linux, and macOS programs for packing, strange sections, and suspicious calls.",
             "Static Analysis",
             ServiceStage::Core,
             "executable/.*",

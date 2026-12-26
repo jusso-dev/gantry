@@ -385,7 +385,7 @@ function Deliveries({
       <summary className="cursor-pointer text-[11px] font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)]">
         {plural(times, 'delivery', 'deliveries')}
       </summary>
-      <div className="mt-2 rounded-[var(--radius-sm)] border border-[var(--color-rule)]">
+      <div className="mt-2">
         <table className="w-full text-xs text-left border-collapse">
           <caption className="sr-only">Who got {name}</caption>
           <thead className="hidden sm:table-header-group bg-[var(--color-paper-inset)] text-[11px] text-[var(--color-muted)]">

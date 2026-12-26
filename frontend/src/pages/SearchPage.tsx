@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { HelpCircle, Loader2, Search } from 'lucide-react';
+import { Tabs } from '../components/Tabs';
 import { searchApi } from '../api/client';
 import { formatRelativeTime, inWords } from '../lib/format';
 import { useToast } from '../context/ToastContext';
@@ -35,6 +36,8 @@ function getItemLink(item: Record<string, unknown>, activeIndex: string): string
   const kind = String(item._index || item.index || activeIndex);
   if (item.sid) return `/submission/${item.sid}`;
   if (item.alert_id) return `/alerts?id=${encodeURIComponent(String(item.alert_id))}`;
+  // A file has no page of its own, so this shows the submissions with it.
+  if (item.sha256) return `/submissions?q=${encodeURIComponent(String(item.sha256))}`;
   if (kind === 'signature') return '/manage/signatures';
   if (kind === 'heuristic') return '/manage/heuristics';
   if (kind === 'badlist') return '/manage/badlist';
@@ -64,17 +67,16 @@ export function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
 
-  const initialQ = searchParams.get('q') || searchParams.get('query') || '*';
-  const initialIdx = searchParams.get('index') || 'all';
-
-  const [queryInput, setQueryInput] = useState(initialQ === '*' ? '' : initialQ);
-  const [activeQuery, setActiveQuery] = useState(initialQ);
-  const [activeIndex, setActiveIndex] = useState(initialIdx);
+  // The address says what is looked for, so that a link shows the same.
+  const activeQuery = searchParams.get('q') || searchParams.get('query') || '*';
+  const activeIndex = searchParams.get('index') || 'all';
+  const [queryInput, setQueryInput] = useState('');
+  useEffect(() => setQueryInput(activeQuery === '*' ? '' : activeQuery), [activeQuery]);
+  const look = (query: string, index = activeIndex) => setSearchParams({ q: query || '*', index });
   const [showHelp, setShowHelp] = useState(false);
 
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [total, setTotal] = useState(0);
-  const [facets, setFacets] = useState<Record<string, Array<{ value: string; count: number }>>>({});
   const [loading, setLoading] = useState(false);
 
   const runSearch = useCallback(async () => {
@@ -88,20 +90,6 @@ export function SearchPage() {
       setItems(res.items ?? []);
       setTotal(res.total ?? (res.items?.length ?? 0));
 
-      const normalizedFacets: Record<string, Array<{ value: string; count: number }>> = {};
-      if (res.facets) {
-        for (const [k, raw] of Object.entries(res.facets)) {
-          if (Array.isArray(raw)) {
-            normalizedFacets[k] = raw;
-          } else if (raw && typeof raw === 'object') {
-            normalizedFacets[k] = Object.entries(raw).map(([value, count]) => ({
-              value,
-              count: Number(count),
-            }));
-          }
-        }
-      }
-      setFacets(normalizedFacets);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Search failed');
     } finally {
@@ -113,37 +101,10 @@ export function SearchPage() {
     void runSearch();
   }, [runSearch]);
 
-  useEffect(() => {
-    const qParam = searchParams.get('q') || searchParams.get('query');
-    if (qParam !== null && qParam !== activeQuery) {
-      setQueryInput(qParam === '*' ? '' : qParam);
-      setActiveQuery(qParam || '*');
-    }
-  }, [searchParams, activeQuery]);
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const nextQ = queryInput.trim() || '*';
-    setActiveQuery(nextQ);
-    setSearchParams({ q: nextQ, index: activeIndex });
+    look(queryInput.trim());
   };
-
-  const applyFacet = (field: string, value: string) => {
-    // Which kind of record it is, not a field of the records.
-    if (field === 'index') {
-      setActiveIndex(value);
-      setSearchParams({ q: activeQuery, index: value });
-      return;
-    }
-    const clause = `${field}:"${value}"`;
-    const nextQ = activeQuery && activeQuery !== '*' ? `${activeQuery} AND ${clause}` : clause;
-    setQueryInput(nextQ);
-    setActiveQuery(nextQ);
-    setSearchParams({ q: nextQ, index: activeIndex });
-  };
-
-  // The tabs above narrow down by kind already.
-  const facetList = Object.entries(facets).filter(([name, entries]) => name !== 'index' && entries.length > 0);
 
   return (
     <div className="space-y-4">
@@ -199,8 +160,7 @@ export function SearchPage() {
                   key={item.syntax}
                   type="button"
                   onClick={() => {
-                    setQueryInput(item.syntax);
-                    setActiveQuery(item.syntax);
+                    look(item.syntax);
                     setShowHelp(false);
                   }}
                   className="text-left px-3.5 py-2.5 bg-[var(--color-paper-2)] hover:bg-[var(--color-paper-3)] cursor-pointer transition-colors duration-[140ms]"
@@ -216,60 +176,9 @@ export function SearchPage() {
         )}
       </div>
 
-      {/* Underline Index Tabs */}
-      <div role="tablist" aria-label="Search indexes" className="g-tabs">
-        {INDEX_TABS.map((t) => {
-          const isActive = activeIndex === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => {
-                setActiveIndex(t.id);
-                setSearchParams({ q: activeQuery, index: t.id });
-              }}
-              className="g-tab"
-            >
-              {t.label}
-            </button>
-          );
-        })}
-      </div>
+      <Tabs label="Where to search" tabs={INDEX_TABS} selected={activeIndex} onSelect={(id) => look(activeQuery, id)} />
 
-      {/* Results + Facet Sidebar */}
-      <div className="flex flex-col lg:flex-row gap-6 items-start">
-        {facetList.length > 0 && (
-        <aside aria-label="Narrow down" className="w-full lg:w-52 shrink-0">
-          <div className="space-y-4">
-            {facetList.map(([facetName, entries]) => (
-                <div key={facetName} className="space-y-1">
-                  <div className="text-[11px] font-medium text-[var(--color-muted)] px-1.5">
-                    {inWords(facetName)}
-                  </div>
-                  <div className="space-y-0.5">
-                    {entries.slice(0, 8).map((e) => (
-                      <button
-                        key={e.value}
-                        type="button"
-                        onClick={() => applyFacet(facetName, e.value)}
-                        className="w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-[var(--radius-xs)] text-xs text-left cursor-pointer hover:bg-[var(--color-paper-3)] transition-colors duration-[140ms]"
-                      >
-                        <span className="truncate text-[var(--color-ink-2)]">{e.value}</span>
-                        <span className="text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
-                          {e.count.toLocaleString()}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-          </div>
-        </aside>
-        )}
-
-        <div className="w-full min-w-0 flex-1 g-surface overflow-hidden">
+        <div className="g-surface overflow-hidden">
           <div className="g-panel-header">
             <span role="status" className="text-xs text-[var(--color-muted)] tabular-nums">
               {loading ? 'Searching…' : total === 1 ? '1 result' : `${total.toLocaleString()} results`}
@@ -301,25 +210,20 @@ export function SearchPage() {
                   (item.created as string | undefined) ||
                   (item.added as string | undefined);
                 const href = getItemLink(item, activeIndex);
-                const detailLine = String(
-                  item.description ||
-                    item.sha256 ||
-                    item.sid ||
-                    item.service_name ||
-                    item.query ||
-                    ''
-                );
+                const title = getItemTitle(item);
+                const details = [item.service_name, item.magic, item.description, item.query, item.sid, item.sha256];
+                const detailLine = details.filter((detail) => detail && detail !== title).join(', ');
 
                 return (
                   <Link
-                    key={String(item.sid || item.alert_id || item.sha256 || item.id || idx)}
+                    key={`${kind} ${idx} ${String(item.sid || item.alert_id || item.id || item.sha256)}`}
                     to={href}
                     className="block px-4 py-3 g-row-hover"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="text-xs font-medium text-[var(--color-ink)] truncate">
-                          {getItemTitle(item).replace(/^Inspection of file: /, '')}
+                          {title.replace(/^Inspection of file: /, '')}
                         </span>
                         {score !== undefined && score >= 100 && <VerdictBadge score={score} compact />}
                       </div>
@@ -348,7 +252,6 @@ export function SearchPage() {
             </div>
           )}
         </div>
-      </div>
     </div>
   );
 }

@@ -2,20 +2,17 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
-  Binary,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Download,
-  FileCode2,
-  FileText,
   Info,
-  Layers,
   Loader2,
   Search,
   ShieldBan,
   ShieldCheck,
 } from 'lucide-react';
+import { Tabs } from './Tabs';
 import { fileApi, listApi } from '../api/client';
 import type {
   AnalysisError,
@@ -76,6 +73,12 @@ function normalizeResult(res: AnalysisResult) {
   return { serviceName, serviceVersion, score, sections, extracted, supplementary };
 }
 
+/** Whether a service has nothing to say about a file. */
+function foundNothing(result: AnalysisResult): boolean {
+  const { score, sections, extracted, supplementary } = normalizeResult(result);
+  return score === 0 && sections.length === 0 && extracted.length === 0 && supplementary.length === 0;
+}
+
 function ServiceResultCard({
   result,
   onSelectFile,
@@ -84,12 +87,7 @@ function ServiceResultCard({
   onSelectFile?: (sha256: string) => void;
 }) {
   const norm = normalizeResult(result);
-  const isEmpty =
-    norm.score === 0 &&
-    norm.sections.length === 0 &&
-    norm.extracted.length === 0 &&
-    norm.supplementary.length === 0;
-  const [open, setOpen] = useState(!isEmpty);
+  const [open, setOpen] = useState(true);
 
   return (
     <section className="g-surface overflow-hidden">
@@ -107,20 +105,12 @@ function ServiceResultCard({
           <span className="font-semibold text-xs text-[var(--color-ink)] truncate">
             {norm.serviceName}
           </span>
-          {norm.serviceVersion && (
-            <span className="text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
-              v{norm.serviceVersion}
-            </span>
-          )}
           <VerdictBadge score={norm.score} compact />
         </div>
         <div className="flex items-center gap-3 text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
-          <span>
-            {norm.sections.length} {norm.sections.length === 1 ? 'section' : 'sections'}
-          </span>
           {norm.extracted.length > 0 && (
             <span style={{ color: 'var(--color-accent)' }}>
-              +{norm.extracted.length} extracted
+              {norm.extracted.length} extracted
             </span>
           )}
         </div>
@@ -130,7 +120,7 @@ function ServiceResultCard({
         <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-2)]">
           {norm.sections.length === 0 ? (
             <p className="px-4 py-3 text-xs text-[var(--color-muted)]">
-              No result sections emitted.
+              Nothing to show.
             </p>
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
@@ -174,7 +164,7 @@ function ServiceResultCard({
           {norm.supplementary.length > 0 && (
             <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
               <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold text-[var(--color-muted)]">
-                Supplementary Artifacts ({norm.supplementary.length})
+                Also made
               </div>
               <div className="divide-y divide-[var(--color-rule)]">
                 {norm.supplementary.map((f, idx) => (
@@ -305,6 +295,10 @@ export function FileInspector({
       return normalizeResult(a).serviceName.localeCompare(normalizeResult(b).serviceName);
     });
   }, [results]);
+  const withFindings = sortedResults.filter((result) => !foundNothing(result));
+  const withoutFindings = sortedResults
+    .filter(foundNothing)
+    .map((result) => normalizeResult(result).serviceName);
 
   const filteredStrings = useMemo(() => {
     const items = stringsData?.strings ?? [];
@@ -357,7 +351,7 @@ export function FileInspector({
       setCdrReport(report);
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Failed to analyze file for CDR disarmament';
+        err instanceof Error ? err.message : 'The file could not be checked';
       setCdrError(msg);
       toast.error(msg);
     } finally {
@@ -466,81 +460,41 @@ export function FileInspector({
         </div>
       </section>
 
-      {/* Crisp Underline Tabs */}
-      <div
-        role="tablist"
-        aria-label="File inspection views"
-        onKeyDown={(e) => {
-          const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
-          const tabs = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-          const at = tabs.indexOf(document.activeElement as HTMLButtonElement);
-          if (!step || at < 0) return;
-          const next = tabs[(at + step + tabs.length) % tabs.length];
-          next.focus();
-          next.click();
-        }}
-        className="flex items-center gap-1 border-b border-[var(--color-rule)] overflow-x-auto"
-      >
-        {(
-          [
-            { id: 'results', label: 'Analysis Results', count: sortedResults.length, icon: Layers },
-            { id: 'text', label: 'Text', icon: FileText },
-            { id: 'hex', label: 'Hex Viewer', icon: Binary },
-            { id: 'strings', label: 'Strings Viewer', icon: FileCode2 },
-            { id: 'errors', label: 'Errors', count: errors.length, icon: AlertTriangle },
-          ] as const
-        ).map((item) => {
-          const Icon = item.icon;
-          const active = tab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setTab(item.id)}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border-b-2 whitespace-nowrap transition-[color,border-color] cursor-pointer ${
-                active
-                  ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
-                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{item.label}</span>
-              {'count' in item && (
-                <span
-                  className="text-[11px] tabular-nums"
-                  style={{
-                    color:
-                      item.id === 'errors' && item.count > 0
-                        ? 'var(--verdict-critical)'
-                        : 'var(--color-muted)',
-                  }}
-                >
-                  ({item.count})
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      <Tabs
+        label="File"
+        tabs={[
+          { id: 'results', label: 'Results' },
+          { id: 'text', label: 'Text' },
+          { id: 'hex', label: 'Hex' },
+          { id: 'strings', label: 'Strings' },
+          ...(errors.length > 0 ? [{ id: 'errors', label: 'Errors' } as const] : []),
+        ]}
+        selected={tab}
+        onSelect={setTab}
+      />
 
       {/* Tab Content: Analysis Results */}
       {tab === 'results' && (
         <div className="space-y-3">
           {sortedResults.length === 0 ? (
-            <div className="g-surface p-10 text-center text-xs text-[var(--color-muted)]">
-              <FileText className="w-5 h-5 mx-auto mb-2 opacity-50" />
-              No service results recorded for this file yet.
-            </div>
+            <p className="g-surface px-4 py-6 text-center text-xs text-[var(--color-muted)]">
+              No service has looked at this file yet.
+            </p>
           ) : (
-            sortedResults.map((res, idx) => (
-              <ServiceResultCard
-                key={res.key || `${res.service_name}-${idx}`}
-                result={res}
-                onSelectFile={onSelectFile}
-              />
-            ))
+            <>
+              {withFindings.map((res, idx) => (
+                <ServiceResultCard
+                  key={res.key || `${res.service_name}-${idx}`}
+                  result={res}
+                  onSelectFile={onSelectFile}
+                />
+              ))}
+              {withoutFindings.length > 0 && (
+                <p className="px-1 text-xs text-[var(--color-muted)]">
+                  Nothing found by {withoutFindings.join(', ')}.
+                </p>
+              )}
+            </>
           )}
         </div>
       )}
@@ -581,7 +535,7 @@ export function FileInspector({
               <Loader2 className="w-4 h-4 animate-spin" /> Loading hex dump…
             </div>
           ) : (
-            <div className="p-4 overflow-x-auto bg-[var(--color-paper-inset)] font-mono text-[11px] leading-5 max-h-[540px]">
+            <div className="g-code p-4 overflow-x-auto bg-[var(--color-paper-inset)] text-[11px] leading-5 max-h-[540px]">
               {hexData && hexData.hex_lines.length > 0 ? (
                 <table className="w-full border-collapse">
                   <tbody>
@@ -660,7 +614,7 @@ export function FileInspector({
                     <th className="px-3 py-2 font-medium">String</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--color-rule)] font-mono">
+                <tbody className="g-code divide-y divide-[var(--color-rule)]">
                   {filteredStrings.map((s, idx) => (
                     <tr key={idx} className="g-row-hover">
                       <td className="px-3 py-1 text-[var(--color-muted)] tabular-nums whitespace-nowrap">
@@ -709,7 +663,7 @@ export function FileInspector({
                     className="font-semibold"
                     style={{ color: 'var(--verdict-critical)' }}
                   >
-                    {err.service_name || err.response?.service_name} — {err.error_type || 'ERROR'}
+                    {err.service_name || err.response?.service_name}
                   </span>
                   <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                     {formatRelativeTime(err.created)}
@@ -728,7 +682,7 @@ export function FileInspector({
       <Modal
         open={listModal !== null}
         onClose={() => setListModal(null)}
-        title={listModal === 'badlist' ? 'Add File to Badlist' : 'Add File to Safelist'}
+        title={listModal === 'badlist' ? 'Add to badlist' : 'Add to safelist'}
         subtitle={sha256}
         footer={
           <>
@@ -758,7 +712,7 @@ export function FileInspector({
               ? 'Files matching this hash will be flagged immediately by the SafelistBadlist service with a malicious score.'
               : 'Files matching this hash will be marked safe and short-circuited during future scans.'}
           </p>
-          <Field label="Analyst Reason" compact>
+          <Field label="Reason" compact>
             <input
               type="text"
               value={listReason}
@@ -774,7 +728,7 @@ export function FileInspector({
       <Modal
         open={cdrOpen}
         onClose={() => setCdrOpen(false)}
-        title="Content Disarm & Reconstruction"
+        title="Clean file"
         subtitle={fileName || sha256}
         maxWidth="max-w-3xl"
         footer={
@@ -875,7 +829,7 @@ export function FileInspector({
                   {cdrDisallowed
                     ? 'This file violated the active CDR policy or could not be safely reconstructed. No clean copy was emitted and download is disabled.'
                     : cdrUnsupported
-                      ? 'Structural CDR does not reconstruct this format. No clean copy was generated; use the Raw, ZIP, or CaRT actions in the file header only if you intentionally require the original unsanitized bytes.'
+                      ? 'Gantry cannot make a clean copy of this kind of file. The Download menu has the original.'
                       : cdrReport.modified
                         ? 'Macros, embedded scripts, external templates, and active triggers were stripped from the reconstructed artifact.'
                         : 'The CDR engine parsed this file and confirmed there were no macros, scripts, or unsafe triggers to strip.'}

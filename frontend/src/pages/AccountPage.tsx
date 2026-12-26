@@ -1,6 +1,5 @@
-import { Link } from 'react-router-dom';
 import { useCallback, useEffect, useState } from 'react';
-import { Lock, Moon, Plus, Sun, Trash2 } from 'lucide-react';
+import { Moon, Sun } from 'lucide-react';
 import { authApi, userApi } from '../api/client';
 import type { User } from '../api/types';
 import { useAuth } from '../context/AuthContext';
@@ -10,6 +9,7 @@ import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { ConfirmModal, Modal } from '../components/Modal';
 import { CheckField, Field } from '../components/Field';
+import { SecondFactor } from '../components/SecondFactor';
 import { useConfirm } from '../hooks/useConfirm';
 import { passwordRule, rolesInWords } from '../lib/roles';
 
@@ -42,14 +42,6 @@ export function AccountPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
-
-  const [hasSecondFactor, setHasSecondFactor] = useState<boolean | null>(null);
-  useEffect(() => {
-    authApi
-      .mfaStatus()
-      .then((status) => setHasSecondFactor(status.enabled))
-      .catch(() => {});
-  }, []);
 
   const loadProfile = useCallback(async () => {
     if (!user?.username) return;
@@ -196,24 +188,6 @@ export function AccountPage() {
               <dt className="text-[var(--color-muted)]">Role</dt>
               <dd className="text-[var(--color-ink)]">{rolesInWords(user)}</dd>
             </div>
-            <div className="flex items-center justify-between px-4 py-2.5">
-              <dt className="text-[var(--color-muted)]">Two-factor authentication</dt>
-              <dd>
-                {user?.single_sign_on ? (
-                  <span className="text-[var(--color-ink)]">Up to your identity provider</span>
-                ) : (
-                  <>
-                    {hasSecondFactor !== null && (hasSecondFactor ? 'On' : 'Off')}{' '}
-                    <Link
-                      to="/transfers?tab=identity"
-                      className="ml-1.5 font-medium text-[var(--color-ink)] underline underline-offset-2"
-                    >
-                      {hasSecondFactor ? 'Change' : 'Set up'}
-                    </Link>
-                  </>
-                )}
-              </dd>
-            </div>
           </dl>
         </section>
 
@@ -263,7 +237,7 @@ export function AccountPage() {
           </h2>
           {user?.no_auth && (
             <span className="text-[11px] font-medium text-[var(--color-muted)]">
-              Local no-auth mode
+              Gantry runs without sign-in
             </span>
           )}
         </div>
@@ -339,14 +313,15 @@ export function AccountPage() {
             <button
               type="submit"
               disabled={Boolean(user?.no_auth) || changingPassword}
-              className="g-btn-primary"
+              className="g-btn-secondary"
             >
-              <Lock className="w-3.5 h-3.5" strokeWidth={1.75} />
-              {changingPassword ? 'Updating…' : 'Update password'}
+              {changingPassword ? 'Saving…' : 'Change password'}
             </button>
           </div>
         </form>
       </section>
+
+      <SecondFactor />
 
       {/* API Keys Generator & Ledger */}
       <section className="g-surface overflow-hidden">
@@ -354,16 +329,11 @@ export function AccountPage() {
           <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
             API keys
           </h2>
-          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-            {apiKeys.length} active
-          </span>
         </div>
 
         <div className="p-4 border-b border-[var(--color-rule)] space-y-3.5">
           <p className="text-xs text-[var(--color-muted)]">
-            Authenticate CLI tools, CI pipelines, or MCP clients using{' '}
-            <code className="font-mono text-[var(--color-ink-2)]">X-User</code> +{' '}
-            <code className="font-mono text-[var(--color-ink-2)]">X-Apikey</code> or{' '}
+            For scripts and other programs. They send it as{' '}
             <code className="font-mono text-[var(--color-ink-2)]">Authorization: Bearer &lt;key&gt;</code>.
           </p>
 
@@ -393,9 +363,8 @@ export function AccountPage() {
                 )
               )}
             </fieldset>
-            <button type="submit" disabled={creating} className="g-btn-primary">
-              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-              {creating ? 'Generating…' : 'Generate key'}
+            <button type="submit" disabled={creating} className="g-btn-secondary">
+              {creating ? 'Making…' : 'Make a key'}
             </button>
           </form>
         </div>
@@ -404,9 +373,11 @@ export function AccountPage() {
           <table className="w-full min-w-[540px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2 font-medium">Key name</th>
-                <th className="px-4 py-2 font-medium">Permissions</th>
-                <th className="px-4 py-2 font-medium text-right">Revoke</th>
+                <th className="px-4 py-2 font-medium">Name</th>
+                <th className="px-4 py-2 font-medium">May</th>
+                <th className="px-4 py-2">
+                  <span className="sr-only">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -416,24 +387,17 @@ export function AccountPage() {
                     {name}
                   </td>
                   <td className="px-4 py-2.5 align-middle">
-                    <div className="flex gap-1">
-                      {(rec.acl ?? []).map((p) => (
-                        <span
-                          key={p}
-                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-semibold text-[10px]"
-                        >
-                          {KEY_PERMISSIONS.find(({ perm }) => perm === p)?.label ?? p}
-                        </span>
-                      ))}
-                    </div>
+                    {(rec.acl ?? [])
+                      .map((p) => KEY_PERMISSIONS.find(({ perm }) => perm === p)?.label ?? p)
+                      .join(', ')}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                     <button
                       type="button"
                       onClick={() => setRevokeTarget(name)}
-                      className="g-btn-danger h-7! px-2.5! text-[11px]!"
+                      className="g-btn-ghost h-7! px-2! text-xs! hover:text-[var(--verdict-critical)]!"
+                      aria-label={`Revoke ${name}`}
                     >
-                      <Trash2 className="w-3 h-3" strokeWidth={1.75} />
                       Revoke
                     </button>
                   </td>
@@ -442,7 +406,7 @@ export function AccountPage() {
               {apiKeys.length === 0 && (
                 <tr>
                   <td colSpan={3} className="px-4 py-8 text-center text-[var(--color-muted)]">
-                    No active API keys.
+                    You have no API keys.
                   </td>
                 </tr>
               )}

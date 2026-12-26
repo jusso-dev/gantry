@@ -239,15 +239,15 @@ export function SectionBodyRenderer({
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const entries = Object.entries(parsed);
       return (
-        <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
+        <div className="overflow-x-auto">
           <table className="w-full text-xs border-collapse">
             <tbody className="divide-y divide-[var(--color-rule)]">
               {entries.map(([k, v]) => (
                 <tr key={k} className="g-row-hover">
-                  <td className="px-3 py-1.5 text-[11px] font-medium text-[var(--color-muted)] w-44 align-top bg-[var(--color-paper-2)] border-r border-[var(--color-rule)]">
+                  <td className="py-1.5 pr-4 text-[var(--color-muted)] w-44 align-top">
                     {toTitleCase(k)}
                   </td>
-                  <td className="px-3 py-1.5 text-[11px] tabular-nums text-[var(--color-ink)] break-all">
+                  <td className="py-1.5 tabular-nums text-[var(--color-ink)] break-all">
                     {renderCellValue(v)}
                   </td>
                 </tr>
@@ -263,15 +263,15 @@ export function SectionBodyRenderer({
     const parsed = safeParseJson<Array<[string, unknown]>>(body);
     if (Array.isArray(parsed)) {
       return (
-        <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
+        <div className="overflow-x-auto">
           <table className="w-full text-xs border-collapse">
             <tbody className="divide-y divide-[var(--color-rule)]">
               {parsed.map((pair, i) => (
                 <tr key={i} className="g-row-hover">
-                  <td className="px-3 py-1.5 text-[11px] font-medium text-[var(--color-muted)] w-44 align-top bg-[var(--color-paper-2)] border-r border-[var(--color-rule)]">
+                  <td className="py-1.5 pr-4 text-[var(--color-muted)] w-44 align-top">
                     {toTitleCase(String(pair?.[0] ?? ''))}
                   </td>
-                  <td className="px-3 py-1.5 text-[11px] tabular-nums text-[var(--color-ink)] break-all">
+                  <td className="py-1.5 tabular-nums text-[var(--color-ink)] break-all">
                     {renderCellValue(pair?.[1])}
                   </td>
                 </tr>
@@ -294,14 +294,14 @@ export function SectionBodyRenderer({
       }
       const cols = Array.from(colSet);
       return (
-        <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-auto max-h-96">
+        <div className="overflow-auto max-h-96">
           <table className="w-full text-xs text-left border-collapse">
             <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)]">
               <tr>
                 {cols.map((col) => (
                   <th
                     key={col}
-                    className="px-3 py-2 text-[10px] font-medium text-[var(--color-muted)] whitespace-nowrap"
+                    className="py-1.5 pr-4 text-[11px] font-medium text-[var(--color-muted)] whitespace-nowrap"
                   >
                     {toTitleCase(col)}
                   </th>
@@ -314,7 +314,7 @@ export function SectionBodyRenderer({
                   {cols.map((col) => (
                     <td
                       key={col}
-                      className="px-3 py-1.5 text-[11px] text-[var(--color-ink)] break-words max-w-xs tabular-nums"
+                      className="py-1.5 pr-4 text-[var(--color-ink)] break-words max-w-xs tabular-nums"
                     >
                       {renderCellValue(row?.[col])}
                     </td>
@@ -332,7 +332,7 @@ export function SectionBodyRenderer({
     const parsed = safeParseJson(body);
     if (parsed !== null) {
       return (
-        <div className="p-3 rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-x-auto max-h-96">
+        <div className="overflow-x-auto max-h-96">
           <JsonNode value={parsed} />
         </div>
       );
@@ -392,7 +392,7 @@ export function SectionBodyRenderer({
     };
 
     return (
-      <ul className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] divide-y divide-[var(--color-rule)] overflow-hidden">
+      <ul className="divide-y divide-[var(--color-rule)]">
         {items.map((item, i) => {
           const rawUrl = String(item.url ?? '').trim();
           const safeHttp = isSafeHttpUrl(rawUrl);
@@ -400,7 +400,7 @@ export function SectionBodyRenderer({
           return (
             <li
               key={i}
-              className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
+              className="flex items-center justify-between gap-2 py-1.5 text-xs"
             >
               <div className="inline-flex items-center gap-1.5 min-w-0">
                 <ExternalLink

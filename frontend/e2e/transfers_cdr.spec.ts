@@ -174,8 +174,8 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     await page.goto('/transfers');
     await expect(page.getByRole('heading', { name: 'Transfers' })).toBeVisible();
 
-    await page.getByRole('tab', { name: /Policies & submit/i }).click();
-    await expect(page.getByRole('heading', { name: 'Send a file' })).toBeVisible();
+    await page.getByRole('tab', { name: 'Send a file' }).click();
+    await page.getByLabel('Why the file is needed').fill('Browser test');
 
     const policySelect = page.locator('label:has-text("Transfer policy") + select').first();
     const srcClsSelect = page.locator('label:has-text("Marking of the file") + select').first();

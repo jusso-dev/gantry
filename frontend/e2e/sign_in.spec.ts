@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 
+const ADMIN_USER = process.env.GANTRY_E2E_USER || 'admin';
 const ADMIN_PASS = process.env.GANTRY_E2E_PASS || 'e2e-test-password-123';
 
 const envelope = (api_response: unknown) => ({
@@ -14,6 +15,7 @@ async function offerProvider(page: Page) {
 
 async function signIn(page: Page) {
   await page.goto('/');
+  await page.locator('#login-username').fill(ADMIN_USER);
   await page.locator('#login-password').fill(ADMIN_PASS);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
@@ -122,10 +124,10 @@ test('the console offers a working single sign-on form, and no SAML or directory
   page,
 }) => {
   await signIn(page);
-  await page.goto('/transfers');
-  await page.getByRole('tab', { name: /identity/i }).click();
-  await expect(page.getByRole('heading', { name: 'Single sign-on' })).toBeVisible();
-  await expect(page.getByLabel('Provider protocol').getByRole('option')).toHaveCount(2);
+  await page.goto('/admin/users');
+  await page.getByRole('tab', { name: 'Single sign-on' }).click();
+  await page.getByRole('button', { name: 'Add provider' }).click();
+  await expect(page.getByLabel('Protocol').getByRole('option', { includeHidden: true })).toHaveCount(2);
   await expect(page.getByText(/LDAP|SAML/)).toHaveCount(0);
 
   let saved: Record<string, unknown> = {};
@@ -133,11 +135,15 @@ test('the console offers a working single sign-on form, and no SAML or directory
     saved = route.request().postDataJSON();
     return route.fulfill(envelope(saved));
   });
-  await page.getByPlaceholder('keycloak-gov').fill('agency');
-  await page.getByPlaceholder(/login\.microsoftonline\.com/).fill('https://idp.example');
-  await page.getByPlaceholder('gantry-web').fill('client');
+  await page.getByLabel('Name').fill('Agency');
+  // An address for people of every tenant needs to know which of them may come in.
+  await page.getByLabel('Issuer URL').fill('https://login.microsoftonline.com/common/v2.0');
+  await expect(page.getByLabel('Entra tenants that may sign in')).toBeVisible();
+  await page.getByLabel('Issuer URL').fill('https://idp.example');
+  await expect(page.getByLabel('Entra tenants that may sign in')).toHaveCount(0);
+  await page.getByLabel('Client ID').fill('client');
   await page.getByLabel(/Create an account when someone first signs in/).check();
-  await page.getByRole('button', { name: 'Save OIDC provider' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => saved.allow_jit_provisioning).toBe(true);
   expect(saved.scopes).toEqual(['openid', 'profile', 'email']);
   expect(saved).not.toHaveProperty('client_secret_env');

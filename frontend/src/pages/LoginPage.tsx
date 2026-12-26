@@ -36,7 +36,7 @@ function takeSsoError(): string | null {
 export function LoginPage() {
   const { login, signedOutNotice } = useAuth();
   const { theme, toggleTheme } = useTheme();
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [mfaStep, setMfaStep] = useState(false);
   const [useRecovery, setUseRecovery] = useState(false);
@@ -142,11 +142,6 @@ export function LoginPage() {
             <h1 className="text-[17px] font-semibold tracking-[-0.015em] text-[var(--color-ink)]">
               Sign in
             </h1>
-            <p className="text-xs text-[var(--color-muted)] mt-1">
-              {ssoProviders.length > 0
-                ? 'Use your Gantry password or your organisation’s sign-in.'
-                : 'Use your operator credentials to continue.'}
-            </p>
           </div>
 
           {signedOutNotice && !error && (
@@ -287,13 +282,9 @@ export function LoginPage() {
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)] leading-relaxed">
-          <span>
-            Bootstrap password:{' '}
-            <code className="font-mono text-[var(--color-ink-2)]">GANTRY_ADMIN_PASSWORD</code>
-          </span>
+        <div className="text-[11px]">
           <Link to="/docs" className="text-[var(--color-link)] hover:underline whitespace-nowrap">
-            Documentation →
+            Documentation
           </Link>
         </div>
       </div>

@@ -1519,7 +1519,7 @@ pub async fn av_health(
             "reachable": true,
             "fail_closed": true,
             "status": "healthy",
-            "detail": format!("{yara_rule_count} active YARA signature rule(s) in pure-Rust engine"),
+            "detail": if yara_rule_count == 1 { "1 rule".to_string() } else { format!("{yara_rule_count} rules") },
             "env_hint": "Always active (manage rules in Signatures)",
             "testable": true,
         }),

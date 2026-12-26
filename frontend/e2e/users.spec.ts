@@ -21,7 +21,7 @@ test('an administrator makes somebody an approver, and later closes the account'
 
   await page.getByRole('button', { name: 'Create user' }).click();
   await dialog.getByLabel('Username').fill(name);
-  await dialog.getByLabel('Initial Password').fill(password);
+  await dialog.getByLabel('First password').fill(password);
   await dialog.getByLabel('Ask for a new password at first sign-in').uncheck();
   await dialog.getByRole('button', { name: 'Create user' }).click();
   await expect(row).toContainText('Never');
@@ -29,7 +29,7 @@ test('an administrator makes somebody an approver, and later closes the account'
 
   await row.getByRole('button', { name: `Edit ${name}` }).click();
   await dialog.getByLabel('Approver').check();
-  await dialog.getByLabel('Full Name').fill('Robin Reviewer');
+  await dialog.getByLabel('Name', { exact: true }).fill('Robin Reviewer');
   // Giving somebody more access signs nobody out, so nothing is asked.
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(row).toContainText('Robin Reviewer');
@@ -107,8 +107,8 @@ test('the page stays where it is behind a dialog', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 320 });
   await signIn(page, ADMIN_USER, ADMIN_PASS);
   await expect(page).not.toHaveURL(/\/login$/);
-  await page.goto('/status');
-  const opener = page.getByRole('button', { name: 'Add sink' }).first();
+  await page.goto('/manage/services');
+  const opener = page.getByRole('button', { name: 'Configure' }).last();
   await opener.scrollIntoViewIfNeeded();
   const nav = page.getByRole('navigation').first();
   const before = { scroll: await page.evaluate(() => window.scrollY), nav: await nav.boundingBox() };

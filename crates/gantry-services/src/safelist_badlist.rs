@@ -61,7 +61,7 @@ impl GantryService for SafelistBadlistService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Checks file hashes against the known badlist (+1000) and safelist (-1000, drops file unless deep_scan is enabled).",
+            "Checks the hash of a file against the safelist and the badlist.",
             "Filtering",
             ServiceStage::Filter,
             ".*",

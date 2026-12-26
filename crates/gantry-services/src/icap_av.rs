@@ -614,7 +614,7 @@ impl GantryService for IcapMultiAvService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Outbound RFC 3507 ICAP Multi-AV orchestrator connecting Gantry to customer-licensed commercial AV appliances (Sophos, ESET, Symantec/Broadcom, Trellix, Trend Micro, C-ICAP) with parallel consensus & fail-closed enforcement.",
+            "Scans files with antivirus products that speak ICAP, such as Sophos, ESET, Symantec, Trellix, and Trend Micro.",
             "Antivirus",
             ServiceStage::Core,
             ".*",

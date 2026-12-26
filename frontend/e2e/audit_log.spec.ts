@@ -35,7 +35,7 @@ test('the audit log says what changed, and reaches back to the first entry', asy
   await page.locator('#login-password').fill(ADMIN_PASS);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page).not.toHaveURL(/\/login$/);
-  await page.goto('/status');
+  await page.goto('/status?tab=audit');
   const section = page.locator('section', { hasText: 'Security audit log' });
 
   await expect(section.getByText('Newest 50 of 120')).toBeVisible();

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { Tabs } from '../components/Tabs';
 import { userApi } from '../api/client';
 import type { User } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
@@ -9,10 +10,14 @@ import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { AccountDialog } from '../components/AccountDialog';
 import { ConfirmModal } from '../components/Modal';
+import { SingleSignOn } from '../components/SingleSignOn';
+import { useUrlValue } from '../hooks/useUrlValue';
 
 export function UsersPage() {
   const { user: currentUser } = useAuth();
   const toast = useToast();
+  const [tab, setTab] = useUrlValue('tab', 'accounts');
+  const isAboutSignOn = tab === 'sign-on';
 
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
@@ -74,15 +79,7 @@ export function UsersPage() {
             </p>
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="g-btn-secondary"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
-            Refresh
-          </button>
+        {!isAboutSignOn && (
           <button
             type="button"
             disabled={currentUser?.second_factor_missing}
@@ -92,9 +89,22 @@ export function UsersPage() {
             <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
             Create user
           </button>
-        </div>
+        )}
       </div>
 
+      <Tabs
+        label="Users"
+        tabs={[
+          { id: 'accounts', label: 'Accounts' },
+          { id: 'sign-on', label: 'Single sign-on' },
+        ]}
+        selected={isAboutSignOn ? 'sign-on' : 'accounts'}
+        onSelect={setTab}
+      />
+
+      {isAboutSignOn ? (
+        <SingleSignOn />
+      ) : (
       <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[640px] text-xs text-left border-collapse">
@@ -163,7 +173,7 @@ export function UsersPage() {
               {!loading && users.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
-                    No operator accounts found.
+                    There are no accounts.
                   </td>
                 </tr>
               )}
@@ -171,6 +181,7 @@ export function UsersPage() {
           </table>
         </div>
       </div>
+      )}
 
       {editing && (
         <AccountDialog
@@ -185,14 +196,12 @@ export function UsersPage() {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={confirmDelete}
-        title="Delete Operator Account"
+        title="Delete this user?"
         confirmLabel={deleting ? 'Deleting…' : 'Delete user'}
         busy={deleting}
         message={
           <>
-            Permanently delete operator account{' '}
-            <span className="font-semibold text-[var(--color-ink)]">{deleteTarget}</span> and
-            revoke all active sessions and API keys?
+            <strong>{deleteTarget}</strong> is signed out, and their API keys stop working. This cannot be undone.
           </>
         }
       />

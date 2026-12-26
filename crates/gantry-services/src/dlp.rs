@@ -4726,7 +4726,7 @@ impl GantryService for ProactiveDlpService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust Proactive Data Loss Prevention (DLP) scanner detecting credentials, financial numbers, government IDs, PII, and custom regex rules with checksum validation.",
+            "Finds passwords and keys, card and account numbers, government IDs, and personal data.",
             "Data Loss Prevention",
             ServiceStage::Core,
             ".*",

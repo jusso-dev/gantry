@@ -29,13 +29,11 @@ import { Modal } from '../components/Modal';
 import { useConfirm } from '../hooks/useConfirm';
 import { NumberInput } from '../components/NumberInput';
 
-type RiskLevel = 'High' | 'Medium' | 'Low';
 
 interface RuleDefinition<K extends string> {
   key: K;
   label: string;
   description: string;
-  risk: RiskLevel;
 }
 
 const BUILTIN_NAMES = new Set(['default', 'strict', 'permissive']);
@@ -46,149 +44,125 @@ const PDF_RULES: Array<RuleDefinition<keyof PdfPolicy>> = [
   {
     key: 'javascript',
     label: 'JavaScript',
-    description: 'Embedded /JS and /JavaScript streams capable of client-side exploitation or phishing redirects.',
-    risk: 'High',
+    description: 'Code that runs when somebody opens or uses the PDF.',
   },
   {
     key: 'actions',
-    label: 'Active Actions',
-    description: 'Automatic triggers including /OpenAction, /AA, /Launch, and /SubmitForm command execution hooks.',
-    risk: 'High',
+    label: 'Active actions',
+    description: 'Things that a PDF does by itself, such as starting a program or sending a form.',
   },
   {
     key: 'acroform',
-    label: 'AcroForm / XFA',
-    description: 'Interactive PDF forms and dynamic XML Forms Architecture payloads frequently abused in exploits.',
-    risk: 'Medium',
+    label: 'Forms',
+    description: 'Fields to fill in, including the XFA kind.',
   },
   {
     key: 'embedded_files',
-    label: 'Embedded Files',
-    description: 'File attachments (/EmbeddedFiles, /FileAttachment) used to smuggle droppers inside benign PDFs.',
-    risk: 'High',
+    label: 'Attached files',
+    description: 'Files inside the PDF.',
   },
   {
     key: 'external_links',
-    label: 'External Links',
-    description: 'Outbound /URI and /GoToR annotations pointing to external credential-harvesting or SMB servers.',
-    risk: 'Medium',
+    label: 'Links to the outside',
+    description: 'Links to web pages and to files on other computers.',
   },
   {
     key: 'internal_hyperlinks',
-    label: 'Internal Hyperlinks',
-    description: 'Internal /GoTo destination links and cross-page navigation annotations within the PDF.',
-    risk: 'Low',
+    label: 'Links inside the document',
+    description: 'Links from one page to another.',
   },
   {
     key: 'embedded_images',
-    label: 'Embedded Images',
-    description: 'Raster image XObjects inside PDF pages that may carry malformed decoder streams or steganography.',
-    risk: 'Low',
+    label: 'Pictures',
+    description: 'Pictures on the pages. Sanitise makes them anew.',
   },
   {
     key: 'digital_signatures',
-    label: 'Digital Signatures',
-    description: 'Cryptographic /Sig dictionaries and byte-range signatures invalidated during structural rebuild.',
-    risk: 'Medium',
+    label: 'Digital signatures',
+    description: 'A cleaned PDF is another file, so its signatures are no longer valid.',
   },
   {
     key: 'value_outside_reasonable_limits',
-    label: 'Out-of-Range Values',
-    description: 'Abnormal numeric coordinates, extreme recursion depths, or oversized dictionary fields targeting parsers.',
-    risk: 'Medium',
+    label: 'Extreme values',
+    description: 'Numbers and nesting far beyond what real documents have, meant to crash a reader.',
   },
   {
     key: 'metadata',
-    label: 'Metadata',
-    description: 'Document /Info dictionary and XMP XML streams containing author names, host paths, and tool versions.',
-    risk: 'Low',
+    label: 'Document details',
+    description: 'Author, program, dates, and paths.',
   },
 ];
 
 const OOXML_RULES: Array<RuleDefinition<Exclude<keyof OoxmlPolicy, 'dde_connections'>>> = [
   {
     key: 'macros',
-    label: 'VBA Macros',
-    description: 'Binary vbaProject.bin and macro-enabled parts that execute arbitrary code on Office open.',
-    risk: 'High',
+    label: 'Macros',
+    description: 'VBA code, which can do anything that the user can.',
   },
   {
     key: 'activex',
-    label: 'ActiveX Controls',
-    description: 'Embedded ActiveX control XML/binary definitions capable of COM object instantiation.',
-    risk: 'High',
+    label: 'ActiveX controls',
+    description: 'Small programs inside the document.',
   },
   {
     key: 'embedded_files',
-    label: 'Embedded OLE Files',
-    description: 'Embedded packages, OLE objects, and nested binaries stored in word/xl/ppt embeddings folders.',
-    risk: 'High',
+    label: 'Embedded files',
+    description: 'Other files inside the document.',
   },
   {
     key: 'external_links',
-    label: 'External Links & Templates',
-    description: 'External relationship targets (TargetMode="External") and remote attached document templates.',
-    risk: 'High',
+    label: 'Outside links and templates',
+    description: 'Links to web pages, and content or templates that are loaded from elsewhere.',
   },
   {
     key: 'internal_hyperlinks',
-    label: 'Internal Hyperlinks',
-    description: 'Intra-document bookmark, slide, and worksheet hyperlink references.',
-    risk: 'Low',
+    label: 'Links inside the document',
+    description: 'Links to bookmarks, slides, and sheets.',
   },
   {
     key: 'dde',
-    label: 'DDE & Data Connections',
-    description: 'Dynamic Data Exchange fields, external workbook connections, and query tables.',
-    risk: 'High',
+    label: 'Data connections',
+    description: 'DDE, queries, and links to other workbooks. They can run commands.',
   },
   {
     key: 'field_codes',
-    label: 'Field Codes',
-    description: 'Dynamic Word/Office field instructions (INCLUDEPICTURE, INCLUDETEXT, DDEAUTO) evaluated on load.',
-    risk: 'High',
+    label: 'Fields that load content',
+    description: 'Fields that fetch pictures, text, or data when the document opens.',
   },
   {
     key: 'embedded_images',
-    label: 'Embedded Images',
-    description: 'Media images embedded under word/media, xl/media, or ppt/media that can be sanitised or stripped.',
-    risk: 'Low',
+    label: 'Pictures',
+    description: 'Pictures in the document. Sanitise makes them anew.',
   },
   {
     key: 'embedded_fonts',
-    label: 'Embedded Fonts',
-    description: 'Obfuscated TrueType/OpenType font binaries embedded in the package (font parser attack surface).',
-    risk: 'Medium',
+    label: 'Embedded fonts',
+    description: 'Damaged fonts can attack the program that shows them.',
   },
   {
     key: 'review_comments',
-    label: 'Review Comments',
-    description: 'Author annotations and comment threads that can leak internal review discussions.',
-    risk: 'Low',
+    label: 'Comments',
+    description: 'What reviewers wrote, and who they are.',
   },
   {
     key: 'tracked_changes',
-    label: 'Tracked Changes',
-    description: 'Revision history (ins/del markup) preserving deleted drafts and editor identities.',
-    risk: 'Low',
+    label: 'Tracked changes',
+    description: 'Text that was deleted or changed, and by whom.',
   },
   {
     key: 'hidden_data',
-    label: 'Hidden Data & Sheets',
-    description: 'Very-hidden Excel worksheets, hidden slides, and custom XML parts invisible during normal viewing.',
-    risk: 'Medium',
+    label: 'Hidden sheets and data',
+    description: 'Hidden sheets, slides, and data that nobody sees in the document.',
   },
   {
     key: 'digital_signatures',
-    label: 'Digital Signatures',
-    description: 'OOXML _xmlsignatures parts invalidated once active elements are stripped during rebuild.',
-    risk: 'Medium',
+    label: 'Digital signatures',
+    description: 'A cleaned document is another file, so its signatures are no longer valid.',
   },
   {
     key: 'metadata',
-    label: 'Document Metadata',
-    description: 'Core, app, and custom document properties exposing internal authors, revisions, and org info.',
-    risk: 'Low',
+    label: 'Document details',
+    description: 'Author, company, dates, and versions.',
   },
 ];
 
@@ -196,104 +170,89 @@ const HTML_SVG_RULES: Array<RuleDefinition<keyof HtmlSvgPolicy>> = [
   {
     key: 'scripts',
     label: 'Scripts',
-    description: 'Inline or external <script> elements executing arbitrary JavaScript in browser or preview contexts.',
-    risk: 'High',
+    description: 'Code that runs when the page or picture is shown.',
   },
   {
     key: 'embedded_objects',
-    label: 'Embedded Objects / Iframes',
-    description: '<iframe>, <object>, <embed>, and <foreignObject> containers loading active or remote content.',
-    risk: 'High',
+    label: 'Embedded pages and objects',
+    description: 'Frames and objects that load other content.',
   },
   {
     key: 'event_handlers',
-    label: 'Inline Event Handlers',
-    description: 'DOM attributes such as onload, onerror, onclick, and onmouseover used for XSS and SVG payload triggers.',
-    risk: 'High',
+    label: 'Event handlers',
+    description: 'Code that runs on a click, or as soon as the page loads.',
   },
   {
     key: 'external_uris',
-    label: 'External / JS URIs',
-    description: 'javascript:, data:, vbscript:, and remote external xlink:href / src references.',
-    risk: 'Medium',
+    label: 'Outside addresses',
+    description: 'Links and content from elsewhere, and links that run code.',
   },
   {
     key: 'xml_entities',
-    label: 'XML Entities / DTD',
-    description: 'DOCTYPE declarations and ENTITY definitions vulnerable to XXE data exfiltration and entity expansion.',
-    risk: 'High',
+    label: 'XML entities',
+    description: 'Definitions that can read files of the server, or grow until it runs out of memory.',
   },
 ];
 
 const IMAGE_RULES: Array<RuleDefinition<keyof ImagePolicy>> = [
   {
     key: 'metadata',
-    label: 'EXIF / XMP / Text Metadata',
-    description: 'APP1 EXIF, XMP, ICC comment segments, GIF/WebP metadata, and PNG tEXt/zTXt/iTXt chunks.',
-    risk: 'Low',
+    label: 'Picture details',
+    description: 'Where, when, and with which camera a picture was taken, and notes in it.',
   },
   {
     key: 'trailing_data',
-    label: 'Trailing Polyglot Data',
-    description: 'Appended bytes after image terminators (JPEG EOI, PNG IEND, GIF trailer) used to hide payloads.',
-    risk: 'High',
+    label: 'Data after the end',
+    description: 'Anything that follows the picture in the file, a place to hide a second file.',
   },
   {
     key: 'qr_codes',
-    label: 'QR Codes',
-    description: 'Codes in pictures, PDFs, and Office documents. People open their links on a phone, without seeing where they lead. Sanitise paints over them.',
-    risk: 'Medium',
+    label: 'QR codes',
+    description: 'In pictures, PDFs, and Office documents. People open them on a phone without seeing where they lead. Sanitise paints over them.',
   },
 ];
 
 const TEXT_RULES: Array<RuleDefinition<keyof TextPolicy>> = [
   {
     key: 'hidden_ai_instructions',
-    label: 'Hidden Instructions for an AI',
-    description: 'White, tiny, or invisible text that tells an AI what to do. An assistant that reads the file may follow it. Sanitise takes it out, and blocks the file if that is not possible.',
-    risk: 'High',
+    label: 'Hidden instructions for an AI',
+    description: 'White, tiny, or invisible text that tells an AI what to do. Sanitise takes it out, and blocks the file if that is not possible.',
   },
   {
     key: 'security_labels',
-    label: 'Security Labels',
-    description: 'Labels of Microsoft Purview and STANAG 4774 in Office files and PDFs. Allow keeps them, so that other systems still know how to handle the file.',
-    risk: 'Low',
+    label: 'Security labels',
+    description: 'Labels of Microsoft Purview and STANAG 4774. Allow keeps them, so that other systems still know how to handle the file.',
   },
 ];
 
 const MODEL_RULES: Array<RuleDefinition<keyof ModelPolicy>> = [
   {
     key: 'pickles',
-    label: 'Models That Can Run Code',
-    description: 'PyTorch models and other Python pickles, which can run code when they are opened. Sanitise keeps the weights, converts them to safetensors, and blocks the file if that is not possible.',
-    risk: 'High',
+    label: 'Models that can run code',
+    description: 'PyTorch models and other Python pickles. Sanitise keeps the weights and makes safetensors of them, and blocks the file if that is not possible.',
   },
   {
     key: 'chat_templates',
-    label: 'Manipulated Chat Templates',
-    description: 'Templates in language models that run code, wait for certain words, or tell the model to work against its user. Sanitise takes them out.',
-    risk: 'High',
+    label: 'Manipulated chat templates',
+    description: 'Templates that run code, wait for certain words, or tell the model to work against its user.',
   },
   {
     key: 'metadata',
-    label: 'Notes in Models',
+    label: 'Notes in models',
     description: 'Who made the model, from what, and how it was trained.',
-    risk: 'Low',
   },
 ];
 
 const MEDIA_RULES: Array<RuleDefinition<keyof MediaPolicy>> = [
   {
     key: 'metadata',
-    label: 'Notes on Recordings',
+    label: 'Notes on recordings',
     description: 'Where and when something was recorded, with which device, by whom, and its title.',
-    risk: 'Medium',
   },
   {
     key: 'other_tracks',
-    label: 'Other Tracks',
-    description: 'Subtitles, chapters, places for each moment, and time codes. Nobody checks what they say, and many players do not show them.',
-    risk: 'Medium',
+    label: 'Other tracks',
+    description: 'Subtitles, chapters, places, and time codes. Many players do not show them.',
   },
 ];
 
@@ -345,24 +304,6 @@ function buildSavePayload(policy: CdrPolicy): CdrPolicy {
   };
 }
 
-function RiskBadge({ risk }: { risk: RiskLevel | string }) {
-  const norm = risk.toLowerCase();
-  const cls =
-    norm === 'high' || norm === 'critical'
-      ? 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-      : norm === 'medium'
-        ? 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]'
-        : 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]';
-
-  return (
-    <span
-      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${cls}`}
-    >
-      {risk}
-    </span>
-  );
-}
-
 function ActionSegmentedControl({
   value,
   onChange,
@@ -385,7 +326,7 @@ function ActionSegmentedControl({
       id: 'sanitise',
       label: 'Sanitise',
       activeClass:
-        'bg-[var(--color-accent)] text-[var(--color-accent-ink)] border-[var(--color-accent)] font-semibold',
+        'bg-[var(--color-paper-2)] text-[var(--color-ink)] border-[var(--color-rule-strong)] font-semibold',
     },
     {
       id: 'disallow',
@@ -960,7 +901,7 @@ export function PoliciesPage() {
 
             {/* Category 2: Microsoft Office (OOXML) */}
             <PolicyMatrixSection
-              title="Microsoft Office (OOXML)"
+              title="Microsoft Office"
               rules={OOXML_RULES}
               values={draft.ooxml}
               disabled={!isAdmin}
@@ -971,7 +912,7 @@ export function PoliciesPage() {
 
             {/* Category 3: HTML & SVG */}
             <PolicyMatrixSection
-              title="HTML & SVG"
+              title="HTML and SVG"
               rules={HTML_SVG_RULES}
               values={draft.html_svg}
               disabled={!isAdmin}
@@ -982,7 +923,7 @@ export function PoliciesPage() {
 
             {/* Category 4: Images */}
             <PolicyMatrixSection
-              title="Images (JPEG / PNG / GIF / BMP / WebP)"
+              title="Pictures"
               rules={IMAGE_RULES}
               values={draft.images}
               disabled={!isAdmin}
@@ -993,7 +934,7 @@ export function PoliciesPage() {
 
             {/* Category 5: Text */}
             <PolicyMatrixSection
-              title="Text & Labels"
+              title="Text and labels"
               rules={TEXT_RULES}
               values={draft.text}
               disabled={!isAdmin}
@@ -1004,7 +945,7 @@ export function PoliciesPage() {
 
             {/* Category 6: AI models */}
             <PolicyMatrixSection
-              title="AI Models"
+              title="AI models"
               rules={MODEL_RULES}
               values={draft.model}
               disabled={!isAdmin}
@@ -1015,7 +956,7 @@ export function PoliciesPage() {
 
             {/* Category 7: Video, sound, and pictures of phones */}
             <PolicyMatrixSection
-              title="Video, Sound & Phone Pictures"
+              title="Video, sound, and phone pictures"
               rules={MEDIA_RULES}
               values={draft.media}
               disabled={!isAdmin}
@@ -1032,9 +973,6 @@ export function PoliciesPage() {
                     Archives (ZIP)
                   </h2>
                 </div>
-                <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
-                  10 controls
-                </span>
               </div>
 
               <div className="divide-y divide-[var(--color-rule)]">
@@ -1042,19 +980,18 @@ export function PoliciesPage() {
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--color-ink)]">
-                        Recursive CDR
+                      <span className="text-xs font-medium text-[var(--color-ink)]">
+                        Clean files in archives
                       </span>
-                      <RiskBadge risk="High" />
                     </div>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Unpack archive members, apply this CDR policy recursively to every supported file, and rebuild a clean ZIP.
+                      Every file in an archive is cleaned with this policy, and a new ZIP is made of them.
                     </p>
                   </div>
                   <BooleanToggleButton
                     checked={draft.archive.recursive}
                     disabled={!isAdmin}
-                    ariaLabel="Archives — Recursive CDR"
+                    ariaLabel="Clean files in archives"
                     onToggle={() =>
                       updateDraft((p) => ({
                         ...p,
@@ -1064,18 +1001,17 @@ export function PoliciesPage() {
                   />
                 </div>
 
-                {/* Numeric Bounds: Max Depth, Max Files, Max Uncompressed MB, Max Nested Archives */}
+                {/* Numeric Bounds: Archives in archives, Most files in an archive, Max Uncompressed MB, Most archives inside */}
                 <div className="px-4 py-3 grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <label htmlFor="archive-max-depth" className="text-xs font-semibold text-[var(--color-ink)]">
-                          Max Depth
+                        <label htmlFor="archive-max-depth" className="text-xs font-medium text-[var(--color-ink)]">
+                          Archives in archives
                         </label>
-                        <RiskBadge risk="Medium" />
                       </div>
                       <p className="text-[11px] text-[var(--color-muted)]">
-                        Maximum nested archive depth before halting recursion (zip-bomb guard).
+                        How deep Gantry looks.
                       </p>
                     </div>
                     <NumberInput
@@ -1092,13 +1028,12 @@ export function PoliciesPage() {
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <label htmlFor="archive-max-files" className="text-xs font-semibold text-[var(--color-ink)]">
-                          Max Files
+                        <label htmlFor="archive-max-files" className="text-xs font-medium text-[var(--color-ink)]">
+                          Most files in an archive
                         </label>
-                        <RiskBadge risk="Medium" />
                       </div>
                       <p className="text-[11px] text-[var(--color-muted)]">
-                        Maximum member count processed per archive submission.
+                        An archive with more is not cleaned.
                       </p>
                     </div>
                     <NumberInput
@@ -1115,13 +1050,12 @@ export function PoliciesPage() {
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <label htmlFor="archive-max-uncompressed" className="text-xs font-semibold text-[var(--color-ink)]">
-                          Max Uncompressed (MB)
+                        <label htmlFor="archive-max-uncompressed" className="text-xs font-medium text-[var(--color-ink)]">
+                          Largest size when unpacked (MB)
                         </label>
-                        <RiskBadge risk="High" />
                       </div>
                       <p className="text-[11px] text-[var(--color-muted)]">
-                        Cumulative decompressed byte ceiling across all archive entries.
+                        All files of an archive together.
                       </p>
                     </div>
                     <NumberInput
@@ -1138,13 +1072,12 @@ export function PoliciesPage() {
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <label htmlFor="archive-max-nested" className="text-xs font-semibold text-[var(--color-ink)]">
-                          Max Nested Archives
+                        <label htmlFor="archive-max-nested" className="text-xs font-medium text-[var(--color-ink)]">
+                          Most archives inside
                         </label>
-                        <RiskBadge risk="Medium" />
                       </div>
                       <p className="text-[11px] text-[var(--color-muted)]">
-                        Total nested archive containers unpacked within a single top-level archive.
+                        Counted at every depth.
                       </p>
                     </div>
                     <NumberInput
@@ -1159,17 +1092,16 @@ export function PoliciesPage() {
                   </div>
                 </div>
 
-                {/* Executables Inside Archive */}
+                {/* Programs */}
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5 pr-2">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--color-ink)]">
-                        Executables Inside Archive
+                      <span className="text-xs font-medium text-[var(--color-ink)]">
+                        Programs
                       </span>
-                      <RiskBadge risk="High" />
                     </div>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Handling for PE, ELF, Mach-O, script, and installer binaries discovered inside ZIP archives.
+                      Programs, scripts, and installers in an archive.
                     </p>
                   </div>
                   <ActionSegmentedControl
@@ -1181,21 +1113,20 @@ export function PoliciesPage() {
                         archive: { ...p.archive, executables: next },
                       }))
                     }
-                    ariaLabel="Archives — Executables Inside Archive"
+                    ariaLabel="Programs in archives"
                   />
                 </div>
 
-                {/* Unsafe Entry Paths / Zip Slip */}
+                {/* Unsafe paths */}
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5 pr-2">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--color-ink)]">
-                        Unsafe Entry Paths / Zip Slip
+                      <span className="text-xs font-medium text-[var(--color-ink)]">
+                        Unsafe paths
                       </span>
-                      <RiskBadge risk="High" />
                     </div>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Directory traversal (../), absolute paths, drive prefixes, or null-byte paths inside archive headers.
+                      Names that would write a file outside the folder that it is unpacked to.
                     </p>
                   </div>
                   <ActionSegmentedControl
@@ -1207,21 +1138,20 @@ export function PoliciesPage() {
                         archive: { ...p.archive, unsafe_entry_paths: next },
                       }))
                     }
-                    ariaLabel="Archives — Unsafe Entry Paths / Zip Slip"
+                    ariaLabel="Unsafe paths in archives"
                   />
                 </div>
 
-                {/* On Disallowed Member */}
+                {/* Files that are not allowed */}
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5 pr-2">
                     <div className="flex items-center gap-2">
-                      <label htmlFor="archive-on-disallowed" className="text-xs font-semibold text-[var(--color-ink)]">
-                        On Disallowed Member
+                      <label htmlFor="archive-on-disallowed" className="text-xs font-medium text-[var(--color-ink)]">
+                        Files that are not allowed
                       </label>
-                      <RiskBadge risk="High" />
                     </div>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Action when a nested member violates policy: strip the offending member or block the entire archive.
+                      What happens to an archive with a file in it that is not allowed.
                     </p>
                   </div>
                   <select
@@ -1239,9 +1169,9 @@ export function PoliciesPage() {
                     }
                     className="g-input w-auto min-w-[210px] h-8 text-xs shrink-0"
                   >
-                    <option value="sanitise">Remove disallowed member</option>
-                    <option value="disallow">Disallow entire archive</option>
-                    <option value="allow">Pass through unchanged</option>
+                    <option value="sanitise">Take the file out</option>
+                    <option value="disallow">Block the archive</option>
+                    <option value="allow">Leave the file as it is</option>
                   </select>
                 </div>
 
@@ -1249,19 +1179,18 @@ export function PoliciesPage() {
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--color-ink)]">
-                        Write manifest.json
+                      <span className="text-xs font-medium text-[var(--color-ink)]">
+                        List of files
                       </span>
-                      <RiskBadge risk="Low" />
                     </div>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Include a structured manifest.json inside the rebuilt archive listing every rebuilt and failed member.
+                      The new archive has a manifest.json that says what happened to each file.
                     </p>
                   </div>
                   <BooleanToggleButton
                     checked={draft.archive.write_manifest ?? true}
                     disabled={!isAdmin}
-                    ariaLabel="Archives — Write manifest.json"
+                    ariaLabel="List of files in archives"
                     onToggle={() =>
                       updateDraft((p) => ({
                         ...p,
@@ -1275,19 +1204,18 @@ export function PoliciesPage() {
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--color-ink)]">
-                        Write .txt Placeholders
+                      <span className="text-xs font-medium text-[var(--color-ink)]">
+                        Notes in place of files
                       </span>
-                      <RiskBadge risk="Low" />
                     </div>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Replace removed or disallowed archive members with explanatory .txt notice files so recipients know what was stripped.
+                      A text file takes the place of each file that was taken out, and says why.
                     </p>
                   </div>
                   <BooleanToggleButton
                     checked={draft.archive.write_placeholders ?? true}
                     disabled={!isAdmin}
-                    ariaLabel="Archives — Write .txt Placeholders"
+                    ariaLabel="Notes in place of files"
                     onToggle={() =>
                       updateDraft((p) => ({
                         ...p,
@@ -1304,18 +1232,15 @@ export function PoliciesPage() {
               <div className="g-panel-header">
                 <div>
                   <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                    Engine resource limits
+                    Limits
                   </h2>
                 </div>
-                <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
-                  5 limits
-                </span>
               </div>
 
               <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 <div className="space-y-1">
-                  <label htmlFor="sys-max-input" className="block text-xs font-semibold text-[var(--color-ink)]">
-                    Max Input Size (MB)
+                  <label htmlFor="sys-max-input" className="block text-xs font-medium text-[var(--color-ink-2)]">
+                    Largest file (MB)
                   </label>
                   <NumberInput
                     id="sys-max-input"
@@ -1327,13 +1252,13 @@ export function PoliciesPage() {
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
-                    Maximum raw file size accepted by the CDR engine.
+                    Larger files are not cleaned.
                   </p>
                 </div>
 
                 <div className="space-y-1">
-                  <label htmlFor="sys-max-stream" className="block text-xs font-semibold text-[var(--color-ink)]">
-                    Max Stream Size (MB)
+                  <label htmlFor="sys-max-stream" className="block text-xs font-medium text-[var(--color-ink-2)]">
+                    Largest part of a file (MB)
                   </label>
                   <NumberInput
                     id="sys-max-stream"
@@ -1345,13 +1270,13 @@ export function PoliciesPage() {
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
-                    Decompressed byte limit for individual PDF/OOXML streams.
+                    Of one picture, page, or sheet, once unpacked.
                   </p>
                 </div>
 
                 <div className="space-y-1">
-                  <label htmlFor="sys-max-objects" className="block text-xs font-semibold text-[var(--color-ink)]">
-                    Max Objects
+                  <label htmlFor="sys-max-objects" className="block text-xs font-medium text-[var(--color-ink)]">
+                    Most objects in a file
                   </label>
                   <NumberInput
                     id="sys-max-objects"
@@ -1363,13 +1288,13 @@ export function PoliciesPage() {
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
-                    Maximum indirect PDF objects or XML nodes parsed per file.
+                    Objects in a PDF, or elements in an Office file.
                   </p>
                 </div>
 
                 <div className="space-y-1">
-                  <label htmlFor="sys-max-expansion" className="block text-xs font-semibold text-[var(--color-ink)]">
-                    Max Expansion Ratio
+                  <label htmlFor="sys-max-expansion" className="block text-xs font-medium text-[var(--color-ink-2)]">
+                    Largest growth when unpacked
                   </label>
                   <NumberInput
                     id="sys-max-expansion"
@@ -1381,13 +1306,13 @@ export function PoliciesPage() {
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
-                    Abort inflation if uncompressed-to-compressed ratio exceeds this threshold.
+                    How many times larger something may get. This stops zip bombs.
                   </p>
                 </div>
 
                 <div className="space-y-1">
-                  <label htmlFor="sys-timeout" className="block text-xs font-semibold text-[var(--color-ink)]">
-                    Wall-Clock Timeout (secs)
+                  <label htmlFor="sys-timeout" className="block text-xs font-medium text-[var(--color-ink)]">
+                    Most seconds for a file
                   </label>
                   <NumberInput
                     id="sys-timeout"
@@ -1399,7 +1324,7 @@ export function PoliciesPage() {
                     className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
-                    Hard wall-clock budget for completing reconstruction of a single file.
+                    Cleaning that takes longer is stopped, and the file is blocked.
                   </p>
                 </div>
               </div>
@@ -1414,9 +1339,9 @@ export function PoliciesPage() {
                     className="mt-0.5"
                   />
                   <span>
-                    <span className="font-semibold">Malware-scan ICAP traffic</span>
+                    <span className="font-semibold">Scan ICAP traffic for malware</span>
                     <span className="block text-[11px] text-[var(--color-muted)]">
-                      Turn off only if another product scans this traffic. Files are still disarmed.
+                      Turn off only if another product scans this traffic. Files are still cleaned.
                       Transfers, email, and connectors are always scanned.
                     </span>
                   </span>
@@ -1431,7 +1356,7 @@ export function PoliciesPage() {
       <Modal
         open={newOpen}
         onClose={() => setNewOpen(false)}
-        title="Create Custom CDR Policy"
+        title="New CDR policy"
         footer={
           <>
             <button type="button" onClick={() => setNewOpen(false)} className="g-btn-secondary">
@@ -1507,7 +1432,7 @@ export function PoliciesPage() {
         open={catalogueOpen}
         onClose={() => setCatalogueOpen(false)}
         hasUnsaved="never"
-        title="CDR Item ID Catalogue"
+        title="All codes"
         maxWidth="max-w-4xl"
         footer={
           <div className="w-full flex items-center justify-between gap-3">
@@ -1590,7 +1515,7 @@ export function PoliciesPage() {
                           </span>
                         </td>
                         <td className="px-3.5 py-2 whitespace-nowrap">
-                          <RiskBadge risk={entry.risk_level} />
+                          {entry.risk_level}
                         </td>
                         <td className="px-3.5 py-2 text-[var(--color-ink-2)] leading-relaxed">
                           {entry.description}

@@ -45,7 +45,7 @@ test('a built-in policy can be changed and reset', async ({ page }) => {
   await page.locator('#dlp-policy-select').selectOption('strict');
   await page.getByRole('button', { name: 'Edit strict' }).click();
   await expect(dialog(page).getByLabel('Replace it with')).toHaveCount(0);
-  await dialog(page).getByLabel('Personal data (PII)').selectOption('redact');
+  await dialog(page).getByLabel('Personal data').selectOption('redact');
   await dialog(page).getByLabel('Replace it with').fill('[removed]');
   await dialog(page).getByRole('button', { name: 'Save' }).click();
   await expect(dialog(page)).toHaveCount(0);

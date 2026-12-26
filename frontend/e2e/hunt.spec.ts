@@ -57,7 +57,7 @@ test('a rule is tried on stored files, and then saved as a signature', async ({ 
 
   await found.getByRole('button', { name: 'Save as signature' }).click();
   const dialog = page.getByRole('dialog');
-  await expect(dialog.getByLabel('Rule Name')).toHaveValue(name);
+  await expect(dialog.getByLabel('Name')).toHaveValue(name);
   await dialog.getByLabel('Status').selectOption('DISABLED');
   await dialog.getByRole('button', { name: 'Save signature' }).click();
 

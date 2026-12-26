@@ -8,6 +8,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { Tabs } from '../components/Tabs';
 import { cdrApi } from '../api/client';
 import type {
   ArchiveManifest,
@@ -684,33 +685,16 @@ export function CleanFilePage() {
             </dl>
           </section>
 
-          {/* Underline Report Tabs */}
-          <div className="g-tabs" role="tablist" aria-label="Report views">
-            {(
-              [
-                {
-                  id: 'summary',
-                  label: 'What changed',
-                },
-                { id: 'xml', label: 'XML report' },
-                { id: 'json', label: 'JSON report' },
-              ] as Array<{ id: ReportTab; label: string }>
-            ).map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setActiveTab(tab.id)}
-                  className="g-tab"
-                >
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <Tabs
+            label="Report"
+            tabs={[
+              { id: 'summary', label: 'What changed' },
+              { id: 'xml', label: 'XML report' },
+              { id: 'json', label: 'JSON report' },
+            ]}
+            selected={activeTab}
+            onSelect={setActiveTab}
+          />
 
           {/* Tab Panel: Summary */}
           {activeTab === 'summary' && (

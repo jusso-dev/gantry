@@ -1046,7 +1046,7 @@ impl GantryService for YaraScannerService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust YARA rule engine scanning files against all deployed detection signatures.",
+            "Checks files against the signatures on the Signatures page.",
             "Antivirus",
             ServiceStage::Core,
             ".*",

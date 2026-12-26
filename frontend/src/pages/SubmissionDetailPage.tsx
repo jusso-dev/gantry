@@ -47,31 +47,31 @@ const VERDICT_STYLE: Record<
     fg: 'var(--verdict-safe)',
     bg: 'var(--verdict-safe-bg)',
     rule: 'var(--verdict-safe-rule)',
-    label: 'SAFE',
+    label: 'Safe',
   },
   info: {
     fg: 'var(--verdict-info)',
     bg: 'var(--verdict-info-bg)',
     rule: 'var(--verdict-info-rule)',
-    label: 'INFO',
+    label: 'Info',
   },
   suspicious: {
     fg: 'var(--verdict-suspicious)',
     bg: 'var(--verdict-suspicious-bg)',
     rule: 'var(--verdict-suspicious-rule)',
-    label: 'SUSPICIOUS',
+    label: 'Suspicious',
   },
   malicious: {
     fg: 'var(--verdict-malicious)',
     bg: 'var(--verdict-malicious-bg)',
     rule: 'var(--verdict-malicious-rule)',
-    label: 'MALICIOUS',
+    label: 'Malicious',
   },
   highly_malicious: {
     fg: 'var(--verdict-critical)',
     bg: 'var(--verdict-critical-bg)',
     rule: 'var(--verdict-critical-rule)',
-    label: 'HIGHLY MALICIOUS',
+    label: 'Critical',
   },
 };
 
@@ -623,11 +623,11 @@ export function SubmissionDetailPage() {
       <div className="space-y-4">
         {/* Compact Authoritative Header Panel */}
         <header className="g-surface p-4 lg:p-5 space-y-3">
-          <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
             <div className="flex items-start gap-4 min-w-0 flex-1">
               {/* Crisp Verdict Score Block */}
               <div
-                className="rounded-[4px] border px-3.5 py-2.5 min-w-[120px] text-center shrink-0"
+                className="rounded-[4px] border px-3.5 py-2.5 min-w-[84px] sm:min-w-[120px] text-center shrink-0"
                 style={{
                   backgroundColor: vStyle.bg,
                   borderColor: vStyle.rule,
@@ -640,14 +640,14 @@ export function SubmissionDetailPage() {
                 >
                   {sub.max_score}
                 </div>
-                <div className="text-[10px] mt-1.5 font-semibold whitespace-nowrap">
+                <div className="text-xs mt-1.5 font-medium whitespace-nowrap">
                   {vStyle.label}
                 </div>
               </div>
 
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-3">
-                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-snug break-all">
+                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-snug [overflow-wrap:anywhere]">
                     {submissionName(sub)}
                   </h1>
                   <ClassificationBadge classification={sub.classification} />

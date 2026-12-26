@@ -25,7 +25,6 @@ import {
   ShieldAlert,
   ShieldBan,
   ShieldCheck,
-  Sliders,
   SlidersHorizontal,
   Sun,
   Upload,
@@ -52,12 +51,14 @@ interface NavSection {
     adminOnly?: boolean;
     /** For approvers, auditors, and administrators. */
     reviewersOnly?: boolean;
+    /** The top bar has it too, so the list shows it only where the top bar has no room. */
+    inTopBar?: boolean;
   }>;
 }
 
 const NAV_SECTIONS: NavSection[] = [
   {
-    label: 'Sanitize & transfer',
+    label: 'Clean & transfer',
     items: [
       { to: '/clean', label: 'Clean file', icon: FileCheck2 },
       { to: '/gatekeeper', label: 'Gatekeeper', icon: Shield },
@@ -75,7 +76,7 @@ const NAV_SECTIONS: NavSection[] = [
       { to: '/storage', label: 'Storage', icon: Database },
       { to: '/alerts', label: 'Alerts', icon: Bell },
       { to: '/look-back', label: 'Look back', icon: History, reviewersOnly: true },
-      { to: '/search', label: 'Search', icon: Search },
+      { to: '/search', label: 'Search', icon: Search, inTopBar: true },
     ],
   },
   {
@@ -95,8 +96,8 @@ const NAV_SECTIONS: NavSection[] = [
     items: [
       { to: '/status', label: 'Status', icon: Activity },
       { to: '/admin/users', label: 'Users', icon: Users, adminOnly: true },
-      { to: '/account', label: 'Account', icon: KeyRound },
-      { to: '/docs', label: 'Documentation', icon: BookOpen },
+      { to: '/account', label: 'Account', icon: KeyRound, inTopBar: true },
+      { to: '/docs', label: 'Documentation', icon: BookOpen, inTopBar: true },
     ],
   },
 ];
@@ -242,7 +243,7 @@ export function Layout() {
                       onClick={() => setMobileOpen(false)}
                       title={collapsed ? item.label : undefined}
                       className={({ isActive }) =>
-                        `relative flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-[5px] text-[13px] whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
+                        `relative ${item.inTopBar ? 'flex lg:hidden' : 'flex'} items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-[5px] text-[13px] whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
                           isActive
                             ? 'bg-[var(--color-rail-surface)] text-[var(--color-ink)] font-medium'
                             : 'text-[var(--color-rail-muted)] hover:bg-[var(--color-paper-3)] hover:text-[var(--color-ink)] font-normal'
@@ -392,18 +393,8 @@ export function Layout() {
                     className="flex items-center gap-2.5 px-3.5 py-2 text-xs text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors"
                   >
                     <UserIcon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
-                    Account &amp; API keys
+                    Account
                   </Link>
-                  {user?.is_admin && (
-                    <Link
-                      to="/admin/users"
-                      onClick={() => setMenuOpen(false)}
-                      className="flex items-center gap-2.5 px-3.5 py-2 text-xs text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors"
-                    >
-                      <Sliders className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
-                      Users &amp; roles
-                    </Link>
-                  )}
                   {!user?.no_auth && (
                     <button
                       type="button"
@@ -449,7 +440,7 @@ export function Layout() {
                   ) : (
                     <>
                       Set up{' '}
-                      <Link to="/transfers?tab=identity" className="font-medium underline">
+                      <Link to="/account" className="font-medium underline">
                         two-factor authentication
                       </Link>
                       , then sign out and sign in again.

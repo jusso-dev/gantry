@@ -108,3 +108,12 @@ export function inWords(value?: string | null): string {
   const words = (value ?? '').replace(/_/g, ' ').toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
+
+/** An ID made of a name: lowercase letters, digits, and hyphens. */
+export function idOfName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}

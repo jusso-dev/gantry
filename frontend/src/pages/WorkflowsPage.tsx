@@ -270,7 +270,7 @@ export function WorkflowsPage() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editId ? 'Edit Triage Workflow' : 'Create Triage Workflow'}
+        title={editId ? 'Edit workflow' : 'Create workflow'}
         footer={
           <>
             <button
@@ -292,16 +292,15 @@ export function WorkflowsPage() {
         }
       >
         <div className="space-y-3.5 text-xs">
-          <Field label="Workflow Name">
+          <Field label="Name">
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Auto-escalate Ransomware"
               className="g-input"
             />
           </Field>
-          <Field label="Match Query (Lucene)">
+          <Field label="Query for alerts">
             <input
               type="text"
               value={query}
@@ -310,7 +309,7 @@ export function WorkflowsPage() {
               className="g-input font-mono"
             />
           </Field>
-          <Field label="Labels to Apply (comma-separated)">
+          <Field label="Labels to add, separated by commas">
             <input
               type="text"
               value={labelsInput}
@@ -320,30 +319,30 @@ export function WorkflowsPage() {
             />
           </Field>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Field label="Set Priority">
+            <Field label="Priority">
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as AlertPriority | '')}
                 className="g-input"
               >
                 <option value="">No change</option>
-                <option value="LOW">LOW</option>
-                <option value="MEDIUM">MEDIUM</option>
-                <option value="HIGH">HIGH</option>
-                <option value="CRITICAL">CRITICAL</option>
+                <option value="LOW">Low</option>
+                <option value="MEDIUM">Medium</option>
+                <option value="HIGH">High</option>
+                <option value="CRITICAL">Critical</option>
               </select>
             </Field>
-            <Field label="Set Status">
+            <Field label="Status">
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as AlertStatus | '')}
                 className="g-input"
               >
                 <option value="">No change</option>
-                <option value="ASSESS">ASSESS</option>
-                <option value="TRIAGED">TRIAGED</option>
-                <option value="MALICIOUS">MALICIOUS</option>
-                <option value="NON-MALICIOUS">NON-MALICIOUS</option>
+                <option value="ASSESS">To assess</option>
+                <option value="TRIAGED">Triaged</option>
+                <option value="MALICIOUS">Malicious</option>
+                <option value="NON-MALICIOUS">Not malicious</option>
               </select>
             </Field>
           </div>
@@ -363,7 +362,7 @@ export function WorkflowsPage() {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={confirmDelete}
-        title="Delete Triage Workflow"
+        title="Delete this workflow?"
         confirmLabel={deleting ? 'Deleting…' : 'Delete workflow'}
         busy={deleting}
         message={

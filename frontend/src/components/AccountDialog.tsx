@@ -146,7 +146,7 @@ export function AccountDialog({
                 />
               </Field>
             )}
-            <Field label="Full Name">
+            <Field label="Name">
               <input
                 type="text"
                 autoComplete="off"
@@ -231,7 +231,7 @@ export function AccountDialog({
               {!account?.single_sign_on && (
                 <div className="space-y-2">
                   <Field
-                    label={account ? 'New Password (optional)' : 'Initial Password'}
+                    label={account ? 'New password (optional)' : 'First password'}
                     hint={
                       (account ? 'Leave this empty to keep the password they have. ' : '') +
                       passwordRule(me?.ism_password_policy)

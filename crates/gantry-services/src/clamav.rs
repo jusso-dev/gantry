@@ -435,7 +435,7 @@ impl GantryService for ClamAvService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust async ClamAV (clamd) scanner speaking the zINSTREAM protocol over TCP with optional fail-closed availability enforcement.",
+            "Scans files with your ClamAV server.",
             "Antivirus",
             ServiceStage::Core,
             ".*",

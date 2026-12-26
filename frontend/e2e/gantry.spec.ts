@@ -64,7 +64,7 @@ test.describe('Gantry E2E Workbench', () => {
 
     // Verify all 21 built-in services render cleanly on desktop & mobile
     await page.goto('/manage/services');
-    await expect(page.getByRole('heading', { name: 'Analysis services' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
     await expect(page.getByRole('switch', { name: 'Disable YaraScanner' })).toBeVisible();
     await expect(page.locator('table').getByText('CdrSanitizer').first()).toBeVisible();
     await expect(page.locator('table').getByText('ProactiveDlp').first()).toBeVisible();
@@ -153,24 +153,38 @@ test.describe('Gantry E2E Workbench', () => {
     await expect(page.getByText(/feed/i).first()).toBeVisible();
   });
 
-  test('Transfers workbench covers Quarantine, Policies, External Shares, and Folders & Identity', async ({
+  test('Transfers has a tab for each thing to do, and settings are where people look for them', async ({
     page,
   }) => {
     await signIn(page);
     await page.goto('/transfers');
     await expect(page.getByRole('heading', { name: 'Transfers' })).toBeVisible();
 
-    await page.getByRole('tab', { name: /Policies & submit/i }).click();
+    await page.getByRole('tab', { name: 'Policies' }).click();
     await expect(page.getByText('one-way-low-to-high').first()).toBeVisible();
     await expect(page.getByText('bidirectional-controlled').first()).toBeVisible();
 
-    await page.getByRole('tab', { name: /External shares/i }).click();
-    await expect(page.getByText(/External shares|Create share/i).first()).toBeVisible();
+    await page.getByRole('tab', { name: 'External shares' }).click();
+    await expect(page.getByRole('button', { name: /Create share/i })).toBeVisible();
 
-    await page.getByRole('tab', { name: /Folders & identity/i }).click();
+    await page.getByRole('tab', { name: 'Watched folders' }).click();
+    await expect(page).toHaveURL(/tab=folders/);
+    await page.getByRole('button', { name: 'Add folder' }).click();
+    await page.getByRole('dialog').getByLabel('Name').fill('Weekly Reports');
+    const saved = page.waitForRequest((r) => r.method() === 'PUT' && /connectors\/weekly-reports$/.test(r.url()));
+    await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click();
+    await saved;
+    await expect(page.getByRole('row', { name: /Weekly Reports.*\/inbox → \/released/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Delete Weekly Reports' }).click();
+    await page.getByRole('button', { name: 'Stop watching' }).click();
+    await expect(page.getByRole('row', { name: /Weekly Reports/ })).toHaveCount(0);
+
+    // The arrow keys move between tabs, and an old address still leads somewhere.
+    await page.getByRole('tab', { name: 'Watched folders' }).press('ArrowLeft');
+    await expect(page.getByRole('tab', { name: 'External shares' })).toHaveAttribute('aria-selected', 'true');
+    await page.goto('/transfers?tab=identity');
+    await expect(page).toHaveURL(/\/account$/);
     await expect(page.getByRole('heading', { name: 'Two-factor authentication' })).toBeVisible();
-    await expect(page.getByText(/Watched folders/i).first()).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Single sign-on' })).toBeVisible();
   });
 
   test('CDR Policies, System Status, Search, and Account pages load cleanly', async ({ page }) => {

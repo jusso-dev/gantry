@@ -368,7 +368,7 @@ impl GantryService for MetaDefenderCoreService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "On-premises OPSWAT MetaDefender Core v4 multi-AV orchestrator with configurable consensus quorum and fail-closed enforcement.",
+            "Scans files with your own OPSWAT MetaDefender Core.",
             "Antivirus",
             ServiceStage::Core,
             ".*",

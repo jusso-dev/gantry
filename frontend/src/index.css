@@ -8,6 +8,7 @@
   --font-display: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-code: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 @layer base {
@@ -39,6 +40,14 @@
   samp,
   .font-mono {
     font-family: var(--font-mono);
+  }
+
+  /* Where columns have to line up: code, rules, and the bytes of a file. */
+  pre,
+  textarea.font-mono,
+  .g-code,
+  .g-code .font-mono {
+    font-family: var(--font-code);
   }
 
   button,
@@ -154,7 +163,6 @@
   .g-tab[aria-selected="true"],
   .g-tab-active {
     color: var(--color-ink);
-    font-weight: 600;
     border-bottom-color: var(--color-ink);
   }
 

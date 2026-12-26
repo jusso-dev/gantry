@@ -9,6 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { Tabs } from '../components/Tabs';
 import { serviceApi, submissionApi } from '../api/client';
 import type { ServiceSpec } from '../api/types';
 import { useAuth } from '../context/AuthContext';
@@ -48,7 +49,7 @@ export function SubmitPage() {
   const [maxDepth, setMaxDepth] = useState<number>(5);
   const [deepScan, setDeepScan] = useState(false);
   const [ignoreCache, setIgnoreCache] = useState(false);
-  const [generateAlert, setGenerateAlert] = useState(true);
+  const [generateAlert, setGenerateAlert] = useState(false);
 
   // Service selection tree
   const [services, setServices] = useState<ServiceSpec[]>([]);
@@ -191,26 +192,16 @@ export function SubmitPage() {
       <div className="max-w-3xl min-w-0 space-y-5">
           {/* Tabbed Intake Surface */}
           <section className="g-surface overflow-hidden">
-            <div className="g-tabs px-4 pt-1" role="tablist" aria-label="Submission input type">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'file'}
-                onClick={() => setMode('file')}
-                className="g-tab"
-              >
-                File upload
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'payload'}
-                onClick={() => setMode('payload')}
-                className="g-tab"
-              >
-                URL, hash, or text
-              </button>
-            </div>
+            <Tabs
+              label="What to submit"
+              tabs={[
+                { id: 'file', label: 'File' },
+                { id: 'payload', label: 'URL, hash, or text' },
+              ]}
+              selected={mode === 'payload' ? 'payload' : 'file'}
+              onSelect={setMode}
+              className="px-4 pt-1"
+            />
 
             <div className="p-4">
               {mode === 'file' ? (
@@ -433,7 +424,7 @@ export function SubmitPage() {
                     onChange={(e) => setGenerateAlert(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Raise an alert if it is malicious
+                  Raise an alert even if nothing is found
                 </label>
               </div>
                   <div className="space-y-3">

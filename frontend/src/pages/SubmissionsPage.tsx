@@ -235,8 +235,8 @@ export function SubmissionsPage() {
                       <button
                         type="button"
                         onClick={(e) => void handleResubmit(e, sub.sid)}
-                        title="Resubmit"
-                        aria-label={`Resubmit ${sub.sid}`}
+                        title="Scan again"
+                        aria-label={`Scan ${submissionName(sub)} again`}
                         className="g-btn-ghost h-7 w-7 px-0"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
@@ -246,7 +246,7 @@ export function SubmissionsPage() {
                           type="button"
                           onClick={(e) => handleDeleteClick(e, sub.sid)}
                           title="Delete submission"
-                          aria-label={`Delete ${sub.sid}`}
+                          aria-label={`Delete ${submissionName(sub)}`}
                           className="g-btn-ghost h-7 w-7 px-0 hover:text-[var(--verdict-critical)]"
                         >
                           <Trash2 className="w-3.5 h-3.5" />

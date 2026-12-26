@@ -367,7 +367,7 @@ impl GantryService for MetaDefenderService {
         service_spec(
             MD_SERVICE_NAME,
             MD_SERVICE_VERSION,
-            "Queries OPSWAT MetaDefender Cloud v4 for multi-AV hash reputation with TLP:RED export protection.",
+            "Looks up the hash of a file in OPSWAT MetaDefender Cloud.",
             "External",
             ServiceStage::Secondary,
             ".*",
@@ -614,7 +614,7 @@ impl GantryService for VirusTotalService {
         service_spec(
             VT_SERVICE_NAME,
             VT_SERVICE_VERSION,
-            "Queries VirusTotal v3 for file hash reputation and multi-engine detections with TLP:RED protection.",
+            "Looks up the hash of a file in VirusTotal.",
             "External",
             ServiceStage::Secondary,
             ".*",
@@ -1185,7 +1185,7 @@ impl GantryService for CapeSandboxService {
         service_spec(
             CAPE_SERVICE_NAME,
             CAPE_SERVICE_VERSION,
-            "Queries or submits files to a CAPEv2 sandbox via REST API v2, mapping malscore, behavioral signatures, process trees, and extracted configs.",
+            "Runs files in your CAPEv2 sandbox, and reports what they did.",
             "Dynamic Analysis",
             ServiceStage::Secondary,
             ".*",

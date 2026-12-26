@@ -14,6 +14,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { STAGE_NAMES } from '../lib/holdReasons';
+import { Tabs } from '../components/Tabs';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -30,7 +32,6 @@ import type { DlpAction, DlpCategory, DlpPolicy, DlpSeverity } from '../lib/dlpP
 // ============================================================================
 // Local Types (100% aligned with gantry-models & gantry-services contracts)
 // ============================================================================
-
 
 type GatekeeperAction = 'allow' | 'sanitize' | 'quarantine' | 'block';
 type EncryptedArchiveAction = 'allow' | 'quarantine' | 'block';
@@ -203,14 +204,6 @@ interface IocReputationResult {
 // ============================================================================
 
 const STAGE_ORDER = ['true_type', 'malware_scan', 'proactive_dlp', 'deep_cdr', 'vuln_sbom'] as const;
-
-const STAGE_LABELS: Record<string, string> = {
-  true_type: 'File type',
-  malware_scan: 'Threat score',
-  proactive_dlp: 'Sensitive data',
-  deep_cdr: 'Cleaning',
-  vuln_sbom: 'Vulnerabilities',
-};
 
 const FEED_KIND_META: Record<
   ThreatFeedKind,
@@ -530,8 +523,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
   switch (action) {
     case 'allow':
       return {
-        label: 'Allow',
-        headline: 'File passed all Gatekeeper checks.',
+        label: 'Allowed',
+        headline: 'Nothing had to be changed.',
         border: 'border-[var(--verdict-safe-rule)]',
         bg: 'bg-[var(--verdict-safe-bg)]',
         text: 'text-[var(--verdict-safe)]',
@@ -539,8 +532,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
       };
     case 'sanitize':
       return {
-        label: 'Sanitize',
-        headline: 'File was disarmed or redacted and is ready for delivery.',
+        label: 'Cleaned',
+        headline: 'It can leave without what was taken out.',
         border: 'border-[var(--color-teal-rule)]',
         bg: 'bg-[var(--color-teal-soft)]',
         text: 'text-[var(--color-teal)]',
@@ -548,8 +541,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
       };
     case 'quarantine':
       return {
-        label: 'Quarantine',
-        headline: 'File isolated for analyst review; direct delivery withheld.',
+        label: 'Held',
+        headline: 'A reviewer has to decide about it.',
         border: 'border-[var(--verdict-suspicious-rule)]',
         bg: 'bg-[var(--verdict-suspicious-bg)]',
         text: 'text-[var(--verdict-suspicious)]',
@@ -557,8 +550,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
       };
     default:
       return {
-        label: 'Block',
-        headline: 'File blocked by profile policy.',
+        label: 'Blocked',
+        headline: '',
         border: 'border-[var(--verdict-critical-rule)]',
         bg: 'bg-[var(--verdict-critical-bg)]',
         text: 'text-[var(--verdict-critical)]',
@@ -736,17 +729,6 @@ function GatekeeperProfilesTab({
 
       const normalized = normalizeGatekeeperEval(raw, filename);
       setEvalResult(normalized);
-
-      const act = normalized.decision.final_action;
-      if (act === 'allow') {
-        toast.success(`Gatekeeper ALLOWED "${filename}" under "${evalProfileName}"`);
-      } else if (act === 'sanitize') {
-        toast.success(`Gatekeeper SANITIZED "${filename}" — safe output ready`);
-      } else if (act === 'quarantine') {
-        toast.info(`Gatekeeper QUARANTINED "${filename}" for analyst review`);
-      } else {
-        toast.error(`Gatekeeper BLOCKED "${filename}"`);
-      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gatekeeper evaluation failed';
       setEvalError(msg);
@@ -797,7 +779,7 @@ function GatekeeperProfilesTab({
               <button
                 type="button"
                 onClick={openCreateEditor}
-                className="g-btn-primary h-8"
+                className="g-btn-secondary h-8"
               >
                 <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
                 New profile
@@ -851,7 +833,7 @@ function GatekeeperProfilesTab({
                     </td>
                     <td className="px-4 py-2.5">
                       {profile.dlp_mode === 'policy'
-                        ? `As ${profile.dlp_policy_name} says`
+                        ? `By policy: ${profile.dlp_policy_name}`
                         : formatSnakeLabel(profile.dlp_mode)}
                     </td>
                     <td className="px-4 py-2.5">
@@ -948,7 +930,7 @@ function GatekeeperProfilesTab({
                 />
               </Field>
 
-              <Field label="Max threat score" compact>
+              <Field label="Threat score from" compact>
                 <input
                   type="number"
                   min={0}
@@ -965,7 +947,7 @@ function GatekeeperProfilesTab({
                 />
               </Field>
 
-              <Field label="On threat action" compact>
+              <Field label="What happens then" compact>
                 <select
                   value={editingProfile.on_threat_action}
                   onChange={(e) =>
@@ -990,12 +972,11 @@ function GatekeeperProfilesTab({
                   onChange={(e) =>
                     setEditingProfile({ ...editingProfile, description: e.target.value })
                   }
-                  placeholder="Describe the channel risk posture and controls"
                   className="g-input"
                 />
               </Field>
 
-              <Field label="DLP mode" compact>
+              <Field label="Sensitive data" compact>
                 <select
                   value={editingProfile.dlp_mode}
                   onChange={(e) =>
@@ -1014,7 +995,7 @@ function GatekeeperProfilesTab({
                 </select>
               </Field>
 
-              <Field label="DLP policy" compact>
+              <Field label="Policy for sensitive data" compact>
                 <select
                   value={editingProfile.dlp_policy_name}
                   onChange={(e) =>
@@ -1030,7 +1011,7 @@ function GatekeeperProfilesTab({
                 </select>
               </Field>
 
-              <Field label="CDR policy" compact>
+              <Field label="Cleaned with" compact>
                 <select
                   value={editingProfile.cdr_policy_name}
                   onChange={(e) =>
@@ -1046,7 +1027,7 @@ function GatekeeperProfilesTab({
                 </select>
               </Field>
 
-              <Field label="CVE severity gate" compact>
+              <Field label="Vulnerabilities" compact>
                 <select
                   value={editingProfile.cve_gate}
                   onChange={(e) =>
@@ -1065,7 +1046,7 @@ function GatekeeperProfilesTab({
                 </select>
               </Field>
 
-              <Field label="Encrypted archives" compact>
+              <Field label="Locked archives" compact>
                 <select
                   value={editingProfile.encrypted_archive_action}
                   onChange={(e) =>
@@ -1350,7 +1331,11 @@ function GatekeeperProfilesTab({
                         {verdictMeta.label}
                       </span>
                       <span className="text-xs text-[var(--color-ink)]">
-                        {verdictMeta.headline}
+                        {evalResult.decision.dlp_matches > 0 &&
+                        !evalResult.decision.redacted &&
+                        evalResult.decision.allowed
+                          ? 'The sensitive data that was found is still in the file.'
+                          : verdictMeta.headline}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[var(--color-ink-2)] tabular-nums">
@@ -1421,7 +1406,7 @@ function GatekeeperProfilesTab({
                     return (
                       <tr key={stageKey} className="align-top">
                         <th className="py-2 pr-6 font-medium whitespace-nowrap text-[var(--color-ink)]">
-                          {STAGE_LABELS[stageKey]}
+                          {STAGE_NAMES[stageKey]}
                         </th>
                         <td className="py-2 pr-6 whitespace-nowrap">
                           <StatusIndicator
@@ -1626,7 +1611,7 @@ function ProactiveDlpTab({
               Refresh
             </button>
             {isAdmin && policies.length > 0 && (
-              <button type="button" onClick={() => setEditing('new')} className="g-btn-primary h-8">
+              <button type="button" onClick={() => setEditing('new')} className="g-btn-secondary h-8">
                 <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
                 New policy
               </button>
@@ -1655,7 +1640,7 @@ function ProactiveDlpTab({
               <thead>
                 <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                   <th className="px-4 py-2.5 font-medium">Name</th>
-                  <th className="px-4 py-2.5 font-medium">Keys and passwords</th>
+                  <th className="px-4 py-2.5 font-medium">Keys and tokens</th>
                   <th className="px-4 py-2.5 font-medium">Card and bank numbers</th>
                   <th className="px-4 py-2.5 font-medium">Government IDs</th>
                   <th className="px-4 py-2.5 font-medium">Personal data</th>
@@ -2336,7 +2321,7 @@ function SbomVulnTab() {
 
             {filteredComponents.length === 0 ? (
               <div className="px-4 py-6 text-xs text-[var(--color-muted)]">
-                No components match your filter.
+                No package matches.
               </div>
             ) : (
               <div className="overflow-x-auto max-h-96 overflow-y-auto">
@@ -2960,7 +2945,7 @@ export function GatekeeperPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
 
-  const [activeTab, setActiveTab] = useUrlValue('tab', 'profiles');
+  const [wantedTab, setActiveTab] = useUrlValue('tab', 'profiles');
 
   const [profiles, setProfiles] = useState<GatekeeperProfile[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
@@ -3028,6 +3013,8 @@ export function GatekeeperPage() {
     },
   ];
 
+  const activeTab = tabs.some((tab) => tab.id === wantedTab) ? wantedTab : 'profiles';
+
   return (
     <div className="space-y-5">
       {/* Page Header */}
@@ -3037,28 +3024,7 @@ export function GatekeeperPage() {
         </h1>
       </div>
 
-      {/* 4-Tab Switcher */}
-      <div
-        role="tablist"
-        aria-label="Gatekeeper sections"
-        className="g-tabs"
-      >
-        {tabs.map((tab) => {
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => setActiveTab(tab.id)}
-              className="g-tab"
-            >
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
+      <Tabs label="Gatekeeper" tabs={tabs} selected={activeTab} onSelect={setActiveTab} />
 
       {/* Active Tab Panel */}
       <div>

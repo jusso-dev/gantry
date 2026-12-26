@@ -200,7 +200,7 @@ impl GantryService for CharacterizeService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Characterizes file metadata, Shannon entropy distribution histogram, byte distribution anomalies, and extension/type masquerading.",
+            "Says what a file really is, and whether that fits its name.",
             "Static Analysis",
             ServiceStage::Core,
             ".*",

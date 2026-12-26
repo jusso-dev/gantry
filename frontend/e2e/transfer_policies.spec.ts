@@ -9,8 +9,7 @@ test.beforeEach(async ({ page }) => {
   await page.locator('#login-password').fill(ADMIN_PASS);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page).not.toHaveURL(/\/login$/);
-  await page.goto('/transfers');
-  await page.getByRole('tab', { name: /Policies & submit/ }).click();
+  await page.goto('/transfers?tab=policies');
 });
 
 const dialog = (page: Page) => page.getByRole('dialog');
@@ -27,12 +26,15 @@ test('a word that a policy names holds a file', async ({ page }) => {
   await dialog(page).getByRole('button', { name: 'Create policy' }).click();
   await expect(dialog(page)).toHaveCount(0);
 
+  await page.getByRole('tab', { name: 'Send a file' }).click();
   await page.getByRole('combobox', { name: 'Transfer policy' }).selectOption(name);
+  await page.getByLabel('Why the file is needed').fill('Browser test');
   await page.getByRole('button', { name: 'Paste text' }).click();
   await page.getByLabel('Text to transfer').fill('Minutes of PROJECT  wattle, Tuesday');
   await page.getByRole('button', { name: 'Send file' }).click();
   await expect(page.getByText('Has a word on the list')).toBeVisible();
 
+  await page.getByRole('tab', { name: 'Policies' }).click();
   await page.getByRole('button', { name: `Delete ${name}` }).click();
   await dialog(page).getByRole('button', { name: 'Delete policy' }).click();
   await expect(page.getByRole('button', { name: `Edit ${name}` })).toHaveCount(0);
@@ -53,7 +55,6 @@ test('a built-in policy can be changed and reset', async ({ page }) => {
   await expect(dialog(page)).toHaveCount(0);
 
   await page.reload();
-  await page.getByRole('tab', { name: /Policies & submit/ }).click();
   await expect(page.getByText('2 approvers')).toBeVisible();
   await page.getByRole('button', { name: 'Edit bidirectional-controlled' }).click();
   await expect(dialog(page).getByLabel('Name or ID of label 1')).toHaveValue('Board only');

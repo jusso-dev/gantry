@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Navigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Ban,
@@ -7,35 +7,33 @@ import {
   CheckCircle2,
   Copy,
   Download,
-  Edit3,
   Eye,
-  KeyRound,
   Link2,
   Loader2,
-  Lock,
-  Play,
   Plus,
   RefreshCw,
-  Save,
-  Send,
   ShieldCheck,
-  ShieldOff,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import { Tabs } from '../components/Tabs';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, inWords, truncateHash } from '../lib/format';
-import { holdReasons } from '../lib/holdReasons';
+import { holdReasons, STAGE_NAMES } from '../lib/holdReasons';
 import { CheckField, Field } from '../components/Field';
 import { ReviewContent } from '../components/ReviewContent';
 import type { SeenContent } from '../components/ReviewContent';
 import { SecretInput } from '../components/SecretInput';
 import { TransferPolicyDialog } from '../components/TransferPolicyDialog';
 import { useConfirm } from '../hooks/useConfirm';
+import { useUrlValue } from '../hooks/useUrlValue';
+import { copyTextToClipboard } from '../lib/clipboard';
+import { StatusDot } from '../components/StatusDot';
+import { WatchedFolders } from '../components/WatchedFolders';
 import {
   asBoolean,
   asNullableString,
@@ -43,15 +41,14 @@ import {
   asRecord,
   asString,
   asStringArray,
+  extractRawList,
 } from '../lib/records';
 import { readTransferPolicy } from '../lib/transferPolicy';
-import type { TransferPolicy } from '../lib/transferPolicy';
+import type { GatekeeperProfileOption, TransferPolicy } from '../lib/transferPolicy';
 
 // ============================================================================
 // Local Types (Self-contained, strict TypeScript, zero `any`)
 // ============================================================================
-
-type TransfersWorkbenchTab = 'quarantine' | 'directional' | 'shares' | 'identity';
 
 type QuarantineStatus =
   | 'pending_review'
@@ -184,102 +181,6 @@ interface CreatedShareBanner {
   expires_at: string | null;
 }
 
-interface GatekeeperProfileOption {
-  name: string;
-  description?: string;
-}
-
-interface MfaStatus {
-  enabled: boolean;
-  enrolled: boolean;
-  verified: boolean;
-  remaining_recovery_codes: number;
-  enrolled_at: string | null;
-  last_verified_at: string | null;
-  signed_in_with_mfa: boolean;
-  single_sign_on: boolean;
-}
-
-interface MfaEnrollResponse {
-  secret: string;
-  otpauth_uri: string;
-  recovery_codes: string[];
-}
-
-const CONNECTOR_KINDS = {
-  watched_folder: 'Local folder',
-  scheduled_pull: 'Local folder',
-  sftp: 'SFTP',
-  smb: 'SMB',
-  s3: 'S3',
-  azure_blob: 'Azure Blob',
-  sharepoint: 'SharePoint',
-} as const;
-
-type ConnectorKind = keyof typeof CONNECTOR_KINDS;
-
-interface WatchedFolderConnector {
-  id: string;
-  name: string;
-  kind: ConnectorKind;
-  enabled: boolean;
-  watch_subdir: string;
-  output_subdir: string;
-  quarantine_subdir: string;
-  profile_name: string;
-  directional_policy_name: string;
-  poll_interval_secs: number;
-  classification: string;
-  target_classification: string;
-  delete_source_after_ingest: boolean;
-  last_run: string | null;
-  files_processed: number;
-  files_quarantined: number;
-  last_error: string | null;
-  /** Remote server settings. Not editable here, but kept so that saving does not erase them. */
-  mft_config: unknown;
-  /** Kept as they are: this page does not show them. */
-  retention_days: number | null;
-  retention_purpose: string | null;
-}
-
-interface ConnectorRunResult {
-  connector_id: string;
-  processed: number;
-  released: number;
-  quarantined: number;
-  results: Array<{ filename: string; status: string; reason?: string }>;
-  message: string;
-}
-
-interface OidcProviderConfig {
-  id: string;
-  name: string;
-  kind: string;
-  enabled: boolean;
-  issuer_url: string;
-  client_id: string;
-  /** Not returned by the server. Left empty, the saved name is kept. */
-  client_secret_env: string;
-  redirect_uri: string;
-  scopes: string[];
-  group_claim: string;
-  allow_jit_provisioning: boolean;
-  enforces_mfa: boolean;
-  allowed_tenant_ids: string[];
-  authorization_endpoint: string | null;
-  token_endpoint: string | null;
-  jwks_uri: string | null;
-  userinfo_endpoint: string | null;
-  role_mappings: Record<string, string[]>;
-  clearance_mappings: Record<string, string>;
-}
-
-interface KeyValueMappingRow {
-  group: string;
-  value: string;
-}
-
 // ============================================================================
 // Constants & Fallback Presets
 // ============================================================================
@@ -311,74 +212,11 @@ const SYNTHETIC_TRANSFER_SAMPLES: Array<{ label: string; filename: string; conte
   },
 ];
 
-function makeEmptyConnectorDraft(defaultCls: string): WatchedFolderConnector {
-  return {
-    id: '',
-    name: '',
-    kind: 'watched_folder',
-    enabled: true,
-    watch_subdir: 'inbox',
-    output_subdir: 'released',
-    quarantine_subdir: 'quarantine',
-    profile_name: 'default',
-    directional_policy_name: 'one-way-low-to-high',
-    poll_interval_secs: 30,
-    classification: defaultCls,
-    target_classification: defaultCls,
-    delete_source_after_ingest: true,
-    last_run: null,
-    files_processed: 0,
-    files_quarantined: 0,
-    last_error: null,
-    mft_config: null,
-    retention_days: null,
-    retention_purpose: null,
-  };
-}
-
 /** Entra ID rejects a sign-in that asks for `groups`, which other providers may need. */
-const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
-
-function makeEmptyOidcDraft(): OidcProviderConfig {
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://gantry.local';
-  return {
-    id: '',
-    name: '',
-    kind: 'oidc',
-    enabled: true,
-    issuer_url: '',
-    client_id: '',
-    client_secret_env: '',
-    redirect_uri: `${origin}/api/v4/auth/oidc/callback`,
-    scopes: DEFAULT_OIDC_SCOPES,
-    group_claim: 'groups',
-    allow_jit_provisioning: false,
-    enforces_mfa: false,
-    allowed_tenant_ids: [],
-    authorization_endpoint: null,
-    token_endpoint: null,
-    jwks_uri: null,
-    userinfo_endpoint: null,
-    role_mappings: {},
-    clearance_mappings: {},
-  };
-}
 
 // ============================================================================
 // Pure Helpers & Resilient Response Normalizers
 // ============================================================================
-
-function extractRawList(raw: unknown): unknown[] {
-  if (Array.isArray(raw)) return raw;
-  const obj = asRecord(raw);
-  if (Array.isArray(obj.items)) return obj.items;
-  if (Array.isArray(obj.providers)) return obj.providers;
-  if (Array.isArray(obj.connectors)) return obj.connectors;
-  if (Array.isArray(obj.policies)) return obj.policies;
-  if (Array.isArray(obj.shares)) return obj.shares;
-  if (Array.isArray(obj.profiles)) return obj.profiles;
-  return [];
-}
 
 function normalizeDirection(raw: unknown): TransferDirection {
   const s = asString(raw, 'low_to_high').toLowerCase();
@@ -563,80 +401,6 @@ function normalizeExternalShare(raw: unknown): ExternalShare {
   };
 }
 
-function normalizeMfaStatus(raw: unknown): MfaStatus {
-  const o = asRecord(raw);
-  const enabled = asBoolean(o.enabled, false);
-  // `pending` is true when a secret was issued by /mfa/enroll but not yet verified.
-  const pending = !enabled && asBoolean(o.pending, false);
-  return {
-    enabled,
-    enrolled: enabled || pending,
-    verified: enabled,
-    remaining_recovery_codes: asNumber(
-      o.recovery_codes_remaining,
-      asNumber(o.remaining_recovery_codes, 0)
-    ),
-    enrolled_at: asNullableString(o.enrolled_at),
-    last_verified_at: asNullableString(o.last_verified_at),
-    signed_in_with_mfa: asBoolean(o.signed_in_with_mfa, false),
-    single_sign_on: asBoolean(o.single_sign_on, false),
-  };
-}
-
-function normalizeConnector(raw: unknown, defaultCls = 'TLP:CLEAR'): WatchedFolderConnector {
-  const o = asRecord(raw);
-  const rawKind = asString(o.kind, 'watched_folder');
-  return {
-    id: asString(o.id, ''),
-    name: asString(o.name, asString(o.id, 'Unnamed Connector')),
-    kind: rawKind in CONNECTOR_KINDS ? (rawKind as ConnectorKind) : 'watched_folder',
-    enabled: asBoolean(o.enabled, true),
-    watch_subdir: asString(o.watch_subdir, 'inbox'),
-    output_subdir: asString(o.output_subdir, 'released'),
-    quarantine_subdir: asString(o.quarantine_subdir, 'quarantine'),
-    profile_name: asString(o.profile_name, 'default'),
-    directional_policy_name: asString(o.directional_policy_name, 'one-way-low-to-high'),
-    poll_interval_secs: asNumber(o.poll_interval_secs, 30),
-    classification: asString(o.classification, defaultCls),
-    target_classification: asString(o.target_classification, defaultCls),
-    delete_source_after_ingest: asBoolean(o.delete_source_after_ingest, true),
-    last_run: asNullableString(o.last_run),
-    files_processed: asNumber(o.files_processed, 0),
-    files_quarantined: asNumber(o.files_quarantined, 0),
-    last_error: asNullableString(o.last_error),
-    mft_config: o.mft_config ?? null,
-    retention_days: typeof o.retention_days === 'number' ? o.retention_days : null,
-    retention_purpose: asNullableString(o.retention_purpose),
-  };
-}
-
-function normalizeRoleMappings(raw: unknown): Record<string, string[]> {
-  const obj = asRecord(raw);
-  const out: Record<string, string[]> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (Array.isArray(v)) {
-      out[k] = v.map(String).filter(Boolean);
-    } else if (typeof v === 'string' && v.trim()) {
-      out[k] = v
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-    }
-  }
-  return out;
-}
-
-function normalizeClearanceMappings(raw: unknown): Record<string, string> {
-  const obj = asRecord(raw);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (typeof v === 'string' && v.trim()) {
-      out[k] = v.trim();
-    }
-  }
-  return out;
-}
-
 /** Combine lists of transfers, newest first, with each only once. */
 function mergeQuarantineItems(
   lists: unknown[],
@@ -652,70 +416,6 @@ function mergeQuarantineItems(
     (a, b) =>
       isDone(a) - isDone(b) || (b.created_at ?? '').localeCompare(a.created_at ?? '')
   );
-}
-
-function normalizeOidcProvider(raw: unknown): OidcProviderConfig {
-  const o = asRecord(raw);
-  const scopes = asStringArray(o.scopes);
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://gantry.local';
-  return {
-    id: asString(o.id, ''),
-    name: asString(o.name, asString(o.id, 'OIDC Provider')),
-    kind: asString(o.kind, 'oidc').toLowerCase(),
-    enabled: asBoolean(o.enabled, true),
-    issuer_url: asString(o.issuer_url, ''),
-    client_id: asString(o.client_id, ''),
-    client_secret_env: asString(o.client_secret_env, ''),
-    redirect_uri: asString(o.redirect_uri, `${origin}/api/v4/auth/oidc/callback`),
-    scopes: scopes.length > 0 ? scopes : DEFAULT_OIDC_SCOPES,
-    group_claim: asString(o.group_claim, 'groups'),
-    allow_jit_provisioning: asBoolean(o.allow_jit_provisioning, false),
-    enforces_mfa: asBoolean(o.enforces_mfa, false),
-    allowed_tenant_ids: asStringArray(o.allowed_tenant_ids),
-    authorization_endpoint: asNullableString(o.authorization_endpoint),
-    token_endpoint: asNullableString(o.token_endpoint),
-    jwks_uri: asNullableString(o.jwks_uri),
-    userinfo_endpoint: asNullableString(o.userinfo_endpoint),
-    role_mappings: normalizeRoleMappings(o.role_mappings),
-    clearance_mappings: normalizeClearanceMappings(o.clearance_mappings),
-  };
-}
-
-function roleMappingsToRows(map: Record<string, string[]>): KeyValueMappingRow[] {
-  return Object.entries(map).map(([group, roles]) => ({
-    group,
-    value: roles.join(', '),
-  }));
-}
-
-function rowsToRoleMappings(rows: KeyValueMappingRow[]): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
-  for (const row of rows) {
-    const g = row.group.trim();
-    if (!g) continue;
-    const roles = row.value
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (roles.length > 0) {
-      out[g] = roles;
-    }
-  }
-  return out;
-}
-
-function clearanceMappingsToRows(map: Record<string, string>): KeyValueMappingRow[] {
-  return Object.entries(map).map(([group, value]) => ({ group, value }));
-}
-
-function rowsToClearanceMappings(rows: KeyValueMappingRow[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const row of rows) {
-    const g = row.group.trim();
-    const v = row.value.trim();
-    if (g && v) out[g] = v;
-  }
-  return out;
 }
 
 function downloadBase64File(base64: string, filename: string): void {
@@ -744,15 +444,6 @@ function generateIdempotencyKey(): string {
     return crypto.randomUUID();
   }
   return `tx-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 const sentence = (words: string) => words.charAt(0).toUpperCase() + words.slice(1);
@@ -847,23 +538,6 @@ function getShareModeLabel(mode: ShareMode): string {
   }
 }
 
-function StatusDot({
-  label,
-  dotClass,
-  textClass,
-}: {
-  label: string;
-  dotClass: string;
-  textClass: string;
-}) {
-  return (
-    <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium shrink-0 ${textClass}`}>
-      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotClass}`} aria-hidden="true" />
-      {label}
-    </span>
-  );
-}
-
 function isTimestampExpired(iso: string | null): boolean {
   if (!iso) return false;
   const ts = Date.parse(iso);
@@ -873,77 +547,6 @@ function isTimestampExpired(iso: string | null): boolean {
 // ============================================================================
 // Reusable Mapping Editor (Group -> Roles / Group -> Clearance)
 // ============================================================================
-
-function MappingRowsEditor({
-  title,
-  valuePlaceholder,
-  rows,
-  onChange,
-}: {
-  title: string;
-  valuePlaceholder: string;
-  rows: KeyValueMappingRow[];
-  onChange: (next: KeyValueMappingRow[]) => void;
-}) {
-  const updateRow = (index: number, field: 'group' | 'value', val: string) => {
-    const next = rows.map((r, i) => (i === index ? { ...r, [field]: val } : r));
-    onChange(next);
-  };
-
-  const removeRow = (index: number) => {
-    onChange(rows.filter((_, i) => i !== index));
-  };
-
-  const addRow = () => {
-    onChange([...rows, { group: '', value: '' }]);
-  };
-
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-[var(--color-ink-2)]">{title}</span>
-        <button type="button" onClick={addRow} className="g-btn-ghost h-6 px-2 text-[11px]">
-          <Plus className="w-3 h-3" strokeWidth={1.75} />
-          Add mapping
-        </button>
-      </div>
-      {rows.length === 0 ? (
-        <div className="text-[11px] text-[var(--color-muted)] py-1">
-          No group mappings configured.
-        </div>
-      ) : (
-        <div className="space-y-1.5">
-          {rows.map((row, idx) => (
-            <div key={idx} className="grid grid-cols-[1fr_1fr_auto] gap-1.5 items-center">
-              <input
-                type="text"
-                value={row.group}
-                onChange={(e) => updateRow(idx, 'group', e.target.value)}
-                placeholder="Directory / IdP group"
-                className="g-input h-8 text-xs font-mono"
-              />
-              <input
-                type="text"
-                value={row.value}
-                onChange={(e) => updateRow(idx, 'value', e.target.value)}
-                placeholder={valuePlaceholder}
-                className="g-input h-8 text-xs font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => removeRow(idx)}
-                className="g-btn-ghost h-8 w-8 p-0 text-[var(--verdict-critical)]"
-                aria-label="Remove mapping row"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.75} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
 
 // ============================================================================
 // Tab 1: Quarantine & Human Approval Queue (Separation of Duties)
@@ -1061,6 +664,14 @@ function QuarantineQueueTab({
   );
 
   const seenContent = selectedItem ? seen.get(selectedItem.id) : undefined;
+  const details = useRef<HTMLElement | null>(null);
+  /** On a narrow screen the details are below the list, where nobody would see them change. */
+  const open = (id: string) => {
+    onSelectId(id);
+    if (window.matchMedia('(max-width: 1279px)').matches) {
+      requestAnimationFrame(() => details.current?.scrollIntoView({ block: 'start' }));
+    }
+  };
   const mustLook = policies.some(
     (policy) => policy.name === selectedItem?.policy_name && policy.require_look_before_approval
   );
@@ -1085,7 +696,7 @@ function QuarantineQueueTab({
       return;
     }
     if (!justification.trim()) {
-      toast.error('Provide an audit justification before recording a review decision.');
+      toast.error('Say why, for the record.');
       return;
     }
 
@@ -1313,7 +924,7 @@ function QuarantineQueueTab({
                 return (
                   <div
                     key={item.id}
-                    onClick={() => onSelectId(item.id)}
+                    onClick={() => open(item.id)}
                     className={`px-4 py-3 transition-colors cursor-pointer ${
                       isSelected ? 'bg-[var(--color-accent-soft)]' : 'hover:bg-[var(--color-paper-inset)]'
                     }`}
@@ -1326,7 +937,7 @@ function QuarantineQueueTab({
                             aria-pressed={isSelected}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onSelectId(item.id);
+                              open(item.id);
                             }}
                             className="font-semibold text-left text-[var(--color-ink)] break-all cursor-pointer hover:underline"
                           >
@@ -1414,7 +1025,7 @@ function QuarantineQueueTab({
         </section>
 
         {/* Separation of Duties Review Panel */}
-        <aside className="xl:col-span-5 g-surface overflow-hidden xl:sticky xl:top-4">
+        <aside ref={details} className="xl:col-span-5 g-surface overflow-hidden scroll-mt-14 xl:sticky xl:top-16">
           {!selectedItem ? (
             <div className="p-6 text-center text-xs text-[var(--color-muted)]">
               Select a transfer to see it.
@@ -1534,7 +1145,7 @@ function QuarantineQueueTab({
                       <span role="status" className="text-xs text-[var(--color-muted)]">
                         {seenContent
                           ? 'You read it to the end.'
-                          : mustLook && 'The policy asks for this before you approve.'}
+                          : mustLook && !isSelfSubmitter && 'The policy asks for this before you approve.'}
                         {seenContent?.isIncomplete && ' Some of the file could not be shown.'}
                         {seenContent?.hasHiddenText && (
                           <span className="font-medium text-[var(--verdict-suspicious)]">
@@ -1680,6 +1291,7 @@ function QuarantineQueueTab({
 // ============================================================================
 
 function DirectionalTransferTab({
+  part,
   isAdmin,
   policies,
   loadingPolicies,
@@ -1690,6 +1302,7 @@ function DirectionalTransferTab({
   onTransferSubmitted,
   onOpenQuarantineItem,
 }: {
+  part: 'send' | 'policies';
   isAdmin: boolean;
   policies: TransferPolicy[];
   loadingPolicies: boolean;
@@ -1710,15 +1323,14 @@ function DirectionalTransferTab({
 
   const [policyName, setPolicyName] = useState('one-way-low-to-high');
   const [gatekeeperProfile, setGatekeeperProfile] = useState('default');
-  const [sourceDomain, setSourceDomain] = useState('unclassified-net');
-  const [targetDomain, setTargetDomain] = useState('secret-enclave');
+  const [sourceDomain, setSourceDomain] = useState('');
+  const [targetDomain, setTargetDomain] = useState('');
   const [classification, setClassification] = useState(defaultClassification);
   const [targetClassification, setTargetClassification] = useState(defaultClassification);
   const [idempotencyKey, setIdempotencyKey] = useState('');
   const [callbackUrl, setCallbackUrl] = useState('');
-  const [retentionPurpose, setRetentionPurpose] = useState('Cross-domain operational exchange');
+  const [retentionPurpose, setRetentionPurpose] = useState('');
   const [filePassword, setFilePassword] = useState('');
-  const [showFilePassword, setShowFilePassword] = useState(false);
   const [urgent, setUrgent] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -1737,9 +1349,12 @@ function DirectionalTransferTab({
   }, [classificationOptions, defaultClassification, classification, targetClassification]);
 
   useEffect(() => {
-    if (policies.length > 0 && !policies.some((p) => p.name === policyName)) {
-      setPolicyName(policies[0].name);
-    }
+    if (policies.length === 0) return;
+    const policy = policies.find((p) => p.name === policyName) ?? policies[0];
+    setPolicyName(policy.name);
+    // Somebody may have typed another one already.
+    setSourceDomain((typed) => typed || policy.source_domain || '');
+    setTargetDomain((typed) => typed || policy.target_domain || '');
   }, [policies, policyName]);
 
   useEffect(() => {
@@ -1901,7 +1516,7 @@ function DirectionalTransferTab({
         />
       )}
 
-      {/* Directional Policies Grid */}
+      {part === 'policies' && (
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header">
           <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
@@ -2031,16 +1646,11 @@ function DirectionalTransferTab({
           </div>
         )}
       </section>
+      )}
 
-      {/* Controlled Transfer Submit Form & Outcome Inspector */}
+      {part === 'send' && (
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         <form onSubmit={(e) => void handleSubmitTransfer(e)} className="xl:col-span-7 g-surface overflow-hidden">
-          <div className="g-panel-header">
-            <div>
-              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">Send a file</h2>
-            </div>
-          </div>
-
           <div className="p-4 space-y-4">
             {/* Payload Source Mode */}
             <div className="space-y-2">
@@ -2186,33 +1796,6 @@ function DirectionalTransferTab({
               </Field>
             </div>
 
-            {/* Optional File Decryption Password */}
-            <div className="space-y-1">
-              <label
-                htmlFor="transfer-file-password"
-                className="block text-xs font-medium text-[var(--color-ink-2)]"
-              >
-                File password (optional)
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  id="transfer-file-password"
-                  type={showFilePassword ? 'text' : 'password'}
-                  value={filePassword}
-                  onChange={(e) => setFilePassword(e.target.value)}
-                  autoComplete="off"
-                  className="g-input text-xs flex-1"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowFilePassword((prev) => !prev)}
-                  className="g-btn-secondary h-8 px-2.5 text-xs shrink-0"
-                >
-                  {showFilePassword ? 'Hide' : 'Show'}
-                </button>
-              </div>
-            </div>
-
             {/* Source & Target Classification */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field label="Marking of the file">
@@ -2248,6 +1831,7 @@ function DirectionalTransferTab({
               <Field label="Why the file is needed" className="sm:col-span-8">
                 <input
                   type="text"
+                  required
                   value={retentionPurpose}
                   onChange={(e) => setRetentionPurpose(e.target.value)}
                   className="g-input text-xs"
@@ -2268,9 +1852,17 @@ function DirectionalTransferTab({
 
             <details>
               <summary className="text-xs text-[var(--color-muted)] cursor-pointer hover:text-[var(--color-ink)]">
-                For programs
+                More options
               </summary>
             <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Password of the file" className="sm:col-span-2">
+                <SecretInput
+                  name="password of the file"
+                  value={filePassword}
+                  onChange={(e) => setFilePassword(e.target.value)}
+                  className="text-xs"
+                />
+              </Field>
               <div className="space-y-1">
                 <label
                   htmlFor="transfer-idempotency-key"
@@ -2284,7 +1876,7 @@ function DirectionalTransferTab({
                     type="text"
                     value={idempotencyKey}
                     onChange={(e) => setIdempotencyKey(e.target.value)}
-                                        className="g-input font-mono text-xs"
+                    className="g-input font-mono text-xs"
                   />
                   <button
                     type="button"
@@ -2302,7 +1894,7 @@ function DirectionalTransferTab({
                   type="text"
                   value={callbackUrl}
                   onChange={(e) => setCallbackUrl(e.target.value)}
-                                    className="g-input font-mono text-xs"
+                    className="g-input font-mono text-xs"
                 />
               </Field>
             </div>
@@ -2316,12 +1908,7 @@ function DirectionalTransferTab({
 
             <div className="flex items-center justify-end gap-2 pt-1">
               <button type="submit" disabled={submitting} className="g-btn-primary">
-                {submitting ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                ) : (
-                  <Send className="w-3.5 h-3.5" strokeWidth={1.75} />
-                )}
-                Send file
+                {submitting ? 'Checking…' : 'Send file'}
               </button>
             </div>
           </div>
@@ -2410,7 +1997,7 @@ function DirectionalTransferTab({
                         className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
                       >
                         <div className="min-w-0">
-                          <span className="text-[var(--color-ink)]">{inWords(st.stage)}</span>
+                          <span className="text-[var(--color-ink)]">{STAGE_NAMES[st.stage] ?? inWords(st.stage)}</span>
                           {st.detail && (
                             <span className="ml-2 text-[var(--color-muted)]">{st.detail}</span>
                           )}
@@ -2436,6 +2023,7 @@ function DirectionalTransferTab({
         </section>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -2470,7 +2058,7 @@ function ExternalSharesTab({
   const [maxUses, setMaxUses] = useState('1');
   const [passphrase, setPassphrase] = useState('');
   const [retentionDays, setRetentionDays] = useState('30');
-  const [retentionPurpose, setRetentionPurpose] = useState('Regulated entity intake');
+  const [retentionPurpose, setRetentionPurpose] = useState('');
 
   const [creating, setCreating] = useState(false);
   const [createdBanner, setCreatedBanner] = useState<CreatedShareBanner | null>(null);
@@ -3000,1482 +2588,7 @@ function ExternalSharesTab({
 // Tab 4: Watched Folders, TOTP MFA & Single Sign-On
 // ============================================================================
 
-function IdentityAndConnectorsTab({
-  isAdmin,
-  policies,
-  gatekeeperProfiles,
-  classificationOptions,
-  defaultClassification,
-}: {
-  isAdmin: boolean;
-  policies: TransferPolicy[];
-  gatekeeperProfiles: GatekeeperProfileOption[];
-  classificationOptions: string[];
-  defaultClassification: string;
-}) {
-  const toast = useToast();
-  const { confirm, confirmDialog } = useConfirm();
-  const { user } = useAuth();
-  // With authentication on, the server requires the account password to enrol or disable MFA.
-  const passwordRequired = !user?.no_auth;
-
-  // ---- Section A: Self-Service TOTP MFA ----
-  const [mfaStatus, setMfaStatus] = useState<MfaStatus | null>(null);
-  const [loadingMfa, setLoadingMfa] = useState(false);
-  const [enrollingMfa, setEnrollingMfa] = useState(false);
-  // Single sign-on never asks for a Gantry code, so having one does not help these people.
-  const ssoHandlesMfa = Boolean(mfaStatus?.single_sign_on);
-  const showsTotp = Boolean(mfaStatus && (!ssoHandlesMfa || mfaStatus.enrolled));
-  const [showEnrollForm, setShowEnrollForm] = useState(false);
-  const [enrollPassword, setEnrollPassword] = useState('');
-  const [disablePassword, setDisablePassword] = useState('');
-  const [enrollment, setEnrollment] = useState<MfaEnrollResponse | null>(null);
-  const [verifyCode, setVerifyCode] = useState('');
-  const [verifyingMfa, setVerifyingMfa] = useState(false);
-  const [disableCode, setDisableCode] = useState('');
-  const [disablingMfa, setDisablingMfa] = useState(false);
-  const [showDisableForm, setShowDisableForm] = useState(false);
-
-  // ---- Section B: Watched Folder Connectors (Admin) ----
-  const [connectors, setConnectors] = useState<WatchedFolderConnector[]>([]);
-  const [loadingConnectors, setLoadingConnectors] = useState(false);
-  const [connectorDraft, setConnectorDraft] = useState<WatchedFolderConnector>(() =>
-    makeEmptyConnectorDraft(defaultClassification)
-  );
-  const [savingConnector, setSavingConnector] = useState(false);
-  const [runningConnectorId, setRunningConnectorId] = useState<string | null>(null);
-  const [deletingConnectorId, setDeletingConnectorId] = useState<string | null>(null);
-  const [lastSweepResult, setLastSweepResult] = useState<ConnectorRunResult | null>(null);
-
-  // ---- Section C: Single Sign-On Providers (Admin) ----
-  const [ssoProviders, setSsoProviders] = useState<OidcProviderConfig[]>([]);
-  const [loadingSso, setLoadingSso] = useState(false);
-  const [ssoDraft, setSsoDraft] = useState<OidcProviderConfig>(() => makeEmptyOidcDraft());
-  const [ssoScopesText, setSsoScopesText] = useState(DEFAULT_OIDC_SCOPES.join(', '))
-  const [ssoTenantsText, setSsoTenantsText] = useState('');
-  const [ssoRoleRows, setSsoRoleRows] = useState<KeyValueMappingRow[]>([]);
-  const [ssoClearanceRows, setSsoClearanceRows] = useState<KeyValueMappingRow[]>([]);
-  const [savingSso, setSavingSso] = useState(false);
-  const [deletingSsoId, setDeletingSsoId] = useState<string | null>(null);
-
-  const [sectionError, setSectionError] = useState<string | null>(null);
-
-  // Loaders
-  const loadMfaStatus = useCallback(async () => {
-    setLoadingMfa(true);
-    try {
-      const raw = await apiRequest<unknown>('/api/v4/auth/mfa/status');
-      setMfaStatus(normalizeMfaStatus(raw));
-      setSectionError(null);
-    } catch (err) {
-      setSectionError(err instanceof Error ? err.message : 'Failed loading MFA status');
-    } finally {
-      setLoadingMfa(false);
-    }
-  }, []);
-
-  const loadConnectors = useCallback(async () => {
-    if (!isAdmin) return;
-    setLoadingConnectors(true);
-    try {
-      const raw = await apiRequest<unknown>('/api/v4/transfer/connectors');
-      setConnectors(
-        extractRawList(raw).map((item) => normalizeConnector(item, defaultClassification))
-      );
-      setSectionError(null);
-    } catch (err) {
-      setSectionError(err instanceof Error ? err.message : 'Failed loading connectors');
-    } finally {
-      setLoadingConnectors(false);
-    }
-  }, [isAdmin, defaultClassification]);
-
-  const loadSsoProviders = useCallback(async () => {
-    if (!isAdmin) return;
-    setLoadingSso(true);
-    try {
-      const raw = await apiRequest<unknown>('/api/v4/auth/sso/providers');
-      setSsoProviders(extractRawList(raw).map(normalizeOidcProvider));
-      setSectionError(null);
-    } catch (err) {
-      setSectionError(err instanceof Error ? err.message : 'Failed loading SSO providers');
-    } finally {
-      setLoadingSso(false);
-    }
-  }, [isAdmin]);
-
-  useEffect(() => {
-    void loadMfaStatus();
-    if (isAdmin) {
-      void loadConnectors();
-      void loadSsoProviders();
-    }
-  }, [isAdmin, loadMfaStatus, loadConnectors, loadSsoProviders]);
-
-  // ---- Section A Handlers ----
-  const handleEnrollMfa = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (passwordRequired && !enrollPassword) {
-      toast.error('Enter your current password to start MFA enrollment.');
-      return;
-    }
-    setEnrollingMfa(true);
-    try {
-      const raw = await apiRequest<unknown>('/api/v4/auth/mfa/enroll', {
-        method: 'POST',
-        body: passwordRequired ? { current_password: enrollPassword } : {},
-      });
-      const o = asRecord(raw);
-      const enrolled: MfaEnrollResponse = {
-        secret: asString(o.secret_b32, asString(o.secret, asString(o.base32_secret, ''))),
-        otpauth_uri: asString(o.otpauth_uri, asString(o.uri, '')),
-        recovery_codes: asStringArray(o.recovery_codes),
-      };
-      setEnrollment(enrolled);
-      setEnrollPassword('');
-      setShowEnrollForm(false);
-      toast.success('MFA secret generated. Add it to your authenticator app and verify with a 6-digit code.');
-      await loadMfaStatus();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Two-factor authentication could not be set up');
-    } finally {
-      setEnrollingMfa(false);
-    }
-  };
-
-  const handleVerifyMfa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = verifyCode.replace(/\s+/g, '');
-    if (!/^\d{6}$/.test(cleaned)) {
-      toast.error('Enter the 6 digits that the app shows.');
-      return;
-    }
-    setVerifyingMfa(true);
-    try {
-      await apiRequest<unknown>('/api/v4/auth/mfa/verify', {
-        method: 'POST',
-        body: { totp_code: cleaned },
-      });
-      toast.success('Two-factor authentication is on.');
-      setVerifyCode('');
-      setEnrollment(null);
-      await loadMfaStatus();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'MFA verification code rejected');
-    } finally {
-      setVerifyingMfa(false);
-    }
-  };
-
-  const handleDisableMfa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = disableCode.trim();
-    // A pending (unverified) enrollment can be cancelled without a code or password.
-    const mfaActive = Boolean(mfaStatus?.enabled);
-    if (mfaActive && !trimmed) {
-      toast.error('Enter the 6 digits that the app shows, or a recovery code.');
-      return;
-    }
-    if (passwordRequired && mfaActive && !disablePassword) {
-      toast.error('Enter your current password to disable MFA.');
-      return;
-    }
-    setDisablingMfa(true);
-    try {
-      const digitsOnly = trimmed.replace(/\s+/g, '');
-      const body: Record<string, string> = !trimmed
-        ? {}
-        : /^\d{6}$/.test(digitsOnly)
-          ? { totp_code: digitsOnly }
-          : { recovery_code: trimmed };
-      if (passwordRequired && mfaActive && disablePassword) {
-        body.current_password = disablePassword;
-      }
-      await apiRequest<unknown>('/api/v4/auth/mfa/disable', {
-        method: 'POST',
-        body,
-      });
-      toast.success(
-        mfaActive
-          ? 'Two-factor authentication is off.'
-          : 'Cancelled.'
-      );
-      setDisableCode('');
-      setDisablePassword('');
-      setShowDisableForm(false);
-      setEnrollment(null);
-      await loadMfaStatus();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to disable MFA');
-    } finally {
-      setDisablingMfa(false);
-    }
-  };
-
-  // ---- Section B Handlers ----
-  const handleSaveConnector = async (e: React.FormEvent) => {
-    e.preventDefault();
-    // One that was made through the API can have capitals. Changing them would make a second one.
-    const typedId = connectorDraft.id.trim();
-    const isExisting = connectors.some((c) => c.id === typedId);
-    const cleanId = isExisting ? typedId : typedId.toLowerCase();
-    if (!isExisting && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
-      toast.error('Connector ID must use lowercase letters, digits, hyphens, or underscores.');
-      return;
-    }
-    if (
-      connectorDraft.watch_subdir.includes('..') ||
-      connectorDraft.output_subdir.includes('..') ||
-      connectorDraft.quarantine_subdir.includes('..')
-    ) {
-      toast.error('Subdirectories must remain confined under the watch root (no ".." traversal).');
-      return;
-    }
-
-    setSavingConnector(true);
-    try {
-      const payload = {
-        ...connectorDraft,
-        id: cleanId,
-        name: connectorDraft.name.trim() || cleanId,
-        kind: connectorDraft.kind || 'watched_folder',
-        poll_interval_secs: Math.max(5, connectorDraft.poll_interval_secs || 30),
-      };
-      await apiRequest<unknown>(`/api/v4/transfer/connectors/${encodeURIComponent(cleanId)}`, {
-        method: 'PUT',
-        body: payload,
-      });
-      toast.success(`Saved watched folder connector "${cleanId}".`);
-      setConnectorDraft(makeEmptyConnectorDraft(defaultClassification));
-      await loadConnectors();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save watched folder connector');
-    } finally {
-      setSavingConnector(false);
-    }
-  };
-
-  const handleRunConnector = async (connector: WatchedFolderConnector) => {
-    setRunningConnectorId(connector.id);
-    try {
-      const raw = await apiRequest<unknown>(
-        `/api/v4/transfer/connectors/${encodeURIComponent(connector.id)}/run`,
-        { method: 'POST', body: {} }
-      );
-      const o = asRecord(raw);
-      const rawResults = Array.isArray(o.results) ? o.results : [];
-      const results = rawResults.map((r) => {
-        const ro = asRecord(r);
-        return {
-          filename: asString(ro.filename, 'file'),
-          status: asString(ro.status, 'processed'),
-          reason: asNullableString(ro.reason) ?? undefined,
-        };
-      });
-      const res: ConnectorRunResult = {
-        connector_id: connector.id,
-        processed: asNumber(o.processed, asNumber(o.scanned, 0)),
-        released: asNumber(o.released, 0),
-        quarantined: asNumber(o.quarantined, 0),
-        results,
-        message: asString(o.message, 'Connector sweep completed'),
-      };
-      setLastSweepResult(res);
-      toast.success(
-        `Sweep "${connector.id}": ${res.processed} processed, ${res.released} released, ${res.quarantined} quarantined.`
-      );
-      await loadConnectors();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to execute connector sweep');
-    } finally {
-      setRunningConnectorId(null);
-    }
-  };
-
-  const handleDeleteConnector = async (connector: WatchedFolderConnector) => {
-    const isSure = await confirm({
-      title: 'Delete this connector?',
-      confirmLabel: 'Delete connector',
-      message: (
-        <>
-          Gantry stops picking up files through <strong>{connector.name || connector.id}</strong>, and its
-          settings are deleted. Files that are already in Gantry stay.
-        </>
-      ),
-    });
-    if (!isSure) return;
-    setDeletingConnectorId(connector.id);
-    try {
-      await apiRequest<unknown>(`/api/v4/transfer/connectors/${encodeURIComponent(connector.id)}`, {
-        method: 'DELETE',
-      });
-      toast.success(`Deleted watched folder connector "${connector.id}".`);
-      if (connectorDraft.id === connector.id) {
-        setConnectorDraft(makeEmptyConnectorDraft(defaultClassification));
-      }
-      await loadConnectors();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to delete connector');
-    } finally {
-      setDeletingConnectorId(null);
-    }
-  };
-
-  // ---- Section C Handlers ----
-  const populateSsoDraft = (provider: OidcProviderConfig) => {
-    setSsoDraft({ ...provider, kind: provider.kind === 'oauth2' ? 'oauth2' : 'oidc' });
-    setSsoScopesText(provider.scopes.join(', '));
-    setSsoTenantsText(provider.allowed_tenant_ids.join(', '));
-    setSsoRoleRows(roleMappingsToRows(provider.role_mappings));
-    setSsoClearanceRows(clearanceMappingsToRows(provider.clearance_mappings));
-  };
-
-  const resetSsoDraft = () => {
-    setSsoDraft(makeEmptyOidcDraft());
-    setSsoScopesText(DEFAULT_OIDC_SCOPES.join(', '));
-    setSsoTenantsText('');
-    setSsoRoleRows([]);
-    setSsoClearanceRows([]);
-  };
-
-  const handleSaveSsoProvider = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const typedId = ssoDraft.id.trim();
-    const isExisting = ssoProviders.some((p) => p.id === typedId);
-    const cleanId = isExisting ? typedId : typedId.toLowerCase();
-    if (!isExisting && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
-      toast.error('Provider ID must use lowercase letters, digits, hyphens, or underscores.');
-      return;
-    }
-    if (!ssoDraft.issuer_url.trim() || !ssoDraft.client_id.trim()) {
-      toast.error('Issuer URL and Client ID are required.');
-      return;
-    }
-
-    setSavingSso(true);
-    try {
-      const scopes = ssoScopesText
-        .split(/[,\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
-      const { client_secret_env: secretEnv, ...draft } = ssoDraft;
-      const payload = {
-        ...draft,
-        ...(secretEnv.trim() ? { client_secret_env: secretEnv.trim() } : {}),
-        id: cleanId,
-        name: ssoDraft.name.trim() || cleanId,
-        scopes: scopes.length > 0 ? scopes : DEFAULT_OIDC_SCOPES,
-        allowed_tenant_ids: ssoTenantsText.split(/[,\s]+/).filter(Boolean),
-        role_mappings: rowsToRoleMappings(ssoRoleRows),
-        clearance_mappings: rowsToClearanceMappings(ssoClearanceRows),
-      };
-
-      await apiRequest<unknown>(`/api/v4/auth/sso/providers/${encodeURIComponent(cleanId)}`, {
-        method: 'PUT',
-        body: payload,
-      });
-      toast.success(`Saved OIDC/SSO provider "${cleanId}".`);
-      resetSsoDraft();
-      await loadSsoProviders();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save OIDC provider');
-    } finally {
-      setSavingSso(false);
-    }
-  };
-
-  const handleDeleteSsoProvider = async (provider: OidcProviderConfig) => {
-    const isSure = await confirm({
-      title: 'Delete this provider?',
-      confirmLabel: 'Delete provider',
-      message: (
-        <>
-          Nobody can sign in through <strong>{provider.name || provider.id}</strong> any more. Make sure
-          that an administrator can sign in with a password.
-        </>
-      ),
-    });
-    if (!isSure) return;
-    setDeletingSsoId(provider.id);
-    try {
-      await apiRequest<unknown>(`/api/v4/auth/sso/providers/${encodeURIComponent(provider.id)}`, {
-        method: 'DELETE',
-      });
-      toast.success(`Deleted OIDC provider "${provider.id}".`);
-      if (ssoDraft.id === provider.id) resetSsoDraft();
-      await loadSsoProviders();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to delete OIDC provider');
-    } finally {
-      setDeletingSsoId(null);
-    }
-  };
-
-  return (
-    <div className="space-y-6">
-      {confirmDialog}
-      {sectionError && (
-        <div className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3.5 py-2.5 text-xs text-[var(--verdict-critical)]">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>{sectionError}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              void loadMfaStatus();
-              if (isAdmin) {
-                void loadConnectors();
-                void loadSsoProviders();
-              }
-            }}
-            className="g-btn-secondary h-7 px-2 text-[11px]"
-          >
-            Retry
-          </button>
-        </div>
-      )}
-      {/* ================================================================== */}
-      {/* Two-factor authentication (TOTP)                                   */}
-      {/* ================================================================== */}
-      <section className="g-surface overflow-hidden">
-        <div className="g-panel-header">
-          <div>
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Two-factor authentication
-            </h2>
-          </div>
-        </div>
-
-        {!mfaStatus && (
-          <p className="p-4 text-xs text-[var(--color-muted)]">
-            {loadingMfa ? 'Checking two-factor status…' : 'Could not load two-factor status.'}
-          </p>
-        )}
-
-        {ssoHandlesMfa && (
-          <div className="p-4 space-y-1">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="text-xs font-semibold text-[var(--color-ink)]">
-                Handled by your identity provider
-              </span>
-              <StatusDot
-                label={
-                  mfaStatus?.signed_in_with_mfa
-                    ? 'Accepted at this sign-in'
-                    : 'Not confirmed at this sign-in'
-                }
-                dotClass={
-                  mfaStatus?.signed_in_with_mfa
-                    ? 'bg-[var(--verdict-safe)]'
-                    : 'bg-[var(--color-rule-strong)]'
-                }
-                textClass={
-                  mfaStatus?.signed_in_with_mfa
-                    ? 'text-[var(--verdict-safe)]'
-                    : 'text-[var(--color-muted)]'
-                }
-              />
-            </div>
-            <p className="text-[11px] text-[var(--color-muted)] max-w-3xl">
-              {mfaStatus?.signed_in_with_mfa
-                ? 'You use single sign-on, so there is nothing to set up here.'
-                : 'You use single sign-on, and your provider did not confirm that it asked for a second factor. This matters only if Gantry refuses to let you review a transfer. If it does, ask an administrator to check the provider’s second-factor setting, then sign out and sign in again.'}
-              {mfaStatus?.enrolled &&
-                ' The code below is asked for only when you sign in with a Gantry password.'}
-            </p>
-          </div>
-        )}
-        {showsTotp && (
-        <div className="p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <span className="text-xs font-semibold text-[var(--color-ink)]">
-                  {mfaStatus?.enabled
-                    ? 'On'
-                    : mfaStatus?.enrolled
-                      ? 'Enter a code from the app to finish'
-                      : 'Off'}
-                </span>
-              </div>
-              <div className="text-[11px] text-[var(--color-muted)] flex flex-wrap gap-x-2 gap-y-0.5">
-                <span>
-                  Remaining recovery codes:{' '}
-                  <span className="font-mono font-medium text-[var(--color-ink)] tabular-nums">
-                    {mfaStatus?.remaining_recovery_codes ?? 0}
-                  </span>
-                </span>
-                {mfaStatus?.enrolled_at && (
-                  <>
-                    <span className="tabular-nums">
-                      Enrolled {formatTimestamp(mfaStatus.enrolled_at)}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {!mfaStatus?.enabled && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    passwordRequired ? setShowEnrollForm((v) => !v) : void handleEnrollMfa()
-                  }
-                  disabled={enrollingMfa}
-                  className="g-btn-primary h-8 text-xs"
-                >
-                  {enrollingMfa ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                  ) : (
-                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                  {mfaStatus?.enrolled ? 'Set up again' : 'Set up'}
-                </button>
-              )}
-
-              {(mfaStatus?.enabled || mfaStatus?.enrolled) && (
-                <button
-                  type="button"
-                  onClick={() => setShowDisableForm((v) => !v)}
-                  className="g-btn-danger h-8 text-xs"
-                >
-                  <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  Disable MFA
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Password confirmation before a new TOTP secret is issued */}
-          {showEnrollForm && passwordRequired && !mfaStatus?.enabled && (
-            <form
-              onSubmit={(e) => void handleEnrollMfa(e)}
-              className="pt-4 border-t border-[var(--color-rule)] flex flex-wrap items-end gap-3"
-            >
-              <Field label="Confirm your current password" className="flex-1 min-w-[220px]">
-                <input
-                  type="password"
-                  autoComplete="current-password"
-                  value={enrollPassword}
-                  onChange={(e) => setEnrollPassword(e.target.value)}
-                  className="g-input text-xs max-w-[260px]"
-                />
-              </Field>
-              <div className="flex items-center gap-2">
-                <button type="submit" disabled={enrollingMfa} className="g-btn-primary h-9">
-                  {enrollingMfa ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                  ) : (
-                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                  Generate secret
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowEnrollForm(false);
-                    setEnrollPassword('');
-                  }}
-                  className="g-btn-secondary h-9"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* Enrollment Material (Base32 Secret, otpauth:// URI, Recovery Codes) */}
-          {enrollment && (
-            <div className="p-4 rounded-[var(--radius-sm)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] space-y-3">
-              <div className="text-xs font-semibold text-[var(--color-ink)]">
-                Add this to your app, and keep the recovery codes
-              </div>
-
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2.5 border-t border-[var(--color-teal-rule)]">
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                      Base32 secret
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (await copyTextToClipboard(enrollment.secret)) {
-                          toast.success('Copied');
-                        }
-                      }}
-                      className="g-btn-ghost h-6 px-2 text-[11px]"
-                    >
-                      <Copy className="w-3 h-3" strokeWidth={1.75} />
-                      Copy
-                    </button>
-                  </div>
-                  <div className="font-mono text-xs font-semibold text-[var(--color-ink)] break-all">
-                    {enrollment.secret || '—'}
-                  </div>
-                </div>
-
-                <div className="space-y-1 lg:border-l lg:border-[var(--color-teal-rule)] lg:pl-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                      Provisioning URI
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (await copyTextToClipboard(enrollment.otpauth_uri)) {
-                          toast.success('Copied otpauth:// URI');
-                        }
-                      }}
-                      className="g-btn-ghost h-6 px-2 text-[11px]"
-                    >
-                      <Copy className="w-3 h-3" strokeWidth={1.75} />
-                      Copy URI
-                    </button>
-                  </div>
-                  <div className="font-mono text-[11px] text-[var(--color-ink-2)] break-all">
-                    {enrollment.otpauth_uri || '—'}
-                  </div>
-                </div>
-              </div>
-
-              {enrollment.recovery_codes.length > 0 && (
-                <div className="pt-2.5 border-t border-[var(--color-teal-rule)] space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                      Recovery codes (shown once)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (await copyTextToClipboard(enrollment.recovery_codes.join('\n'))) {
-                          toast.success('Copied');
-                        }
-                      }}
-                      className="g-btn-secondary h-7 px-2 text-[11px]"
-                    >
-                      <Copy className="w-3 h-3" strokeWidth={1.75} />
-                      Copy all codes
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                    {enrollment.recovery_codes.map((code) => (
-                      <div
-                        key={code}
-                        className="px-2 py-1 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] font-mono text-xs text-center text-[var(--color-ink)]"
-                      >
-                        {code}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Verify 6-Digit Code Form */}
-          {(enrollment || (mfaStatus?.enrolled && !mfaStatus.enabled)) && (
-            <form
-              onSubmit={(e) => void handleVerifyMfa(e)}
-              className="pt-4 border-t border-[var(--color-rule)] flex flex-wrap items-end gap-3"
-            >
-              <Field label="2. Verify 6-digit authenticator code" className="flex-1 min-w-[200px]">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={verifyCode}
-                  onChange={(e) => setVerifyCode(e.target.value.replace(/[^0-9]/g, ''))}
-                  placeholder="000000"
-                  className="g-input font-mono text-sm tracking-[0.2em] max-w-[180px]"
-                />
-              </Field>
-              <button type="submit" disabled={verifyingMfa} className="g-btn-primary h-9">
-                {verifyingMfa ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                ) : (
-                  <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                )}
-                Verify &amp; activate
-              </button>
-            </form>
-          )}
-
-          {/* Disable MFA Confirmation Form */}
-          {showDisableForm && (
-            <form
-              onSubmit={(e) => void handleDisableMfa(e)}
-              className="p-3.5 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] flex flex-wrap items-end gap-3"
-            >
-              <Field
-                label={
-                  mfaStatus?.enabled
-                    ? 'Confirm disable MFA (enter current 6-digit code or recovery code)'
-                    : 'Cancel pending enrollment (no code required)'
-                }
-                className="flex-1 min-w-[220px]"
-              >
-                <input
-                  type="text"
-                  value={disableCode}
-                  onChange={(e) => setDisableCode(e.target.value)}
-                  placeholder="123456"
-                  className="g-input font-mono text-xs max-w-[260px]"
-                />
-              </Field>
-              {passwordRequired && mfaStatus?.enabled && (
-                <Field label="Current password" className="min-w-[200px]">
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    value={disablePassword}
-                    onChange={(e) => setDisablePassword(e.target.value)}
-                    className="g-input text-xs max-w-[220px]"
-                  />
-                </Field>
-              )}
-              <div className="flex items-center gap-2">
-                <button type="submit" disabled={disablingMfa} className="g-btn-danger h-9">
-                  {disablingMfa ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                  ) : (
-                    <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                  Confirm disable
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowDisableForm(false);
-                    setDisablePassword('');
-                  }}
-                  className="g-btn-secondary h-9"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-        )}
-      </section>
-
-      {/* ================================================================== */}
-      {/* Watched folders (Admin-Only)                                       */}
-      {/* ================================================================== */}
-      <section className="g-surface overflow-hidden">
-        <div className="g-panel-header">
-          <div>
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Watched folders
-            </h2>
-          </div>
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => void loadConnectors()}
-              disabled={loadingConnectors}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${loadingConnectors ? 'animate-spin' : ''}`}
-                strokeWidth={1.75}
-              />
-              Refresh
-            </button>
-          )}
-        </div>
-
-        {!isAdmin ? (
-          <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
-            <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span>Only administrators can change these.</span>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-[var(--color-rule)] items-start">
-            {/* Existing Connectors List */}
-            <div className="xl:col-span-7">
-              {lastSweepResult && (
-                <div className="p-4 border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <span className="font-semibold text-[var(--color-ink)]">
-                        {lastSweepResult.connector_id}
-                      </span>{' '}
-                      <span className="text-[var(--color-ink-2)] tabular-nums">
-                        {lastSweepResult.processed} files, {lastSweepResult.released} released and{' '}
-                        {lastSweepResult.quarantined} held
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setLastSweepResult(null)}
-                      className="g-btn-ghost h-6 w-6 p-0"
-                      aria-label="Dismiss sweep result"
-                    >
-                      <X className="w-3 h-3" strokeWidth={1.75} />
-                    </button>
-                  </div>
-                  {lastSweepResult.results.length > 0 && (
-                    <div className="space-y-0.5 text-xs text-[var(--color-ink-2)]">
-                      {lastSweepResult.results.map((r, idx) => (
-                        <div key={idx}>
-                          {r.filename}: {inWords(r.status)}
-                          {r.reason ? `. ${r.reason}` : ''}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {loadingConnectors && connectors.length === 0 ? (
-                <div className="p-6 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
-                  <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
-                  Loading connectors…
-                </div>
-              ) : connectors.length === 0 ? (
-                <div className="p-6 text-center text-xs text-[var(--color-muted)]">
-                  Gantry takes files from a watched folder or server by itself, and delivers what may leave.
-                </div>
-              ) : (
-                <div className="divide-y divide-[var(--color-rule)]">
-                  {connectors.map((c) => (
-                    <div key={c.id} className="p-4 space-y-1.5">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-semibold text-[var(--color-ink)]">
-                              {c.name}
-                            </span>
-                            {!c.enabled && (
-                              <span className="text-xs text-[var(--verdict-suspicious)]">Paused</span>
-                            )}
-                          </div>
-                          <div className="text-xs text-[var(--color-ink-2)] mt-1">
-                            /{c.watch_subdir} → /{c.output_subdir}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => void handleRunConnector(c)}
-                            disabled={runningConnectorId === c.id}
-                            className="g-btn-secondary h-7 px-2.5 text-[11px]"
-                          >
-                            {runningConnectorId === c.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
-                            ) : (
-                              <Play className="w-3 h-3" strokeWidth={1.75} />
-                            )}
-                            Run now
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConnectorDraft({ ...c })}
-                            className="g-btn-secondary h-7 px-2 text-[11px]"
-                            aria-label={`Edit ${c.id}`}
-                          >
-                            <Edit3 className="w-3 h-3" strokeWidth={1.75} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteConnector(c)}
-                            disabled={deletingConnectorId === c.id}
-                            className="g-btn-secondary h-7 px-2 text-[11px]"
-                            aria-label={`Delete ${c.id}`}
-                          >
-                            {deletingConnectorId === c.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
-                            ) : (
-                              <Trash2 className="w-3 h-3" strokeWidth={1.75} />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-x-5 gap-y-0.5 text-xs text-[var(--color-muted)]">
-                        <span>{CONNECTOR_KINDS[c.kind]}</span>
-                        <span>{c.directional_policy_name}</span>
-                        <span className="tabular-nums">
-                          {c.files_processed} files, {c.files_quarantined} held
-                        </span>
-                        {c.last_run && (
-                          <>
-                            <span className="tabular-nums">
-                              Last run {formatRelativeTime(c.last_run)}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                      {c.last_error && (
-                        <p role="alert" className="text-[11px] text-[var(--verdict-critical)] break-words">
-                          {c.last_error}
-                        </p>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Create / Edit Connector Form */}
-            <form
-              onSubmit={(e) => void handleSaveConnector(e)}
-              className="xl:col-span-5 p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-[var(--color-ink)]">
-                  {connectorDraft.id && connectors.some((c) => c.id === connectorDraft.id)
-                    ? `Edit ${connectorDraft.id}`
-                    : 'Add watched folder'}
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setConnectorDraft(makeEmptyConnectorDraft(defaultClassification))}
-                  className="g-btn-ghost h-6 px-2 text-[11px]"
-                >
-                  Reset
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <Field label="ID" compact>
-                  <input
-                    type="text"
-                    value={connectorDraft.id}
-                    onChange={(e) => setConnectorDraft({ ...connectorDraft, id: e.target.value })}
-                    className="g-input h-8 font-mono text-xs"
-                    required
-                  />
-                </Field>
-                <Field label="Name" compact>
-                  <input
-                    type="text"
-                    value={connectorDraft.name}
-                    onChange={(e) => setConnectorDraft({ ...connectorDraft, name: e.target.value })}
-                    className="g-input h-8 text-xs"
-                  />
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <Field label="Folder to watch" compact>
-                  <input
-                    type="text"
-                    value={connectorDraft.watch_subdir}
-                    onChange={(e) =>
-                      setConnectorDraft({ ...connectorDraft, watch_subdir: e.target.value })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  />
-                </Field>
-                <Field label="Folder for released files" compact>
-                  <input
-                    type="text"
-                    value={connectorDraft.output_subdir}
-                    onChange={(e) =>
-                      setConnectorDraft({ ...connectorDraft, output_subdir: e.target.value })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  />
-                </Field>
-                <Field label="Folder for held files" compact>
-                  <input
-                    type="text"
-                    value={connectorDraft.quarantine_subdir}
-                    onChange={(e) =>
-                      setConnectorDraft({ ...connectorDraft, quarantine_subdir: e.target.value })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  />
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <Field label="Transfer policy" compact>
-                  <select
-                    value={connectorDraft.directional_policy_name}
-                    onChange={(e) =>
-                      setConnectorDraft({
-                        ...connectorDraft,
-                        directional_policy_name: e.target.value,
-                      })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  >
-                    {policies.length > 0 ? (
-                      policies.map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.name}
-                        </option>
-                      ))
-                    ) : (
-                      <>
-                        <option value="one-way-low-to-high">one-way-low-to-high</option>
-                        <option value="bidirectional-controlled">bidirectional-controlled</option>
-                        <option value="external-exchange">external-exchange</option>
-                      </>
-                    )}
-                  </select>
-                </Field>
-
-                <Field label="Gatekeeper profile" compact>
-                  <select
-                    value={connectorDraft.profile_name}
-                    onChange={(e) =>
-                      setConnectorDraft({ ...connectorDraft, profile_name: e.target.value })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  >
-                    {gatekeeperProfiles.map((p) => (
-                      <option key={p.name} value={p.name}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <Field label="Seconds between checks" compact>
-                  <input
-                    type="number"
-                    min={5}
-                    max={86400}
-                    value={connectorDraft.poll_interval_secs}
-                    onChange={(e) =>
-                      setConnectorDraft({
-                        ...connectorDraft,
-                        poll_interval_secs: Number.parseInt(e.target.value, 10) || 30,
-                      })
-                    }
-                    className="g-input h-8 font-mono text-xs tabular-nums"
-                  />
-                </Field>
-                <Field label="Marking of the files" compact>
-                  <select
-                    value={connectorDraft.classification}
-                    onChange={(e) =>
-                      setConnectorDraft({ ...connectorDraft, classification: e.target.value })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  >
-                    {classificationOptions.map((cls) => (
-                      <option key={cls} value={cls}>
-                        {cls}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="Marking where they go" compact>
-                  <select
-                    value={connectorDraft.target_classification}
-                    onChange={(e) =>
-                      setConnectorDraft({
-                        ...connectorDraft,
-                        target_classification: e.target.value,
-                      })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  >
-                    {classificationOptions.map((cls) => (
-                      <option key={cls} value={cls}>
-                        {cls}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--color-ink-2)]">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={connectorDraft.enabled}
-                    onChange={(e) =>
-                      setConnectorDraft({ ...connectorDraft, enabled: e.target.checked })
-                    }
-                    className="accent-[var(--color-accent)]"
-                  />
-                  <span>Enabled</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={connectorDraft.delete_source_after_ingest}
-                    onChange={(e) =>
-                      setConnectorDraft({
-                        ...connectorDraft,
-                        delete_source_after_ingest: e.target.checked,
-                      })
-                    }
-                    className="accent-[var(--color-accent)]"
-                  />
-                  <span>Delete files that were taken</span>
-                </label>
-              </div>
-
-              <button type="submit" disabled={savingConnector} className="g-btn-primary h-8 text-xs">
-                {savingConnector ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                ) : (
-                  <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
-                )}
-                Save folder
-              </button>
-            </form>
-          </div>
-        )}
-      </section>
-
-      {/* ================================================================== */}
-      {/* Single sign-on (Admin-Only)                                       */}
-      {/* ================================================================== */}
-      <section className="g-surface overflow-hidden">
-        <div className="g-panel-header">
-          <div>
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Single sign-on
-            </h2>
-          </div>
-        </div>
-
-        {!isAdmin ? (
-          <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
-            <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span>
-              Only administrators can set up single sign-on.
-            </span>
-          </div>
-        ) : (
-          <div className="p-4 space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-[var(--color-ink)]">
-                  Providers ({ssoProviders.length})
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => void loadSsoProviders()}
-                  disabled={loadingSso}
-                  className="g-btn-ghost h-7 px-2 text-[11px]"
-                >
-                  <RefreshCw
-                    className={`w-3 h-3 ${loadingSso ? 'animate-spin' : ''}`}
-                    strokeWidth={1.75}
-                  />
-                  Refresh
-                </button>
-              </div>
-
-              {ssoProviders.length > 0 && (
-                <div className="divide-y divide-[var(--color-rule)] border-y border-[var(--color-rule)]">
-                  {ssoProviders.map((prov) => (
-                    <div key={prov.id} className="py-3 space-y-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-semibold text-[var(--color-ink)]">
-                              {prov.name}
-                            </span>
-                            <span className="font-mono text-[11px] text-[var(--color-muted)]">
-                              {prov.id}
-                            </span>
-                            <StatusDot
-                              label={
-                                prov.kind === 'saml'
-                                  ? 'SAML is not available'
-                                  : prov.enabled
-                                    ? 'Enabled'
-                                    : 'Disabled'
-                              }
-                              dotClass={
-                                prov.enabled && prov.kind !== 'saml'
-                                  ? 'bg-[var(--verdict-safe)]'
-                                  : 'bg-[var(--color-muted)]'
-                              }
-                              textClass={
-                                prov.enabled && prov.kind !== 'saml'
-                                  ? 'text-[var(--verdict-safe)]'
-                                  : 'text-[var(--color-muted)]'
-                              }
-                            />
-                          </div>
-                          <div className="font-mono text-[11px] text-[var(--color-ink-2)] break-all mt-0.5">
-                            {prov.issuer_url}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => populateSsoDraft(prov)}
-                            className="g-btn-secondary h-7 px-2 text-[11px]"
-                            aria-label={`Edit ${prov.id}`}
-                          >
-                            <Edit3 className="w-3 h-3" strokeWidth={1.75} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteSsoProvider(prov)}
-                            disabled={deletingSsoId === prov.id}
-                            className="g-btn-danger h-7 px-2 text-[11px]"
-                            aria-label={`Delete ${prov.id}`}
-                          >
-                            {deletingSsoId === prov.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
-                            ) : (
-                              <Trash2 className="w-3 h-3" strokeWidth={1.75} />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] font-mono text-[var(--color-muted)]">
-                        <span>Client: {prov.client_id}</span>
-                        <span>Claim: {prov.group_claim}</span>
-                        <span>
-                          New accounts:{' '}
-                          {prov.allow_jit_provisioning ? 'created at first sign-in' : 'not created'}
-                        </span>
-                        <span>
-                          Second factor:{' '}
-                          {prov.enforces_mfa
-                            ? 'always asked (set by an administrator)'
-                            : 'only if the token says so'}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* OIDC Provider Form */}
-              <form
-                onSubmit={(e) => void handleSaveSsoProvider(e)}
-                className="space-y-3 max-w-3xl"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-[var(--color-ink-2)]">
-                    Configure OIDC provider
-                  </span>
-                  <button
-                    type="button"
-                    onClick={resetSsoDraft}
-                    className="g-btn-ghost h-6 px-2 text-[11px]"
-                  >
-                    Reset
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Field label="Provider ID *" compact>
-                    <input
-                      type="text"
-                      value={ssoDraft.id}
-                      onChange={(e) => setSsoDraft({ ...ssoDraft, id: e.target.value })}
-                      placeholder="keycloak-gov"
-                      className="g-input h-8 font-mono text-xs"
-                      required
-                    />
-                  </Field>
-                  <Field label="Display name" compact>
-                    <input
-                      type="text"
-                      value={ssoDraft.name}
-                      onChange={(e) => setSsoDraft({ ...ssoDraft, name: e.target.value })}
-                      placeholder="Agency OIDC"
-                      className="g-input h-8 text-xs"
-                    />
-                  </Field>
-                </div>
-
-                <Field label="Issuer URL *" compact>
-                  <input
-                    type="text"
-                    value={ssoDraft.issuer_url}
-                    onChange={(e) => setSsoDraft({ ...ssoDraft, issuer_url: e.target.value })}
-                    placeholder="https://login.microsoftonline.com/<tenant ID>/v2.0"
-                    className="g-input h-8 font-mono text-xs"
-                    required
-                  />
-                </Field>
-
-                <div className="space-y-1">
-                  <label
-                    htmlFor="sso-tenants"
-                    className="block text-[11px] font-medium text-[var(--color-ink-2)]"
-                  >
-                    Allowed Entra tenant IDs
-                  </label>
-                  <input
-                    id="sso-tenants"
-                    type="text"
-                    value={ssoTenantsText}
-                    onChange={(e) => setSsoTenantsText(e.target.value)}
-                    aria-describedby="sso-tenants-help"
-                    className="g-input h-8 font-mono text-xs"
-                  />
-                  <p id="sso-tenants-help" className="text-[11px] text-[var(--color-muted)]">
-                    Required if the issuer URL contains “common”, “organizations” or “{'{tenantid}'}”;
-                    otherwise every sign-in fails. Separate IDs with commas.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Field label="Client ID *" compact>
-                    <input
-                      type="text"
-                      value={ssoDraft.client_id}
-                      onChange={(e) => setSsoDraft({ ...ssoDraft, client_id: e.target.value })}
-                      placeholder="gantry-web"
-                      className="g-input h-8 font-mono text-xs"
-                      required
-                    />
-                  </Field>
-                  <Field label="Client secret variable (blank keeps the saved one)" compact>
-                    <input
-                      type="text"
-                      value={ssoDraft.client_secret_env}
-                      onChange={(e) =>
-                        setSsoDraft({ ...ssoDraft, client_secret_env: e.target.value })
-                      }
-                      placeholder="GANTRY_OIDC_CLIENT_SECRET"
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </Field>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Field label="Group claim" compact>
-                    <input
-                      type="text"
-                      value={ssoDraft.group_claim}
-                      onChange={(e) => setSsoDraft({ ...ssoDraft, group_claim: e.target.value })}
-                      placeholder="groups"
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </Field>
-                  <Field label="Scopes" compact>
-                    <input
-                      type="text"
-                      value={ssoScopesText}
-                      onChange={(e) => setSsoScopesText(e.target.value)}
-                      placeholder="openid, profile, email"
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </Field>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Field label="Provider protocol" compact>
-                    <select
-                      aria-label="Provider protocol"
-                      value={ssoDraft.kind}
-                      onChange={(e) =>
-                        setSsoDraft({
-                          ...ssoDraft,
-                          kind: e.target.value as OidcProviderConfig['kind'],
-                        })
-                      }
-                      className="g-input h-8 font-mono text-xs"
-                    >
-                      <option value="oidc">OIDC (PKCE S256)</option>
-                      <option value="oauth2">OAuth 2.0</option>
-                    </select>
-                  </Field>
-                  <Field label="Redirect URI (absolute)" compact>
-                    <input
-                      type="text"
-                      value={ssoDraft.redirect_uri}
-                      onChange={(e) => setSsoDraft({ ...ssoDraft, redirect_uri: e.target.value })}
-                      placeholder="https://gantry.agency.gov.au/api/v4/auth/oidc/callback"
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </Field>
-                </div>
-
-                <MappingRowsEditor
-                  title="Group → role mappings"
-                  valuePlaceholder="approver, admin"
-                  rows={ssoRoleRows}
-                  onChange={setSsoRoleRows}
-                />
-
-                <MappingRowsEditor
-                  title="Group → clearance mappings"
-                  valuePlaceholder="SECRET"
-                  rows={ssoClearanceRows}
-                  onChange={setSsoClearanceRows}
-                />
-
-                <div className="space-y-0.5">
-                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={ssoDraft.allow_jit_provisioning}
-                      onChange={(e) =>
-                        setSsoDraft({ ...ssoDraft, allow_jit_provisioning: e.target.checked })
-                      }
-                      aria-describedby="sso-jit-help"
-                      className="accent-[var(--color-accent)]"
-                    />
-                    <span>Create an account when someone first signs in</span>
-                  </label>
-                  <p id="sso-jit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
-                    New accounts get the lowest clearance unless a group mapping raises it. While this
-                    is off, only people who have signed in through this provider before can use it, so
-                    nobody can use a new provider. Accounts made in Gantry are not linked to it.
-                  </p>
-                </div>
-
-                <div className="space-y-0.5">
-                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={ssoDraft.enforces_mfa}
-                      onChange={(e) => setSsoDraft({ ...ssoDraft, enforces_mfa: e.target.checked })}
-                      aria-describedby="sso-mfa-help"
-                      className="accent-[var(--color-accent)]"
-                    />
-                    <span>This provider always asks for a second factor</span>
-                  </label>
-                  <p id="sso-mfa-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
-                    Tick this only if the provider requires a second factor from everyone. Gantry cannot
-                    check, and will trust every sign-in. Entra ID needs this, as does any provider that
-                    does not put <code>mfa</code> in the token’s <code>amr</code> claim. Used when{' '}
-                    <code>GANTRY_REQUIRE_MFA</code> is on, from each person’s next sign-in.
-                  </p>
-                </div>
-
-                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={ssoDraft.enabled}
-                    onChange={(e) => setSsoDraft({ ...ssoDraft, enabled: e.target.checked })}
-                    className="accent-[var(--color-accent)]"
-                  />
-                  <span>Enable OIDC provider</span>
-                </label>
-
-                <button type="submit" disabled={savingSso} className="g-btn-primary w-full h-8 text-xs">
-                  {savingSso ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                  Save OIDC provider
-                </button>
-              </form>
-          </div>
-        )}
-      </section>
-    </div>
-  );
-}
-
+/** The second factor of whoever is signed in, the folders that Gantry watches, or single sign-on. */
 // ============================================================================
 // Main Unified Workbench Page
 // ============================================================================
@@ -4499,9 +2612,7 @@ export function TransfersPage() {
   );
 
   const [searchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState<TransfersWorkbenchTab>(
-    searchParams.get('tab') === 'identity' ? 'identity' : 'quarantine'
-  );
+  const [wantedTab, setActiveTab] = useUrlValue('tab', 'quarantine');
   // Another page can link to a transfer, which may be too old for the list.
   const linkedId = searchParams.get('id');
   const [selectedQuarantineId, setSelectedQuarantineId] = useState<string | null>(linkedId);
@@ -4643,41 +2754,22 @@ export function TransfersPage() {
     [quarantineItems]
   );
 
-  const activeSharesCount = useMemo(
-    () => shares.filter((s) => !s.revoked && !isTimestampExpired(s.expires_at)).length,
-    [shares]
-  );
-
   const handleOpenQuarantineItem = (quarantineId: string) => {
     setSelectedQuarantineId(quarantineId);
     setActiveTab('quarantine');
   };
 
-  const tabs: Array<{
-    id: TransfersWorkbenchTab;
-    label: string;
-    count?: number;
-  }> = [
-    {
-      id: 'quarantine',
-      label: 'Quarantine',
-      count: pendingReviewCount > 0 ? pendingReviewCount : undefined,
-    },
-    {
-      id: 'directional',
-      label: 'Policies & submit',
-      count: policies.length > 0 ? policies.length : undefined,
-    },
-    {
-      id: 'shares',
-      label: 'External shares',
-      count: activeSharesCount > 0 ? activeSharesCount : undefined,
-    },
-    {
-      id: 'identity',
-      label: 'Folders & identity',
-    },
+  const tabs: Array<{ id: string; label: string; count?: number }> = [
+    { id: 'quarantine', label: 'Quarantine', count: pendingReviewCount || undefined },
+    { id: 'send', label: 'Send a file' },
+    { id: 'policies', label: 'Policies' },
+    { id: 'shares', label: 'External shares' },
+    { id: 'folders', label: 'Watched folders' },
   ];
+  const activeTab = tabs.some((tab) => tab.id === wantedTab) ? wantedTab : 'quarantine';
+
+  // The second factor was on this page once, and links to it are still around.
+  if (wantedTab === 'identity') return <Navigate to="/account" replace />;
 
   return (
     <div className="space-y-5">
@@ -4688,31 +2780,7 @@ export function TransfersPage() {
         </h1>
       </div>
 
-      {/* 4-Tab Switcher */}
-      <div
-        role="tablist"
-        aria-label="Transfers workbench tabs"
-        className="g-tabs"
-      >
-        {tabs.map((tab) => {
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => setActiveTab(tab.id)}
-              className="g-tab"
-            >
-              <span>{tab.label}</span>
-              {tab.count !== undefined && (
-                <span className="g-tab-count">{tab.count}</span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      <Tabs label="Transfers" tabs={tabs} selected={activeTab} onSelect={setActiveTab} />
 
       {/* Load Error Banner (Council M8) */}
       {loadError && (
@@ -4748,8 +2816,9 @@ export function TransfersPage() {
             onLoadOlder={olderFrom === null ? undefined : loadOlderQuarantine}
           />
         )}
-        {activeTab === 'directional' && (
+        {(activeTab === 'send' || activeTab === 'policies') && (
           <DirectionalTransferTab
+            part={activeTab}
             isAdmin={isAdmin}
             policies={policies}
             loadingPolicies={loadingPolicies}
@@ -4770,9 +2839,8 @@ export function TransfersPage() {
             onLoadMoreShares={shares.length < shareTotal ? loadMoreShares : undefined}
           />
         )}
-        {activeTab === 'identity' && (
-          <IdentityAndConnectorsTab
-            isAdmin={isAdmin}
+        {activeTab === 'folders' && (
+          <WatchedFolders
             policies={policies}
             gatekeeperProfiles={gatekeeperProfiles}
             classificationOptions={classificationOptions}

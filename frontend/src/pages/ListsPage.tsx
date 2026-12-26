@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Tabs } from '../components/Tabs';
 import { listApi } from '../api/client';
 import { FilterInput } from '../components/FilterInput';
 import type { ListEntry } from '../api/types';
@@ -296,29 +297,18 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
         }
       >
         <div className="space-y-3.5 text-xs">
-          <div role="tablist" aria-label="Entry type" className="g-tabs">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={entryType === 'file'}
-              onClick={() => setEntryType('file')}
-              className="g-tab flex-1 justify-center"
-            >
-              File hash
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={entryType === 'tag'}
-              onClick={() => setEntryType('tag')}
-              className="g-tab flex-1 justify-center"
-            >
-              IOC tag
-            </button>
-          </div>
+          <Tabs
+            label="Kind of entry"
+            tabs={[
+              { id: 'file', label: 'File hash' },
+              { id: 'tag', label: 'IOC tag' },
+            ]}
+            selected={entryType}
+            onSelect={setEntryType}
+          />
 
           {entryType === 'file' ? (
-            <Field label="File Hash (SHA256 / SHA1 / MD5)">
+            <Field label="SHA-256, SHA-1, or MD5">
               <input
                 type="text"
                 value={hashValue}
@@ -329,7 +319,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
             </Field>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Field label="Tag Type">
+              <Field label="Kind of tag">
                 <input
                   type="text"
                   value={tagType}
@@ -338,7 +328,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   className="g-input"
                 />
               </Field>
-              <Field label="Tag Value">
+              <Field label="Value">
                 <input
                   type="text"
                   value={tagValue}
@@ -366,7 +356,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={confirmDelete}
-        title={`Remove ${title} Entry`}
+        title="Remove this entry?"
         confirmLabel={deleting ? 'Removing…' : 'Remove entry'}
         busy={deleting}
         message={

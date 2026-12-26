@@ -899,7 +899,7 @@ impl GantryService for FrankenStringsService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Extracts ASCII and UTF-16LE strings, decodes embedded Base64 / PowerShell payloads, performs single-byte XOR recovery, and extracts network, registry, path, and crypto IOCs.",
+            "Finds addresses, paths, and hidden commands in the text of a file.",
             "Static Analysis",
             ServiceStage::Core,
             ".*",

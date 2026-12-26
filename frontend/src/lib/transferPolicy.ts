@@ -60,3 +60,8 @@ export function readTransferPolicy(raw: unknown): TransferPolicy {
     rms_encrypted_policy: o.rms_encrypted_policy === 'block' ? 'block' : 'hold',
   };
 }
+
+export interface GatekeeperProfileOption {
+  name: string;
+  description?: string;
+}

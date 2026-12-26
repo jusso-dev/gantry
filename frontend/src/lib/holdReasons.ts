@@ -28,3 +28,12 @@ export const holdReasons = (codes: string[]): string =>
     .map(words)
     .map((reason, at) => (at === 0 ? reason : reason.charAt(0).toLowerCase() + reason.slice(1)))
     .join(', ');
+
+/** The checks of the Gatekeeper, in words. */
+export const STAGE_NAMES: Record<string, string> = {
+  true_type: 'File type',
+  malware_scan: 'Threat score',
+  proactive_dlp: 'Sensitive data',
+  deep_cdr: 'Cleaning',
+  vuln_sbom: 'Vulnerabilities',
+};

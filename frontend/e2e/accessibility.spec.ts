@@ -31,7 +31,9 @@ const DIALOGS: Record<string, RegExp> = {
   '/manage/workflows': /^create workflow/i,
   '/manage/badlist': /^add/i,
   '/manage/services': /^configure/i,
-  '/status': /^add sink/i,
+  '/status?tab=connections': /^add destination/i,
+  '/transfers?tab=folders': /^add folder/i,
+  '/admin/users?tab=sign-on': /^add provider/i,
   '/admin/users': /^create user/i,
 };
 
@@ -94,11 +96,12 @@ test('everything has a name and works with the keyboard', async ({ page }) => {
       await page.waitForLoadState('networkidle');
       expect.soft(await problems(page), `${path}, tab ${i + 1}`).toEqual([]);
     }
-    if (DIALOGS[path]) {
-      await page.getByRole('button', { name: DIALOGS[path] }).first().click();
-      await expect(page.getByRole('dialog')).toBeVisible();
-      expect.soft(await problems(page), `${path}, dialog`).toEqual([]);
-    }
+  }
+  for (const [path, opener] of Object.entries(DIALOGS)) {
+    await page.goto(path);
+    await page.getByRole('button', { name: opener }).first().click();
+    await expect(page.getByRole('dialog')).toBeVisible();
+    expect.soft(await problems(page), `${path}, dialog`).toEqual([]);
   }
 });
 

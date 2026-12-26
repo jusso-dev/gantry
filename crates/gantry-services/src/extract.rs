@@ -1425,7 +1425,7 @@ impl GantryService for ExtractService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Unpacks ZIP (including password-protected malware archives), 7z, ISO, GZIP, BZIP2, XZ, ZSTD and TAR containers, emails, and what is attached to PDFs, and decodes embedded Base64/PE payloads in scripts.",
+            "Opens archives, disk images, emails, and PDF attachments. What is inside goes through the same checks.",
             "Extraction",
             ServiceStage::Extract,
             "archive/.*|document/.*|code/.*|text/.*|shortcut/.*",

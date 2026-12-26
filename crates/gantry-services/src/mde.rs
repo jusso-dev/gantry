@@ -578,7 +578,7 @@ impl GantryService for MicrosoftDefenderService {
         service_spec(
             LOCAL_SERVICE_NAME,
             SERVICE_VERSION,
-            "On-prem Microsoft Defender for Endpoint local AV scanner (mdatp on Linux/macOS or MpCmdRun on Windows). Air-gap safe; gracefully no-ops when GANTRY_MDE_LOCAL_CMD is unset.",
+            "Scans files with Microsoft Defender on this server.",
             "Antivirus",
             ServiceStage::Core,
             ".*",
@@ -1175,7 +1175,7 @@ impl GantryService for MicrosoftDefenderCloudService {
         service_spec(
             CLOUD_SERVICE_NAME,
             SERVICE_VERSION,
-            "Queries Microsoft Defender for Endpoint Cloud API (au.api.security.microsoft.com) for file threat determination and tenant fleet prevalence. Enforces strict TLP:RED / PROTECTED+ outbound guardrail.",
+            "Looks up the hash of a file in Microsoft Defender for Endpoint.",
             "External",
             ServiceStage::Secondary,
             ".*",

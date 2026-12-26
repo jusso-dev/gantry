@@ -3,8 +3,6 @@ import { Link, useSearchParams } from 'react-router-dom';
 import {
   Bug,
   CheckCircle2,
-  ExternalLink,
-  Plus,
   RefreshCw,
   UserCheck,
   X,
@@ -27,6 +25,9 @@ import { useUrlValue } from '../hooks/useUrlValue';
 
 const STATUSES: AlertStatus[] = ['ASSESS', 'TRIAGED', 'MALICIOUS', 'NON-MALICIOUS'];
 const PRIORITIES: AlertPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
+
+const alertStatus = (status?: string | null) =>
+  !status || status === 'ASSESS' ? 'To assess' : status === 'NON-MALICIOUS' ? 'Not malicious' : inWords(status);
 
 /** Only what cannot wait stands out. */
 const priorityClass = (priority?: string | null) =>
@@ -78,10 +79,14 @@ export function AlertsPage() {
     setLoading(true);
     try {
       const found = await alertApi.list({
-        q: q || undefined,
+        // Like on the page of submissions, critical ones are malicious too.
+        q:
+          verdictFilter === 'malicious'
+            ? [q && `(${q})`, '(verdict:malicious OR verdict:highly_malicious)'].filter(Boolean).join(' AND ')
+            : q || undefined,
         status: statusFilter || undefined,
         priority: priorityFilter || undefined,
-        verdict: verdictFilter || undefined,
+        verdict: verdictFilter === 'malicious' ? undefined : verdictFilter || undefined,
         rows: 50,
         offset: 0,
       });
@@ -275,7 +280,7 @@ export function AlertsPage() {
             <option value="">Set status…</option>
             {STATUSES.map((s) => (
               <option key={s} value={s}>
-                {inWords(s)}
+                {alertStatus(s)}
               </option>
             ))}
           </select>
@@ -358,7 +363,7 @@ export function AlertsPage() {
             <option value="">Any status</option>
             {STATUSES.map((s) => (
               <option key={s} value={s}>
-                {inWords(s)}
+                {alertStatus(s)}
               </option>
             ))}
           </select>
@@ -465,7 +470,7 @@ export function AlertsPage() {
                       <span className={priorityClass(al.priority)}>{inWords(al.priority)}</span>
                     </td>
                     <td className="px-3 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
-                      {inWords(al.status || 'ASSESS')}
+                      {alertStatus(al.status)}
                     </td>
                     <td className="px-3 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
                       {al.owner}
@@ -498,9 +503,9 @@ export function AlertsPage() {
           activeAlert && (
             <Link
               to={`/submission/${activeAlert.sid}`}
-              className="g-btn-primary h-7! px-2.5! text-xs!"
+              className="g-btn-secondary h-7! px-2.5! text-xs!"
             >
-              Submission <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Open submission
             </Link>
           )
         }
@@ -521,7 +526,7 @@ export function AlertsPage() {
                   title="For threat intelligence platforms (STIX 2.1)"
                 >
                   <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  STIX
+                  Export STIX
                 </a>
                 <button
                   type="button"
@@ -536,16 +541,15 @@ export function AlertsPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Field label="Status" compact>
                   <select
-                    value={activeAlert.status || ''}
+                    value={activeAlert.status || 'ASSESS'}
                     onChange={(e) =>
                       void handleSetStatus(activeAlert.alert_id, e.target.value as AlertStatus)
                     }
                     className="g-input text-xs"
                   >
-                    {!activeAlert.status && <option value="">Not set</option>}
                     {STATUSES.map((s) => (
                       <option key={s} value={s}>
-                        {inWords(s)}
+                        {alertStatus(s)}
                       </option>
                     ))}
                   </select>
@@ -631,8 +635,7 @@ export function AlertsPage() {
                   aria-label="Label"
                   className="g-input flex-1 text-xs"
                 />
-                <button type="submit" className="g-btn-primary">
-                  <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <button type="submit" className="g-btn-secondary">
                   Add
                 </button>
               </form>
@@ -702,7 +705,7 @@ export function AlertsPage() {
                       items: activeAlert.heuristics,
                     },
                     {
-                      label: 'Behaviors',
+                      label: 'Behaviour',
                       items: activeAlert.al.behavior,
                     },
                     {
@@ -752,37 +755,34 @@ export function AlertsPage() {
               </section>
             )}
 
-            {/* Section 5: Event Audit Log */}
+            {activeAlert.events && activeAlert.events.length > 0 && (
             <section className="pt-5 space-y-2.5">
               <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Event audit log
+                History
               </h3>
-              {activeAlert.events && activeAlert.events.length > 0 ? (
                 <ol className="space-y-2.5 border-l border-[var(--color-rule-strong)] pl-3.5 ml-1">
                   {activeAlert.events.map((ev, idx) => (
                     <li key={idx} className="space-y-0.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-[var(--color-ink)]">
                           {ev.entity_name || ev.entity_id || 'system'}
-                          {ev.action ? ` — ${ev.action}` : ''}
+                          {ev.action && `: ${ev.action}`}
                         </span>
                         <span className="text-[10px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                           {formatTimestamp(ev.ts)}
                         </span>
                       </div>
                       <div className="text-[11px] text-[var(--color-ink-2)]">
-                        {ev.status && `Status: ${ev.status} `}
-                        {ev.priority && `Priority: ${ev.priority} `}
-                        {ev.labels && ev.labels.length > 0 && `+Labels: ${ev.labels.join(', ')} `}
+                        {ev.status && `Status ${alertStatus(ev.status)}. `}
+                        {ev.priority && `Priority ${inWords(ev.priority)}. `}
+                        {ev.labels && ev.labels.length > 0 && `Labels ${ev.labels.join(', ')}. `}
                         {ev.details}
                       </div>
                     </li>
                   ))}
                 </ol>
-              ) : (
-                <p className="text-[var(--color-muted)]">No audit events recorded yet.</p>
-              )}
             </section>
+            )}
           </div>
         )}
       </SlideOver>

@@ -18,16 +18,16 @@ const ACTIONS: Array<{ value: DlpAction; label: string }> = [
 const KINDS = [
   {
     key: 'secrets_action',
-    label: 'Secrets',
+    label: 'Keys and tokens',
     hint: 'Private keys, and keys and tokens of AWS, GitHub, Google Cloud, Slack, and Stripe. Not passwords.',
   },
-  { key: 'financial_action', label: 'Financial', hint: 'Card numbers, IBANs, BSBs, ABNs, and ACNs.' },
+  { key: 'financial_action', label: 'Card and bank numbers', hint: 'Card numbers, IBANs, BSBs, ABNs, and ACNs.' },
   {
     key: 'gov_id_action',
     label: 'Government IDs',
     hint: 'Tax file, Medicare, and Australian passport numbers, and US social security numbers.',
   },
-  { key: 'pii_action', label: 'Personal data (PII)', hint: 'Email addresses and phone numbers.' },
+  { key: 'pii_action', label: 'Personal data', hint: 'Email addresses and phone numbers.' },
 ] as const;
 
 const SEVERITIES: DlpSeverity[] = ['low', 'medium', 'high', 'critical'];
@@ -291,7 +291,7 @@ export function DlpPolicyDialog({
             )}
           </Section>
 
-          <Section title="Custom rules">
+          <Section title="Own rules">
             <p className="text-[11px] text-[var(--color-muted)]">
               Each looks for a pattern, written as a regular expression. For example,{' '}
               <code className="font-mono">CAB-\d&#123;4,6&#125;</code> finds CAB-20417, and{' '}

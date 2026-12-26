@@ -5,6 +5,8 @@ import {
   Plus,
   RefreshCw,
 } from 'lucide-react';
+import { useUrlValue } from '../hooks/useUrlValue';
+import { Tabs } from '../components/Tabs';
 import { systemApi } from '../api/client';
 import type {
   AddSinkPayload,
@@ -47,37 +49,30 @@ const SYSLOG_PORTS: Record<SyslogProtocol, number> = { tls: 6514, tcp: 514, udp:
 const SINK_TYPE_OPTIONS: Array<{
   value: UiSinkKind;
   label: string;
-  subtitle: string;
 }> = [
   {
     value: 'cef_syslog',
     label: 'CEF Syslog',
-    subtitle: 'RFC 5424 + CEF v0 (Sentinel / QRadar / Splunk)',
   },
   {
     value: 'splunk_hec',
     label: 'Splunk',
-    subtitle: 'HTTP Event Collector (HEC)',
   },
   {
     value: 'sentinel_webhook',
-    label: 'Sentinel Webhook',
-    subtitle: 'Azure Monitor DCE/DCR JSON ingestion',
+    label: 'Microsoft Sentinel',
   },
   {
     value: 'elastic_ecs',
-    label: 'Elastic ECS',
-    subtitle: 'ECS 8.11 Elasticsearch _bulk or NDJSON file',
+    label: 'Elasticsearch',
   },
   {
     value: 'generic_webhook',
-    label: 'Generic Webhook',
-    subtitle: 'JSON POST for SOAR / Slack / Teams / Logic Apps',
+    label: 'Webhook (JSON)',
   },
   {
     value: 'mde_indicators',
-    label: 'MDE Indicators',
-    subtitle: 'Closed-loop SHA-256 block/audit push to Microsoft Defender',
+    label: 'Microsoft Defender: block malicious files',
   },
 ];
 
@@ -85,7 +80,7 @@ function formatSinkKind(kind: string): { label: string } {
   const norm = kind.toLowerCase().replace(/[^a-z]/g, '');
   if (norm.includes('mde')) {
     return {
-      label: 'MDE Indicators',
+      label: 'Microsoft Defender: block malicious files',
     };
   }
   if (norm.includes('cef') || norm.includes('syslog')) {
@@ -100,16 +95,16 @@ function formatSinkKind(kind: string): { label: string } {
   }
   if (norm.includes('sentinel')) {
     return {
-      label: 'Sentinel Webhook',
+      label: 'Microsoft Sentinel',
     };
   }
   if (norm.includes('elastic') || norm.includes('ecs')) {
     return {
-      label: 'Elastic ECS',
+      label: 'Elasticsearch',
     };
   }
   return {
-    label: 'Generic Webhook',
+    label: 'Webhook (JSON)',
   };
 }
 
@@ -185,6 +180,7 @@ function EngineTable({
 }
 
 export function StatusPage() {
+  const [tab, setTab] = useUrlValue('tab', 'health');
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
   const canReadAudit =
@@ -506,6 +502,12 @@ export function StatusPage() {
   };
 
   const engines = avHealth?.engines ?? [];
+  const tabs = [
+    { id: 'health', label: 'Health' },
+    { id: 'connections', label: 'Connections' },
+    ...(canReadAudit ? [{ id: 'audit', label: 'Audit log' }] : []),
+  ];
+  const shown = tabs.some((known) => known.id === tab) ? tab : 'health';
 
   return (
     <div className="space-y-5">
@@ -539,10 +541,14 @@ export function StatusPage() {
         </p>
       )}
 
+      <Tabs label="System status" tabs={tabs} selected={shown} onSelect={setTab} />
+
+      {shown === 'health' && (
+        <>
       <dl className="g-surface px-4 py-4 flex flex-wrap gap-x-10 gap-y-3 text-xs [&_dt]:text-[11px] [&_dt]:text-[var(--color-muted)]">
         <Fact name="Version">{status?.version}</Fact>
         <Fact name="Running for">{formatUptime(status?.uptime_secs)}</Fact>
-        <Fact name="Storage">{status?.storage_bytes == null ? '' : bytesToSize(status.storage_bytes)}</Fact>
+        {status?.storage_bytes != null && <Fact name="Storage">{bytesToSize(status.storage_bytes)}</Fact>}
         {!!status?.queue_depth && <Fact name="Files waiting">{status.queue_depth.toLocaleString()}</Fact>}
         {status?.sandbox_mode && (
           <Fact name="Sandbox">
@@ -557,6 +563,40 @@ export function StatusPage() {
         )}
       </dl>
 
+      <section className="g-surface overflow-hidden" data-testid="av-engines-panel">
+        <div className="g-panel-header">
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">Antivirus and threat intelligence</h2>
+        </div>
+        <EngineTable
+          engines={engines.filter((engine) => engine.configured)}
+          canTest={isAdmin}
+          testing={testingEngineId}
+          results={avTestResults}
+          onTest={(engine) => void handleTestAvEngine(engine.id, engine.display_name)}
+        />
+        {engines.some((engine) => !engine.configured) && (
+          <details className="border-t border-[var(--color-rule)]">
+            <summary className="px-4 py-3 text-xs text-[var(--color-ink-2)] cursor-pointer hover:text-[var(--color-ink)]">
+              Not set up
+            </summary>
+            <dl className="px-4 pb-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-xs">
+              {engines
+                .filter((engine) => !engine.configured)
+                .map((engine) => (
+                  <div key={engine.id}>
+                    <dt className="text-[var(--color-ink)]">{engine.display_name}</dt>
+                    <dd className="font-mono text-[11px] text-[var(--color-muted)] break-words">{engine.env_hint}</dd>
+                  </div>
+                ))}
+            </dl>
+          </details>
+        )}
+      </section>
+        </>
+      )}
+
+      {shown === 'connections' && (
+        <>
       {icap?.enabled && (
         <section className="g-surface overflow-hidden" aria-labelledby="web-gateway">
           <div className="px-4 py-4 space-y-3 text-xs">
@@ -639,36 +679,6 @@ export function StatusPage() {
         </section>
       )}
 
-      <section className="g-surface overflow-hidden" data-testid="av-engines-panel">
-        <div className="g-panel-header">
-          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">Antivirus and threat intelligence</h2>
-        </div>
-        <EngineTable
-          engines={engines.filter((engine) => engine.configured)}
-          canTest={isAdmin}
-          testing={testingEngineId}
-          results={avTestResults}
-          onTest={(engine) => void handleTestAvEngine(engine.id, engine.display_name)}
-        />
-        {engines.some((engine) => !engine.configured) && (
-          <details className="border-t border-[var(--color-rule)]">
-            <summary className="px-4 py-3 text-xs text-[var(--color-ink-2)] cursor-pointer hover:text-[var(--color-ink)]">
-              Not set up
-            </summary>
-            <dl className="px-4 pb-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-xs">
-              {engines
-                .filter((engine) => !engine.configured)
-                .map((engine) => (
-                  <div key={engine.id}>
-                    <dt className="text-[var(--color-ink)]">{engine.display_name}</dt>
-                    <dd className="font-mono text-[11px] text-[var(--color-muted)] break-words">{engine.env_hint}</dd>
-                  </div>
-                ))}
-            </dl>
-          </details>
-        )}
-      </section>
-
       {/* SIEM / Sentinel Output Sinks */}
       {isAdmin && (
       <section className="g-surface overflow-hidden">
@@ -680,7 +690,7 @@ export function StatusPage() {
           </div>
           <button type="button" onClick={() => setAddOpen(true)} className="g-btn-secondary h-8!">
             <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            Add sink
+            Add destination
           </button>
         </div>
 
@@ -798,9 +808,10 @@ export function StatusPage() {
           ))}
         </dl>
       </section>
+        </>
+      )}
 
-      {/* Security audit log (administrators and auditors) */}
-      {canReadAudit && <AuditLog />}
+      {shown === 'audit' && <AuditLog />}
 
       {/* Add SIEM Sink Modal */}
       <Modal
@@ -809,8 +820,7 @@ export function StatusPage() {
           setAddOpen(false);
           resetAddForm();
         }}
-        title="Add SIEM / Telemetry Output Sink"
-        subtitle="Send verdicts, alerts, and, if chosen, the audit log to a SIEM, syslog, Elastic, or SOAR"
+        title="Add destination"
         maxWidth="max-w-xl"
         footer={
           <>
@@ -831,76 +841,43 @@ export function StatusPage() {
               className="g-btn-primary"
             >
               {addBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {addBusy ? 'Saving…' : 'Create sink'}
+              {addBusy ? 'Saving…' : 'Add destination'}
             </button>
           </>
         }
       >
         <form id="add-sink-form" onSubmit={(e) => void handleAddSink(e)} className="space-y-4">
-          {/* Sink Type Grid */}
-          <div>
-            <div id="sink-type" className="text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-              Sink Type
-            </div>
-            <div
-              role="group"
-              aria-labelledby="sink-type"
-              className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+          <Field label="Kind">
+            <select
+              value={sinkKind}
+              onChange={(e) => {
+                setSinkKind(e.target.value as typeof sinkKind);
+                setSinkIndex(e.target.value === 'elastic_ecs' ? 'gantry-events' : '');
+              }}
+              className="g-input"
             >
-              {SINK_TYPE_OPTIONS.map((opt) => {
-                const selected = sinkKind === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => {
-                      setSinkKind(opt.value);
-                      setSinkIndex(opt.value === 'elastic_ecs' ? 'gantry-events' : '');
-                    }}
-                    className={`text-left p-2.5 rounded-[var(--radius-sm)] border cursor-pointer transition-colors duration-[140ms] ${
-                      selected
-                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
-                        : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:border-[var(--color-rule-strong)] text-[var(--color-ink-2)]'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold text-[var(--color-ink)]">{opt.label}</div>
-                    <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
-                      {opt.subtitle}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+              {SINK_TYPE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </Field>
 
           {/* Sink Name */}
-          <Field label="Display Name">
+          <Field label="Name">
             <input
               type="text"
               required
               value={sinkName}
               onChange={(e) => setSinkName(e.target.value)}
-              placeholder={
-                sinkKind === 'cef_syslog'
-                  ? 'e.g. Microsoft Sentinel AMA Syslog'
-                  : sinkKind === 'splunk_hec'
-                  ? 'e.g. SOC Splunk'
-                  : sinkKind === 'sentinel_webhook'
-                  ? 'e.g. Azure Monitor Sentinel DCR'
-                  : sinkKind === 'elastic_ecs'
-                  ? 'e.g. SOC Elastic ECS Cluster'
-                  : sinkKind === 'mde_indicators'
-                  ? 'e.g. AU Government MDE Auto-Block'
-                  : 'e.g. SOAR Triage Webhook'
-              }
               className="g-input"
             />
           </Field>
 
           <Field
-            label="Minimum Score Threshold"
-            hint="0 = all scans · 100 = suspicious and above · 500 = malicious and above"
+            label="Results from a score of"
+            hint="500 sends malicious files only, and 0 sends everything."
           >
             <input
               type="number"
@@ -1156,8 +1133,8 @@ export function StatusPage() {
         onClose={() => setSinkToDelete(null)}
         onConfirm={handleDeleteSink}
         busy={deletingId !== null}
-        title="Delete this sink?"
-        confirmLabel="Delete sink"
+        title="Delete this destination?"
+        confirmLabel="Delete destination"
         message={
           <>
             Gantry stops sending events to <strong>{sinkToDelete?.name}</strong>.{' '}

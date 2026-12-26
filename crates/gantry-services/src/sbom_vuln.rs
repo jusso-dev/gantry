@@ -3293,7 +3293,7 @@ impl GantryService for VulnSbomService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust file-based vulnerability assessment and CycloneDX 1.5 SBOM generator",
+            "Lists the software in a file, and its known vulnerabilities.",
             "Vulnerability Assessment",
             ServiceStage::Core,
             ".*",

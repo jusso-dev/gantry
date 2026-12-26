@@ -2,22 +2,17 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, Lock, RefreshCw, Search } from 'lucide-react';
 import { ApiError, systemApi } from '../api/client';
 import type { AuditLogEntry } from '../api/types';
-import { formatRelativeTime, formatTimestamp } from '../lib/format';
+import { formatRelativeTime, formatTimestamp, inWords } from '../lib/format';
 
 const PAGE = 50;
 const REFRESH_MS = 10_000;
 const TYPING_MS = 300;
 const HIDDEN = '[hidden]';
 
+/** Only what was refused or went wrong stands out. */
 function outcomeClass(outcome: string): string {
-  const norm = outcome.toLowerCase();
-  if (['ok', 'success', 'allowed', 'created', 'updated'].includes(norm)) {
-    return 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]';
-  }
-  if (['denied', 'failed', 'failure', 'error', 'blocked'].includes(norm)) {
-    return 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]';
-  }
-  return 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]';
+  const isBad = ['denied', 'failed', 'failure', 'error', 'blocked', 'rejected'].includes(outcome.toLowerCase());
+  return isBad ? 'text-[var(--verdict-critical)]' : 'text-[var(--color-ink-2)]';
 }
 
 const ACRONYMS = new Set(['api', 'cdr', 'dlp', 'id', 'ip', 'mfa', 'sha256', 'sid', 'sso', 'url']);
@@ -53,11 +48,7 @@ function exactTime(iso: string): string {
 
 function OutcomeBadge({ outcome }: { outcome: string }) {
   return (
-    <span
-      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${outcomeClass(outcome)}`}
-    >
-      {outcome}
-    </span>
+    <span className={outcomeClass(outcome)}>{inWords(outcome)}</span>
   );
 }
 
@@ -395,9 +386,7 @@ export function AuditLog() {
                           {entry.actor || 'system'}
                         </td>
                         <td className="px-2 sm:px-4 py-2 align-middle sm:whitespace-nowrap">
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold text-[var(--color-ink-2)] break-all">
-                            {entry.action}
-                          </span>
+                          <span className="text-[var(--color-ink)] break-all">{entry.action}</span>
                           <span className="sm:hidden block mt-1">
                             <OutcomeBadge outcome={entry.outcome} />
                           </span>
@@ -406,7 +395,7 @@ export function AuditLog() {
                           className="hidden sm:table-cell px-4 py-2 align-middle font-mono text-[11px] text-[var(--color-ink-2)] max-w-xs truncate"
                           title={entry.target || undefined}
                         >
-                          {entry.target || '—'}
+                          {entry.target}
                         </td>
                         <td className="hidden sm:table-cell px-4 py-2 align-middle text-right whitespace-nowrap">
                           <OutcomeBadge outcome={entry.outcome} />

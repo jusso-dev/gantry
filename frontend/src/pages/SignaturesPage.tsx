@@ -303,7 +303,7 @@ export function SignaturesPage() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editId ? 'Edit YARA Signature' : 'Create YARA Signature'}
+        title={editId ? 'Edit signature' : 'New signature'}
         maxWidth="max-w-2xl"
         footer={
           <>
@@ -335,7 +335,7 @@ export function SignaturesPage() {
       >
         <div className="space-y-3.5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <Field label="Rule Name">
+            <Field label="Name">
               <input
                 type="text"
                 value={name}
@@ -358,9 +358,9 @@ export function SignaturesPage() {
                 onChange={(e) => setStatus(e.target.value as SignatureStatus)}
                 className="g-input"
               >
-                <option value="DEPLOYED">DEPLOYED</option>
-                <option value="NOISY">NOISY</option>
-                <option value="DISABLED">DISABLED</option>
+                <option value="DEPLOYED">Deployed</option>
+                <option value="NOISY">Noisy</option>
+                <option value="DISABLED">Disabled</option>
               </select>
             </Field>
           </div>
@@ -375,7 +375,7 @@ export function SignaturesPage() {
             />
           </Field>
 
-          <Field label="YARA Rule Definition">
+          <Field label="YARA rule">
             <textarea
               rows={12}
               value={data}
@@ -391,7 +391,7 @@ export function SignaturesPage() {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         onConfirm={confirmDelete}
-        title="Delete YARA Signature"
+        title="Delete this signature?"
         confirmLabel={deleting ? 'Deleting…' : 'Delete signature'}
         busy={deleting}
         message={

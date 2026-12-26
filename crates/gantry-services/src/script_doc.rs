@@ -1061,7 +1061,7 @@ impl GantryService for ScriptDocAnalyzerService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Inspects PDFs, shortcuts, HTML/JavaScript/SVG, PowerShell/Batch/Shell/Python scripts, and Office OLE/OOXML/ODF documents for active content, obfuscation, and macro/DDE indicators.",
+            "Finds macros, scripts, and other active content in documents, PDFs, shortcuts, web pages, and scripts.",
             "Static Analysis",
             ServiceStage::Core,
             "code/.*|document/pdf|document/office/.*|document/odt/.*|image/svg|text/.*|archive/apk|archive/jar|archive/zip|shortcut/.*",

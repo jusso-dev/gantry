@@ -24,7 +24,7 @@ export function DashboardPage() {
     try {
       const [subRes, alertRes] = await Promise.allSettled([
         submissionApi.list({ rows: 25, offset: 0 }),
-        alertApi.list({ rows: 8, offset: 0 }),
+        alertApi.list({ rows: 5, offset: 0 }),
       ]);
 
       if (subRes.status === 'fulfilled') setSubmissions(subRes.value.items ?? []);

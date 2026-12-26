@@ -32,3 +32,16 @@ export function linesOf(text: string): string[] {
   const lines = text.split('\n').map((line) => line.trim());
   return [...new Set(lines.filter((line) => line !== ''))];
 }
+
+/** The items of a list, however the server wrapped it. */
+export function extractRawList(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  const obj = asRecord(raw);
+  if (Array.isArray(obj.items)) return obj.items;
+  if (Array.isArray(obj.providers)) return obj.providers;
+  if (Array.isArray(obj.connectors)) return obj.connectors;
+  if (Array.isArray(obj.policies)) return obj.policies;
+  if (Array.isArray(obj.shares)) return obj.shares;
+  if (Array.isArray(obj.profiles)) return obj.profiles;
+  return [];
+}

@@ -125,7 +125,7 @@ export function ServicesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
-            Analysis services
+            Services
           </h1>
         </div>
         <div className="flex items-center gap-3">
@@ -167,34 +167,39 @@ export function ServicesPage() {
                   {group.items.map((svc) => {
                     const runs = svc.stats?.runs ?? svc.stats?.total_runs ?? 0;
                     const errors = svc.stats?.errors ?? 0;
+                    const engine = avEngineByService.get(svc.name)?.status;
+                    const isSetUp = engine !== 'unconfigured';
                     return (
                       <tr
                         key={svc.name}
-                        className={`g-row-hover ${svc.enabled ? '' : 'opacity-65'}`}
+                        className={`g-row-hover ${svc.enabled && isSetUp ? '' : 'text-[var(--color-muted)]'}`}
                       >
                         <td className="px-4 py-3 align-top">
-                          <div className="font-medium text-[var(--color-ink)]">{svc.name}</div>
-                          {avEngineByService.get(svc.name)?.status === 'unreachable' && (
+                          <div className={svc.enabled && isSetUp ? 'font-medium text-[var(--color-ink)]' : 'font-medium'}>
+                            {svc.name}
+                          </div>
+                          {engine === 'unreachable' && (
                             <div className="text-[var(--verdict-critical)]">Does not answer</div>
-                          )}
-                          {avEngineByService.get(svc.name)?.status === 'unconfigured' && (
-                            <Link to="/status" className="text-[var(--color-muted)] hover:underline">
-                              Not set up
-                            </Link>
                           )}
                         </td>
 
-                        <td className="px-4 py-3 align-top text-[var(--color-ink-2)]">{svc.description}</td>
+                        <td className={`px-4 py-3 align-top ${svc.enabled && isSetUp ? 'text-[var(--color-ink-2)]' : ''}`}>
+                          {svc.description}
+                        </td>
 
-                        <td className="px-4 py-3 align-top text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
-                          {runs.toLocaleString()}
+                        <td className="px-4 py-3 align-top text-right tabular-nums whitespace-nowrap">
+                          {isSetUp && runs.toLocaleString()}
                           {errors > 0 && (
                             <div className="text-[var(--verdict-critical)]">{errors.toLocaleString()} failed</div>
                           )}
                         </td>
 
                         <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                          {isAdmin ? (
+                          {!isSetUp ? (
+                            <Link to="/status" className="hover:underline hover:text-[var(--color-ink)]">
+                              Not set up
+                            </Link>
+                          ) : isAdmin ? (
                             <div className="inline-flex items-center justify-end gap-3">
                               <button
                                 type="button"

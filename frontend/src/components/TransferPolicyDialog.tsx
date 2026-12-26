@@ -206,7 +206,7 @@ export function TransferPolicyDialog({
         open
         onClose={onClose}
         hasUnsaved={isChanged ? 'always' : 'typed'}
-        title={policy ? `Edit ${policy.name}` : 'New directional policy'}
+        title={policy ? `Edit ${policy.name}` : 'New transfer policy'}
         maxWidth="max-w-2xl"
         footer={
           <>
@@ -266,7 +266,7 @@ export function TransferPolicyDialog({
               />
             </Field>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Field label="Source domain" hint="Suggested in the transfer form. It limits nothing.">
+              <Field label="From" hint="Suggested when somebody sends a file. It limits nothing.">
                 <input
                   type="text"
                   value={draft.source_domain}
@@ -274,7 +274,7 @@ export function TransferPolicyDialog({
                   className="g-input"
                 />
               </Field>
-              <Field label="Target domain" hint="Suggested in the transfer form. It limits nothing.">
+              <Field label="To" hint="Suggested when somebody sends a file. It limits nothing.">
                 <input
                   type="text"
                   value={draft.target_domain}
