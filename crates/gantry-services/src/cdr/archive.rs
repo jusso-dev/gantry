@@ -16,8 +16,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::{
-    is_timed_out, is_zip_slip_path, make_item, protect_bytes_with_budget, sha256_hex,
-    zip_has_trailing_after_eocd, ReportCollector, MIN_EXPANSION_FLOOR_BYTES,
+    is_timed_out, is_zip_slip_path, largest_part, largest_total, make_item,
+    protect_bytes_with_budget, sha256_hex, zip_has_trailing_after_eocd, ReportCollector,
+    MIN_EXPANSION_FLOOR_BYTES,
 };
 
 fn has_executable_magic(bytes: &[u8]) -> bool {
@@ -595,8 +596,7 @@ pub(crate) fn protect_archive(
     let mut has_retained_disallowed = false;
     let mut has_retained_unsupported = false;
 
-    let max_stream_bytes = policy.sys.max_stream_bytes;
-    let max_total_bytes = policy.archive.max_uncompressed_bytes;
+    let max_total_bytes = largest_total(policy);
     let max_ratio = policy.sys.max_expansion_ratio;
 
     for i in 0..archive.len() {
@@ -830,6 +830,7 @@ pub(crate) fn protect_archive(
             }
         }
 
+        let max_stream_bytes = largest_part(policy, compressed_size.min(bytes.len() as u64));
         if declared_size > max_stream_bytes {
             collector.record_issue(
                 9003,
@@ -2089,7 +2090,7 @@ pub(crate) fn protect_tar_archive(
     }
 
     let max_stream_bytes = policy.sys.max_stream_bytes;
-    let max_total_bytes = policy.archive.max_uncompressed_bytes;
+    let max_total_bytes = largest_total(policy);
     let max_ratio = policy.sys.max_expansion_ratio;
 
     let mut collector = ReportCollector::new();

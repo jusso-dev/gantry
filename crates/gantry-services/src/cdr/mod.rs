@@ -65,6 +65,27 @@ pub fn largest_file() -> usize {
     LARGEST_FILE.load(Ordering::Relaxed)
 }
 
+/// The size in policies in which nobody chose another, for a part of a file and for all of them.
+const USUAL_PART: u64 = 50 << 20;
+const USUAL_TOTAL: u64 = 500 << 20;
+
+/// The most that a part of a document or an archive may have once it is unpacked. One that hardly
+/// grows, such as a video, is no bomb, whatever its size.
+pub(crate) fn largest_part(policy: &CdrPolicy, packed: u64) -> u64 {
+    match policy.sys.max_stream_bytes {
+        USUAL_PART => USUAL_PART.max(packed.saturating_add(packed / 8)),
+        chosen => chosen,
+    }
+}
+
+/// The most that all parts of a file may have once they are unpacked.
+pub(crate) fn largest_total(policy: &CdrPolicy) -> u64 {
+    match policy.archive.max_uncompressed_bytes {
+        USUAL_TOTAL => USUAL_TOTAL.max(2 * largest_file() as u64),
+        chosen => chosen,
+    }
+}
+
 /// The size up to which a policy takes files. If nobody chose one, that is what the server takes.
 pub fn largest_input(policy: &CdrPolicy) -> usize {
     match policy.sys.max_input_bytes {

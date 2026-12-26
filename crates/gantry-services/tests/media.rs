@@ -2,6 +2,8 @@
 //! made by `fixtures/media/make.sh`. That the pictures and the sound stay the same was compared with
 //! ffmpeg and with the decoder of macOS.
 
+use std::io::{Cursor, Read, Write};
+
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction};
 use gantry_services::cdr::protect_bytes;
 
@@ -330,4 +332,108 @@ fn the_notes_are_all_but_the_pictures_and_the_sound() {
     let notes = gantry_services::recording_notes(&fixture("camera.mp4")).unwrap();
     assert!(has(&notes, b"Meet at the north gate") && has(&notes, b"Alex Example"));
     assert!(gantry_services::recording_notes(b"plain text").is_none());
+}
+
+/// The files in a ZIP archive with their names.
+fn parts(file: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(file)).unwrap();
+    let mut found = Vec::new();
+    for at in 0..archive.len() {
+        let mut part = archive.by_index(at).unwrap();
+        let mut content = Vec::new();
+        part.read_to_end(&mut content).unwrap();
+        found.push((part.name().unwrap().into_owned(), content));
+    }
+    found
+}
+
+#[test]
+fn a_presentation_keeps_its_video_without_the_notes() {
+    for (name, slide, link) in [
+        (
+            "deck.pptx",
+            "ppt/slides/_rels/slide1.xml.rels",
+            "media1.mp4",
+        ),
+        (
+            "deck.odp",
+            "content.xml",
+            "<draw:plugin xlink:href=\"ppt/media/media1.mp4\"",
+        ),
+    ] {
+        let file = fixture(name);
+        let is_video = |(name, _): &&(String, Vec<u8>)| name.ends_with(".mp4");
+        let before = parts(&file);
+        assert!(has(
+            &before.iter().find(is_video).unwrap().1,
+            b"Alex Example"
+        ));
+
+        let (report, out) = clean(&file, name);
+        assert_eq!(
+            report.outcome,
+            CdrOutcome::Sanitised,
+            "{:?}",
+            report.issue_items
+        );
+        assert!(
+            codes(&report).contains(&"MEDIA-METADATA"),
+            "{:?}",
+            codes(&report)
+        );
+        let out = out.unwrap();
+        let after = parts(&out);
+        let video = &after.iter().find(is_video).unwrap().1;
+        assert_eq!(
+            Some(video),
+            clean(&fixture("camera.mp4"), "a.mp4").1.as_ref()
+        );
+        let slide = after.iter().find(|(name, _)| name == slide).unwrap();
+        assert!(has(&slide.1, link.as_bytes()), "{name}");
+
+        let (again, same) = clean(&out, name);
+        assert_eq!(again.outcome, CdrOutcome::Clean, "{name}");
+        assert_eq!(same.unwrap(), out);
+    }
+}
+
+#[test]
+fn a_book_has_only_what_books_are_made_of() {
+    let package = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="v" href="v.mp4" media-type="video/mp4"/><item id="d" href="plan.docx" media-type="application/zip"/></manifest><spine><itemref idref="a"/></spine></package>"#;
+    let container = br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="b/p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let page = br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>A</title></head><body><video src="v.mp4"></video></body></html>"#;
+    let video = fixture("camera.mp4");
+    let font = b"wOF2 and so on\0".to_vec();
+    let mut book = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in [
+        ("mimetype", b"application/epub+zip".as_slice()),
+        ("META-INF/container.xml", container),
+        ("b/p.opf", package),
+        ("b/a.xhtml", page),
+        ("b/v.mp4", &video),
+        ("b/f.woff2", &font),
+        ("b/plan.docx", b"PK\x03\x04 a plan\0"),
+        ("b/notes.txt", b"hidden\0data"),
+    ] {
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        book.start_file(name, stored).unwrap();
+        book.write_all(content).unwrap();
+    }
+    let book = book.finish().unwrap().into_inner();
+    let (report, out) = clean(&book, "book.epub");
+    assert_eq!(report.engine, "epub-cdr");
+    let after = parts(&out.unwrap());
+    let names: Vec<&str> = after.iter().map(|(name, _)| name.as_str()).collect();
+    let expected = [
+        "mimetype",
+        "META-INF/container.xml",
+        "b/a.xhtml",
+        "b/f.woff2",
+        "b/p.opf",
+        "b/v.mp4",
+    ];
+    assert_eq!(names, expected);
+    assert!(!has(&after[5].1, b"Alex Example"));
+    assert!(has(&after[4].1, b"v.mp4") && !has(&after[4].1, b"plan.docx"));
 }

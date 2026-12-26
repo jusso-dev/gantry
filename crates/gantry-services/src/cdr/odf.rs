@@ -14,8 +14,8 @@ use super::image::{detect_image_format, protect_image};
 use super::ooxml::decode_xml_bytes;
 use super::{
     canonicalize_zip_rel_path, formula_uses_dde, is_timed_out, is_vector_drawing, is_zip_slip_path,
-    make_item, sha256_hex, zip_has_trailing_after_eocd, ReportCollector, DRAWING_REMOVED,
-    MIN_EXPANSION_FLOOR_BYTES,
+    largest_part, largest_total, make_item, media, sha256_hex, zip_has_trailing_after_eocd,
+    ReportCollector, DRAWING_REMOVED, MIN_EXPANSION_FLOOR_BYTES,
 };
 
 const MAX_ODF_ENTRIES: usize = 2_048;
@@ -250,6 +250,32 @@ impl OdfParts {
                         .is_some_and(|folder| self.kept.contains(&format!("{folder}/content.xml")))
             })
     }
+
+    /// Whether an element plays a recording that is in this document, and was cleaned.
+    fn plays_recording(&self, path: &str, element: &BytesStart<'_>) -> bool {
+        let value = |name: &str| {
+            let mut attributes = element.attributes().flatten();
+            let attr = attributes.find(|attr| attr.key.local_name().as_ref() == name)?;
+            let value = attr.normalized_value(quick_xml::XmlVersion::default());
+            value.ok().map(|value| value.into_owned())
+        };
+        let target = || Self::target(path, &value("href")?);
+        let is_recording = |kind: String| {
+            kind == "application/vnd.sun.star.media"
+                || kind.starts_with("video/")
+                || kind.starts_with("audio/")
+        };
+        element.local_name().as_ref() == "plugin"
+            && value("mime-type").is_some_and(is_recording)
+            && target().is_some_and(|part| holds_recordings(&part) && self.kept.contains(&part))
+    }
+}
+
+/// Whether LibreOffice keeps video and sound at this path. The second one is what it makes of a
+/// PowerPoint file.
+fn holds_recordings(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.starts_with("media/") || path.starts_with("ppt/media/")
 }
 
 /// ODF 1.2/1.3 package part allow-list. Parts outside this allow-list (arbitrary binaries,
@@ -266,6 +292,7 @@ fn is_odf_allowlisted_part(path_lower: &str) -> bool {
             | "meta-inf/manifest.xml"
     ) || path_lower.starts_with("pictures/")
         || path_lower.starts_with("thumbnails/")
+        || holds_recordings(path_lower)
         || path_lower.starts_with("fonts/")
         || (path_lower.ends_with(".rdf") && !path_lower.contains('/'))
         || (path_lower.starts_with("meta-inf/") && path_lower.ends_with(".rdf"))
@@ -684,6 +711,7 @@ fn rewrite_odf_content_xml(
 
                 if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES)
                     && !parts.shows_inner_document(path, &e)
+                    && !parts.plays_recording(path, &e)
                 {
                     if collector.apply(
                         policy.ooxml.macros,
@@ -768,6 +796,7 @@ fn rewrite_odf_content_xml(
 
                 if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES)
                     && !parts.shows_inner_document(path, &e)
+                    && !parts.plays_recording(path, &e)
                 {
                     if collector.apply(
                         policy.ooxml.macros,
@@ -1626,8 +1655,7 @@ pub(crate) fn protect_odf_with_budget(
         );
     }
 
-    let max_stream_bytes = policy.sys.max_stream_bytes;
-    let max_total_bytes = policy.archive.max_uncompressed_bytes;
+    let max_total_bytes = largest_total(policy);
     let max_ratio = policy.sys.max_expansion_ratio;
 
     let mut total_this_archive: u64 = 0;
@@ -1724,6 +1752,7 @@ pub(crate) fn protect_odf_with_budget(
             continue;
         }
 
+        let max_stream_bytes = largest_part(policy, compressed_size.min(bytes.len() as u64));
         if declared_size > max_stream_bytes {
             record_odf_malformed(
                 &raw_name,
@@ -1983,6 +2012,32 @@ pub(crate) fn protect_odf_with_budget(
                 break;
             }
             kept_entries.push((name, buf));
+            continue;
+        }
+
+        if holds_recordings(&name_lower) {
+            let kept = media::protect_part(&buf, &name, policy, started, &mut collector);
+            match kept {
+                Some(Some(recording)) => {
+                    total_rebuilt_bytes =
+                        total_rebuilt_bytes.saturating_add(recording.len() as u64);
+                    kept_entries.push((name, recording));
+                }
+                Some(None) => {
+                    removed_parts_lower.insert(name_lower);
+                }
+                None => {
+                    collector.record_remedy(
+                        6012,
+                        "ODF-NONSPEC",
+                        "odf.structure",
+                        &name,
+                        format!("Dropped '{name}', which is neither video nor sound"),
+                        "high",
+                    );
+                    removed_parts_lower.insert(name_lower);
+                }
+            }
             continue;
         }
 

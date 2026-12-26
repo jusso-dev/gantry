@@ -20,8 +20,9 @@ use zip::{CompressionMethod, ZipWriter};
 use super::html_svg::protect_html_svg;
 use super::image::{detect_image_format, protect_image};
 use super::{
-    canonicalize_zip_rel_path, is_timed_out, is_zip_slip_path, make_item, sha256_hex,
-    zip_has_trailing_after_eocd, ReportCollector, MIN_EXPANSION_FLOOR_BYTES,
+    canonicalize_zip_rel_path, is_timed_out, is_zip_slip_path, largest_part, largest_total,
+    make_item, media, sha256_hex, zip_has_trailing_after_eocd, ReportCollector,
+    MIN_EXPANSION_FLOOR_BYTES,
 };
 
 const EPUB_MIME: &str = "application/epub+zip";
@@ -92,6 +93,21 @@ fn is_dangerous_epub_asset(norm: &str) -> bool {
         ".slk",
     ];
     BAD_EXTS.iter().any(|ext| norm.ends_with(ext))
+}
+
+/// Whether a book is made of files like this one: text, pictures, and fonts. Recordings are cleaned
+/// before anybody asks.
+fn is_known_epub_asset(norm: &str, data: &[u8]) -> bool {
+    const TEXT: [&str; 13] = [
+        ".xhtml", ".html", ".htm", ".svg", ".css", ".opf", ".ncx", ".xml", ".smil", ".pls",
+        ".xpgt", ".txt", ".plist",
+    ];
+    const FONTS: [&[u8]; 6] = [b"\0\x01\0\0", b"OTTO", b"true", b"ttcf", b"wOFF", b"wOF2"];
+    let is_text = || TEXT.iter().any(|ext| norm.ends_with(ext));
+    norm == "mimetype"
+        || detect_image_format(data, "").is_some()
+        || FONTS.iter().any(|start| data.starts_with(start))
+        || is_text() && !data.contains(&0)
 }
 
 fn sanitize_opf_xml(
@@ -364,7 +380,7 @@ pub(crate) fn protect_epub_with_budget(
         );
     }
 
-    let max_total = policy.archive.max_uncompressed_bytes;
+    let max_total = largest_total(policy);
     let max_ratio = policy.sys.max_expansion_ratio;
     let mut raw_entries: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(archive.len());
 
@@ -488,7 +504,9 @@ pub(crate) fn protect_epub_with_budget(
         }
 
         let remaining = max_total.saturating_sub(*shared_uncompressed);
-        let read_cap = remaining.min(policy.sys.max_stream_bytes).saturating_add(1);
+        let packed = entry.compressed_size().min(bytes.len() as u64);
+        let max_part = largest_part(policy, packed);
+        let read_cap = remaining.min(max_part).saturating_add(1);
         let mut buf = Vec::new();
         if entry.by_ref().take(read_cap).read_to_end(&mut buf).is_err() {
             collector.record_issue(
@@ -512,7 +530,7 @@ pub(crate) fn protect_epub_with_budget(
             );
         }
         *shared_uncompressed = shared_uncompressed.saturating_add(buf.len() as u64);
-        if *shared_uncompressed > max_total || buf.len() as u64 > policy.sys.max_stream_bytes {
+        if *shared_uncompressed > max_total || buf.len() as u64 > max_part {
             collector.record_issue(
                 9003,
                 "SYS-STREAMBOMB",
@@ -563,17 +581,39 @@ pub(crate) fn protect_epub_with_budget(
 
     collector.object_count = raw_entries.len().max(1);
     let mut stripped_assets: BTreeSet<String> = BTreeSet::new();
-    for (_, norm, _) in &raw_entries {
+    let mut unknown: BTreeSet<String> = BTreeSet::new();
+    for (name, norm, data) in &mut raw_entries {
         if is_dangerous_epub_asset(norm) {
             stripped_assets.insert(norm.clone());
+            continue;
+        }
+        match media::protect_part(data, name, policy, started, &mut collector) {
+            Some(Some(cleaned)) => *data = cleaned,
+            None if is_known_epub_asset(norm, data) => {}
+            _ => {
+                unknown.insert(norm.clone());
+            }
         }
     }
+    // The list of what is in the book leaves them out too.
+    stripped_assets.extend(unknown.iter().cloned());
 
     let mut rebuilt_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(raw_entries.len());
 
     for (name, norm, data) in raw_entries {
         if norm == "mimetype" {
             rebuilt_entries.push(("mimetype".to_string(), EPUB_MIME.as_bytes().to_vec()));
+            continue;
+        }
+        if unknown.contains(&norm) {
+            collector.record_remedy(
+                2011,
+                "EPUB-NONSPEC",
+                "epub.structure",
+                &name,
+                format!("Left out '{name}', which is nothing that a book is made of"),
+                "medium",
+            );
             continue;
         }
         if stripped_assets.contains(&norm) {

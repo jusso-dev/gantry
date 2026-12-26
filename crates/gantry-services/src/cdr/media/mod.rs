@@ -260,6 +260,44 @@ pub(crate) fn protect_media(
     (report, out)
 }
 
+/// Clean a recording that is a part of a document. `None` if `bytes` are something else, and
+/// `Some(None)` if it has to be left out, with the reason in the report.
+pub(super) fn protect_part(
+    bytes: &[u8],
+    name: &str,
+    policy: &CdrPolicy,
+    started: Instant,
+    collector: &mut ReportCollector,
+) -> Option<Option<Vec<u8>>> {
+    let media = kind_of(bytes)?;
+    let sha256 = sha256_hex(bytes);
+    let (report, out) = protect_media(bytes, media, "", name, name, &sha256, policy, started);
+    if out.is_none() {
+        let why = report.issue_items.first();
+        let why = why.map_or("Gantry cannot clean it", |item| item.description.as_str());
+        collector.record_remedy(
+            7204,
+            "MEDIA-MALFORMED",
+            STRUCTURE,
+            name,
+            format!("Left out the recording '{name}': {why}"),
+            "medium",
+        );
+        return Some(None);
+    }
+    collector.modified |= report.outcome == CdrOutcome::Sanitised;
+    for item in report.sanitisation_items {
+        collector.push_sanitisation_item(item);
+    }
+    for item in report.remedy_items {
+        collector.push_remedy_item(item);
+    }
+    for item in report.allowed_items {
+        collector.push_allowed_item(item);
+    }
+    Some(out)
+}
+
 impl Found {
     fn report(&self, collector: &mut ReportCollector, policy: &CdrPolicy, name: &str) {
         let list = |all: &mut dyn Iterator<Item = &String>| {

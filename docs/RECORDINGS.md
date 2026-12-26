@@ -13,6 +13,8 @@ Nothing is compressed again. Every picture and every sound stays as it is, so a 
 | MP3 | |
 | WAV | PCM, floating point, A-law, µ-law, ADPCM, GSM |
 
+The same goes for recordings in PowerPoint, Word, and OpenDocument files, in EPUB books, in archives, and in mails. One that cannot be cleaned is left out of a document or a book, and the rest of it can still be released.
+
 AVI, Matroska, WebM, Ogg, and FLAC files, encrypted recordings, and formats that are not in the table cannot be cleaned. A transfer with one is held like any other file that Gantry does not know.
 
 ## What does not get through
@@ -56,5 +58,5 @@ With `Allow`, the notes or tracks stay as they are, and nobody has checked them.
 | `MEDIA-HIDDEN` | Data that no player shows was taken out. 4 KB or more that no index names score as suspicious. |
 | `MEDIA-EXTERNAL` | A track is in another file. |
 | `MEDIA-CUT` | Something was cut or cropped away, and is still in the file. |
-| `MEDIA-MALFORMED` | The file is damaged, or of a kind that cannot be cleaned. |
+| `MEDIA-MALFORMED` | The file is damaged, or of a kind that cannot be cleaned. In a document, only the recording is left out. |
 | `MEDIA-REBUILT` | The file was written again. |

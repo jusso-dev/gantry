@@ -23,3 +23,4 @@ heif-enc -A -q 40 picture.png -o photo.avif > /dev/null
 exiftool -q -overwrite_original -GPSLatitude=35.2809 -GPSLatitudeRef=S -GPSLongitude=149.13 -GPSLongitudeRef=E \
   -Make=Apple -Artist="Alex Example" photo.heic photo.avif
 rm words.srt picture.png
+# deck.pptx and deck.odp are a slide with camera.mp4 on it, saved by LibreOffice.

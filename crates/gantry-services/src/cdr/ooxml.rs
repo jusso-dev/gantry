@@ -15,8 +15,9 @@ use super::html_svg::{looks_like_html, looks_like_svg, protect_html_svg};
 use super::image::{detect_image_format, protect_image};
 use super::{
     canonicalize_zip_rel_path, default_mime_for_type, formula_uses_dde, is_timed_out,
-    is_vector_drawing, is_zip_slip_path, looks_like_zip, make_item, sha256_hex,
-    zip_has_trailing_after_eocd, ReportCollector, DRAWING_REMOVED, MIN_EXPANSION_FLOOR_BYTES,
+    is_vector_drawing, is_zip_slip_path, largest_part, largest_total, looks_like_zip, make_item,
+    media, sha256_hex, zip_has_trailing_after_eocd, ReportCollector, DRAWING_REMOVED,
+    MIN_EXPANSION_FLOOR_BYTES,
 };
 
 const MAX_OOXML_ENTRIES: usize = 2_048;
@@ -3116,8 +3117,7 @@ pub(crate) fn protect_ooxml_with_budget(
     let mut has_xl = false;
     let mut has_ppt = false;
 
-    let max_stream_bytes = policy.sys.max_stream_bytes;
-    let max_total_bytes = policy.archive.max_uncompressed_bytes;
+    let max_total_bytes = largest_total(policy);
     let max_ratio = policy.sys.max_expansion_ratio;
 
     for i in 0..archive.len() {
@@ -3431,6 +3431,7 @@ pub(crate) fn protect_ooxml_with_budget(
             continue;
         }
 
+        let max_stream_bytes = largest_part(policy, compressed_size.min(bytes.len() as u64));
         if declared_size > max_stream_bytes {
             collector.record_issue(
                 9003,
@@ -4173,6 +4174,17 @@ pub(crate) fn protect_ooxml_with_budget(
                                 continue;
                             }
                         }
+                    } else if let Some(recording) =
+                        media::protect_part(&buf, &name, policy, started, &mut collector)
+                    {
+                        let Some(recording) = recording else {
+                            removed_parts_lower.insert(name_lower);
+                            continue;
+                        };
+                        total_rebuilt_bytes =
+                            total_rebuilt_bytes.saturating_add(recording.len() as u64);
+                        kept_entries.push((name, recording));
+                        continue;
                     } else {
                         // Never pass unrecognized non-raster/non-SVG binaries in `*/media/` through raw
                         if policy.ooxml.embedded_files == PolicyAction::Disallow {
