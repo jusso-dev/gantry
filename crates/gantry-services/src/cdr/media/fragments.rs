@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use super::boxes::{be32, be64, needed, one, parts, put, table, Kind, Part};
 
 const MOST_SAMPLES: usize = 5_000_000;
+/// No clock gets that far. Sums of such times still fit into a number.
+const LATEST: u64 = 1 << 56;
 
 #[derive(Default, Clone, Copy)]
 struct Usual {
@@ -169,6 +171,9 @@ fn fragment(
             _ => be32(tfdt.body, 4).map(u64::from),
         };
         let time = time.ok_or(cut)?;
+        if time > LATEST {
+            return Err("A fragment starts too late".to_string());
+        }
         track.start.get_or_insert(time);
         // Something was lost in between, so the last picture stays longer.
         if let Some(last) = track.samples.last_mut().filter(|_| time > track.now) {
@@ -216,7 +221,7 @@ fn fragment(
                 is_start: about & 0x1_0000 == 0,
             });
             track.now += u64::from(duration);
-            next += u64::from(size);
+            next = next.saturating_add(u64::from(size));
         }
         if track.samples.len() > MOST_SAMPLES {
             return Err("There are too many samples".to_string());
@@ -284,8 +289,10 @@ impl Track {
                 .ok_or("A track has no clock")?,
         );
         let length: u64 = self.samples.iter().map(|s| u64::from(s.duration)).sum();
-        let of_recording =
-            |time: u64| (u128::from(time) * u128::from(scale) / u128::from(own)) as u64;
+        let of_recording = |time: u64| {
+            let time = u128::from(time) * u128::from(scale) / u128::from(own);
+            u64::try_from(time).unwrap_or(LATEST).min(LATEST)
+        };
         let wait = of_recording(self.start.unwrap_or_default().saturating_sub(first));
         let total = wait + of_recording(length);
 

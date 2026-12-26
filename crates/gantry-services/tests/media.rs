@@ -254,6 +254,17 @@ fn recordings_that_open_other_files_or_are_encrypted_are_refused() {
 }
 
 #[test]
+fn a_fragment_that_starts_at_the_end_of_time_is_refused() {
+    // Found by the fuzzer.
+    let mut file = fixture("fragments.mp4");
+    let at = file.windows(4).position(|part| part == b"tfdt").unwrap();
+    assert_eq!(file[at + 4], 1, "the time has eight bytes");
+    file[at + 8..at + 16].fill(0xFF);
+    let (report, out) = clean(&file, "fragments.mp4");
+    assert_eq!((report.outcome, out), (CdrOutcome::Disallowed, None));
+}
+
+#[test]
 fn a_few_frames_are_not_a_recording() {
     // Found by the fuzzer: what was left of them was no longer known as sound.
     let song = fixture("song.mp3");
