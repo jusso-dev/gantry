@@ -12,7 +12,6 @@ use gantry_models::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::cdr::recording_notes;
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -31,7 +30,6 @@ const MAX_COUNTED_MATCHES: usize = 10_000;
 const MAX_RULES_PER_SOURCE: usize = 500;
 const MAX_RULES_PER_RULESET: usize = 5_000;
 const MAX_TOTAL_STRINGS_PER_RULESET: usize = 25_000;
-const MAX_YARA_SCAN_BYTES: usize = 32 * 1024 * 1024;
 const MIN_YARA_SCORE: i32 = 0;
 const MAX_YARA_SCORE: i32 = 2000;
 
@@ -410,25 +408,6 @@ impl CompiledYaraRuleset {
     {
         let file_size = data.len();
         let mut reasons: Vec<String> = self.unusable.clone();
-        // The pictures of a long video say nothing. What else is in it is looked at in full.
-        let is_long = data.len() > MAX_YARA_SCAN_BYTES;
-        let notes = if is_long { recording_notes(data) } else { None };
-        let with_notes = notes.filter(|notes| notes.len() <= MAX_YARA_SCAN_BYTES / 2);
-        let with_notes = with_notes.map(|notes| {
-            let start = &data[..MAX_YARA_SCAN_BYTES - notes.len()];
-            [start, notes.as_slice()].concat()
-        });
-        let data = match &with_notes {
-            Some(data) => data.as_slice(),
-            None if is_long => {
-                reasons.push(format!(
-                    "the file has {file_size} bytes, and only the first {MAX_YARA_SCAN_BYTES} were scanned"
-                ));
-                &data[..MAX_YARA_SCAN_BYTES]
-            }
-            None => data,
-        };
-
         let is_allowed: Vec<bool> = self.rules.iter().map(|r| allow_rule(&r.sig_meta)).collect();
         let mut is_wanted = vec![false; self.patterns.len()];
         for (rule, is_allowed) in self.rules.iter().zip(&is_allowed) {

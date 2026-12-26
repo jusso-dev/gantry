@@ -114,7 +114,7 @@ pub use metadefender_core::{
 };
 pub use model_inspector::ModelInspectorService;
 pub use old_office::{old_office_text, OldOfficeText};
-pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
+pub use ole2_text::{read_ole2, wide_runs, wide_runs_in_noise, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use qr_code_reader::QrCodeReaderService;
 pub use safe_text::{safe_text, LeftOut, SafeText};

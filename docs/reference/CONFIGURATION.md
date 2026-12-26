@@ -336,7 +336,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - CDR policies in which nobody changed **Max Input Size** (100 MiB) follow it. In the others, that size still counts.
 - Files are held in memory while they are checked. A video needs about twelve times its size for that, so 12 GB for one of 1 GB, and two at the same time need twice as much. It takes about 45 seconds for each GB on a fast computer.
 - Requests may take longer the larger this is: 120 seconds, and one more for every 4 MiB. A proxy in front of Gantry needs the same limits for the size and the time.
-- Some checks only read the first part of a file, such as 32 MiB of text. If something is left unread, the file is held for review. Videos, sound, and pictures are read in full, because only their notes have text.
+- Some checks stop at 32 MiB of text in a document. If something is left unread, the file is held for review. Plain text, tables, and recordings of any size are read in full.
 - SharePoint takes files of up to 250 MB from Gantry.
 
 ### `--look-back-days` / `GANTRY_LOOK_BACK_DAYS`

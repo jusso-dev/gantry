@@ -31,7 +31,7 @@ use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text,
     message_in_invisible_characters, pdf_shown_text, picture_text, preceded_document, qr_codes,
-    read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
+    read_ole2, rtf_objects, unpack_compressed, wide_runs, wide_runs_in_noise, with_plain_letters,
     without_invisible_characters, MimePartKind, Preceded,
 };
 use quick_xml::events::Event;
@@ -958,7 +958,7 @@ fn extract_any_file(
                 let shown = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
                 segments.push(ExtractedSegment {
                     source: format!("raw:{filename}"),
-                    text: String::from_utf8_lossy(shown).into_owned(),
+                    text: without_noise(String::from_utf8_lossy(shown).into_owned()).0,
                 });
                 return;
             }
@@ -1018,13 +1018,14 @@ fn push_raw_text(
     segments: &mut Vec<ExtractedSegment>,
     warnings: &mut Vec<String>,
 ) -> String {
-    if bytes.len() > MAX_PLAIN_TEXT_BYTES {
+    let text = decode_text_utf8_or_utf16(bytes);
+    let (mut text, is_noise) = without_noise(text);
+    if is_noise && text.len() > MAX_PLAIN_TEXT_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_PLAIN_TEXT_BYTES));
         warnings.push(format!(
             "'{filename}' has more text than can be inspected ({MAX_PLAIN_TEXT_BYTES} bytes); held for review"
         ));
     }
-    let bytes = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
-    let text = decode_text_utf8_or_utf16(bytes);
     if holds_encrypted_text(&text) {
         warnings.push(format!(
             "'{filename}' could not be read for marking inspection: it holds an encrypted message"
@@ -1042,9 +1043,14 @@ fn push_raw_text(
         }));
         // Windows programs and many other files keep text with two bytes for each letter.
         if !is_picture && bytes.contains(&0) {
+            let read = if is_noise {
+                wide_runs_in_noise
+            } else {
+                wide_runs
+            };
             segments.push(ExtractedSegment {
                 source: source.clone(),
-                text: wide_runs(bytes),
+                text: read(bytes),
             });
         }
         segments.push(ExtractedSegment {
@@ -1160,6 +1166,24 @@ fn is_photo(bytes: &[u8]) -> bool {
     gantry_identify::identify_binary(bytes)
         .and_then(|found| found.file_type.strip_prefix("image/").map(str::to_string))
         .is_some_and(|kind| KINDS.contains(&kind.as_str()))
+}
+
+/// What could be text in data that mostly is none, such as a program, and whether it is such data.
+/// Everything else stays as it is. Without this, looking at noise takes 130 times its size in memory.
+fn without_noise(text: String) -> (String, bool) {
+    const GAP: char = char::REPLACEMENT_CHARACTER;
+    let gaps: usize = text.matches(GAP).map(str::len).sum();
+    if gaps <= text.len() / 8 {
+        return (text, false);
+    }
+    let mut kept = String::new();
+    for run in text.split(GAP) {
+        if run.chars().nth(3).is_some() {
+            kept.push_str(run);
+            kept.push(GAP);
+        }
+    }
+    (kept, true)
 }
 
 fn decode_text_utf8_or_utf16(bytes: &[u8]) -> String {
@@ -1529,10 +1553,10 @@ fn extract_pdf_segments(
             push_picture_text("pdf:picture", pictures, segments, warnings);
         }
         // Anything left in a damaged object, which other readers may be able to repair.
+        let raw = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
         segments.push(ExtractedSegment {
             source: "pdf:raw".to_string(),
-            text: String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)])
-                .into_owned(),
+            text: without_noise(String::from_utf8_lossy(raw).into_owned()).0,
         });
         if unread_pages {
             warnings.push(format!(
@@ -2752,8 +2776,38 @@ mod tests {
         assert!(inspect(text.as_bytes()).hold_reasons.is_empty());
         text.push_str("PROTECTED");
         assert!(!inspect(text.as_bytes()).hold_reasons.is_empty());
-        let too_long = vec![b' '; MAX_PLAIN_TEXT_BYTES + 1];
-        assert!(inspect(&too_long).hold_reasons[0].contains("more text than can be inspected"));
+        let mut long = vec![b' '; MAX_PLAIN_TEXT_BYTES + 1];
+        assert!(inspect(&long).hold_reasons.is_empty());
+        long.extend(b"PROTECTED");
+        assert!(!inspect(&long).hold_reasons.is_empty());
+    }
+
+    #[test]
+    fn text_is_found_in_data_that_is_no_text() {
+        let mut number = 1u32;
+        let mut noise = || {
+            number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (number >> 24) as u8
+        };
+        let mut noise: Vec<u8> = std::iter::repeat_with(|| noise()).take(100_000).collect();
+        let raw = String::from_utf8_lossy(&noise).into_owned();
+        let (kept, is_noise) = without_noise(raw);
+        assert!(is_noise && kept.len() < 40_000, "{}", kept.len());
+        assert!(wide_runs_in_noise(&noise).len() < 20_000);
+
+        let markings = au_engine();
+        let policy = DirectionalPolicy::default();
+        let wide =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for text in [b"PROTECTED".to_vec(), wide("PROTECTED")] {
+            noise.truncate(100_000);
+            noise.extend([&[0xFF, 0xFF], text.as_slice(), &[0xFF, 0xFF]].concat());
+            let report = inspect_file_markings_and_keywords(
+                &noise, "a.bin", "OFFICIAL", "OFFICIAL", &policy, &markings,
+            );
+            let found = &report.detected_markings;
+            assert!(!found.is_empty(), "{text:?}: {:?}", report.hold_reasons);
+        }
     }
 
     #[test]

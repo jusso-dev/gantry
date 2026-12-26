@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
@@ -110,9 +111,8 @@ pub(crate) fn looks_like_csv(bytes: &[u8], file_type: &str, lower_name: &str) ->
         || lower_name.ends_with(".tsv")
 }
 
-#[derive(Debug, Clone)]
-struct CsvCell {
-    value: String,
+struct CsvCell<'a> {
+    value: Cow<'a, str>,
     was_quoted: bool,
 }
 
@@ -322,7 +322,7 @@ fn detect_csv_delimiter(text: &str, is_tsv: bool) -> u8 {
     if is_tsv {
         return b'\t';
     }
-    // Rows can also end in a lone carriage return, as `parse_csv_records` allows.
+    // Rows can also end in a lone carriage return, as `read_csv` allows.
     let first_line = text
         .split(['\n', '\r'])
         // Cleaning removes control characters, so a row must count as blank with or without them. A
@@ -363,23 +363,17 @@ fn detect_csv_delimiter(text: &str, is_tsv: bool) -> u8 {
     }
 }
 
-/// Strict RFC 4180 CSV/TSV parser respecting `max_cells` and per-file timeout.
-fn parse_csv_records(
-    input: &str,
+/// Read a table strictly by RFC 4180, and hand over one row at a time, so that a table with millions
+/// of rows needs little memory. Returns how many cells there are.
+fn read_csv<'a>(
+    input: &'a str,
     delimiter: u8,
-    max_cells: usize,
     started: Instant,
     policy: &CdrPolicy,
-) -> Result<(Vec<Vec<CsvCell>>, &'static str, bool), CsvParseError> {
+    mut take: impl FnMut(&mut [CsvCell<'a>]),
+) -> Result<usize, CsvParseError> {
     let bytes = input.as_bytes();
-    let line_ending = if bytes.windows(2).any(|w| w == b"\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let trailing_newline = input.ends_with('\n');
-
-    let mut records: Vec<Vec<CsvCell>> = Vec::new();
+    let max_cells = policy.sys.max_element_count();
     let mut current_row: Vec<CsvCell> = Vec::new();
     let mut total_cells = 0usize;
     let mut i = 0usize;
@@ -390,7 +384,7 @@ fn parse_csv_records(
         }
 
         total_cells = total_cells.saturating_add(1);
-        if total_cells > max_cells {
+        if current_row.len() >= max_cells {
             return Err(CsvParseError::CellLimit(total_cells));
         }
 
@@ -424,7 +418,7 @@ fn parse_csv_records(
             let s = String::from_utf8(val)
                 .map_err(|_| CsvParseError::Malformed("invalid UTF-8 in quoted CSV field"))?;
             CsvCell {
-                value: s,
+                value: Cow::Owned(s),
                 was_quoted: true,
             }
         } else {
@@ -439,7 +433,7 @@ fn parse_csv_records(
                 i += 1;
             }
             CsvCell {
-                value: input[start..i].to_string(),
+                value: Cow::Borrowed(&input[start..i]),
                 was_quoted: false,
             }
         };
@@ -451,11 +445,8 @@ fn parse_csv_records(
             // Trailing delimiter at end of line or EOF implies an empty final field on this row
             if i == bytes.len() || bytes[i] == b'\r' || bytes[i] == b'\n' {
                 total_cells = total_cells.saturating_add(1);
-                if total_cells > max_cells {
-                    return Err(CsvParseError::CellLimit(total_cells));
-                }
                 current_row.push(CsvCell {
-                    value: String::new(),
+                    value: Cow::Borrowed(""),
                     was_quoted: false,
                 });
                 if i < bytes.len() {
@@ -465,7 +456,8 @@ fn parse_csv_records(
                         i += 1;
                     }
                 }
-                records.push(std::mem::take(&mut current_row));
+                take(&mut current_row);
+                current_row.clear();
             }
         } else if i < bytes.len() && bytes[i] == b'\r' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
@@ -473,18 +465,19 @@ fn parse_csv_records(
             } else {
                 i += 1;
             }
-            records.push(std::mem::take(&mut current_row));
+            take(&mut current_row);
+            current_row.clear();
         } else if i < bytes.len() && bytes[i] == b'\n' {
             i += 1;
-            records.push(std::mem::take(&mut current_row));
+            take(&mut current_row);
+            current_row.clear();
         }
     }
 
     if !current_row.is_empty() {
-        records.push(current_row);
+        take(&mut current_row);
     }
-
-    Ok((records, line_ending, trailing_newline))
+    Ok(total_cells)
 }
 
 enum CsvParseError {
@@ -493,50 +486,53 @@ enum CsvParseError {
     Timeout,
 }
 
-fn serialize_csv_records(
-    records: &[Vec<CsvCell>],
-    delimiter: u8,
-    line_ending: &str,
-    trailing_newline: bool,
-    had_utf8_bom: bool,
-) -> Vec<u8> {
-    let delim_char = delimiter as char;
-    let mut out = String::new();
-    if had_utf8_bom {
-        out.push('\u{FEFF}');
-    }
-    for (r_idx, row) in records.iter().enumerate() {
-        if r_idx > 0 {
-            out.push_str(line_ending);
+fn write_csv_row(row: &[CsvCell], delimiter: char, out: &mut String) {
+    for (at, cell) in row.iter().enumerate() {
+        if at > 0 {
+            out.push(delimiter);
         }
-        for (c_idx, cell) in row.iter().enumerate() {
-            if c_idx > 0 {
-                out.push(delim_char);
-            }
-            let needs_quotes = cell.was_quoted
-                || cell.value.contains(delim_char)
-                || cell.value.contains('"')
-                || cell.value.contains('\n')
-                || cell.value.contains('\r');
-            if needs_quotes {
-                out.push('"');
-                for ch in cell.value.chars() {
-                    if ch == '"' {
-                        out.push_str("\"\"");
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                out.push('"');
-            } else {
-                out.push_str(&cell.value);
-            }
+        if cell.was_quoted || cell.value.contains([delimiter, '"', '\n', '\r']) {
+            out.push('"');
+            out.push_str(&cell.value.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(&cell.value);
         }
     }
-    if trailing_newline && !records.is_empty() {
-        out.push_str(line_ending);
+}
+
+/// The cells of a row in which a spreadsheet could find a formula, and what to write instead.
+fn harmless_cells(row: &[CsvCell], is_first: bool, delimiter: u8) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let last_risky = row.iter().rposition(|cell| is_risky(&cell.value));
+    for (at, cell) in row.iter().enumerate() {
+        let is_sylk_header =
+            is_first && at == 0 && (cell.value == "ID" || cell.value.starts_with("ID;"));
+        let risky_later = last_risky.is_some_and(|last| last > at);
+        let next = row.get(at + 1).map(|cell| cell.value.as_ref());
+        let mut fixed = cell.value.to_string();
+        if is_sylk_header || carries_on(&fixed, delimiter, next) {
+            fixed.insert(0, '\'');
+        }
+        // A quote further in can make the text before it look like a formula, so look again
+        // until nothing is found. Each round adds a quote, and a quoted formula is not found.
+        for _ in 0..=fixed.len() {
+            let mut starts = formulas_after_other_separators(&fixed, delimiter, risky_later, next);
+            if is_dangerous_csv_cell(&fixed) {
+                starts.insert(0, 0);
+            }
+            if starts.is_empty() {
+                break;
+            }
+            for start in starts.into_iter().rev() {
+                fixed.insert(start, '\'');
+            }
+        }
+        if fixed != cell.value {
+            found.push((at, fixed));
+        }
     }
-    out.into_bytes()
+    found
 }
 
 /// Pure-Rust RFC 4180 CSV Content Disarm & Reconstruction engine.
@@ -751,14 +747,36 @@ pub(crate) fn protect_csv(
         parse_delimiter
     };
 
-    let (mut records, line_ending, trailing_newline) = match parse_csv_records(
-        text,
-        parse_delimiter,
-        policy.sys.max_element_count(),
-        started,
-        policy,
-    ) {
-        Ok(parsed) => parsed,
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let action = policy.ooxml.dde_connections;
+    let mut rebuilt = String::with_capacity(text.len() + 16);
+    if had_bom {
+        rebuilt.push('\u{FEFF}');
+    }
+    let mut rows = 0usize;
+    let mut made_harmless = 0u32;
+    let mut places: Vec<String> = Vec::new();
+    let read = read_csv(text, parse_delimiter, started, policy, |row| {
+        if rows > 0 {
+            rebuilt.push_str(line_ending);
+        }
+        for (at, fixed) in harmless_cells(row, rows == 0, final_delimiter) {
+            made_harmless = made_harmless.saturating_add(1);
+            if places.len() < 5 {
+                places.push(format!("R{}C{}", rows + 1, at + 1));
+            }
+            if action != PolicyAction::Allow {
+                row[at].value = Cow::Owned(fixed);
+            }
+        }
+        write_csv_row(row, final_delimiter as char, &mut rebuilt);
+        rows += 1;
+    });
+    if rows > 0 && text.ends_with('\n') {
+        rebuilt.push_str(line_ending);
+    }
+    match read {
+        Ok(cells) => collector.object_count = cells.max(1),
         Err(CsvParseError::Malformed(reason)) => {
             collector.record_issue(
                 6005,
@@ -798,7 +816,7 @@ pub(crate) fn protect_csv(
                 "sys.limits",
                 safe_name,
                 format!(
-                    "The table has more cells than the limit of {}",
+                    "The table has a row with more cells than the limit of {}",
                     policy.sys.max_element_count()
                 ),
                 "high",
@@ -858,66 +876,17 @@ pub(crate) fn protect_csv(
         }
     };
 
-    let cell_count: usize = records.iter().map(Vec::len).sum();
-    collector.object_count = cell_count.max(1);
-
-    // Each cell's row, column, and value with its formulas made harmless.
-    let mut dangerous_cells: Vec<(usize, usize, String)> = Vec::new();
-    for (r_idx, row) in records.iter().enumerate() {
-        let last_risky = row.iter().rposition(|cell| is_risky(&cell.value));
-        for (c_idx, cell) in row.iter().enumerate() {
-            let is_sylk_header =
-                r_idx == 0 && c_idx == 0 && (cell.value == "ID" || cell.value.starts_with("ID;"));
-            let risky_later = last_risky.is_some_and(|last| last > c_idx);
-            let next = row.get(c_idx + 1).map(|cell| cell.value.as_str());
-            let mut fixed = cell.value.clone();
-            if is_sylk_header || carries_on(&fixed, final_delimiter, next) {
-                fixed.insert(0, '\'');
-            }
-            // A quote further in can make the text before it look like a formula, so look again
-            // until nothing is found. Each round adds a quote, and a quoted formula is not found.
-            for _ in 0..=fixed.len() {
-                let mut starts =
-                    formulas_after_other_separators(&fixed, final_delimiter, risky_later, next);
-                if is_dangerous_csv_cell(&fixed) {
-                    starts.insert(0, 0);
-                }
-                if starts.is_empty() {
-                    break;
-                }
-                for start in starts.into_iter().rev() {
-                    fixed.insert(start, '\'');
-                }
-            }
-            if fixed != cell.value {
-                dangerous_cells.push((r_idx, c_idx, fixed));
-            }
-        }
-    }
-
-    if !dangerous_cells.is_empty() {
-        let cnt = dangerous_cells.len() as u32;
-        let sample_locs: String = dangerous_cells
-            .iter()
-            .take(5)
-            .map(|(r, c, _)| format!("R{}C{}", r + 1, c + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let action = policy.ooxml.dde_connections;
-        if collector.apply_count(
+    if made_harmless > 0 {
+        let _ = collector.apply_count(
             action,
             6005,
             "CSV-FORMULA",
             "csv.formula_injection",
-            format!("{safe_name} ({sample_locs})"),
-            format!("Neutralized {cnt} CSV spreadsheet formula / DDE injection cell(s)"),
+            format!("{safe_name} ({})", places.join(", ")),
+            format!("Neutralized {made_harmless} CSV spreadsheet formula / DDE injection cell(s)"),
             "high",
-            cnt,
-        ) {
-            for (r_idx, c_idx, fixed) in dangerous_cells {
-                records[r_idx][c_idx].value = fixed;
-            }
-        }
+            made_harmless,
+        );
     }
 
     if collector.disallowed {
@@ -966,13 +935,7 @@ pub(crate) fn protect_csv(
         );
     }
 
-    let rebuilt = serialize_csv_records(
-        &records,
-        final_delimiter,
-        line_ending,
-        trailing_newline,
-        had_bom,
-    );
+    let rebuilt = rebuilt.into_bytes();
     let sanitized_sha256 = sha256_hex(&rebuilt);
     let report = collector.into_report(
         CdrOutcome::Sanitised,
@@ -2053,7 +2016,20 @@ Bob,100.00,-0.5e-2,@SUM(1+1),safe,\"-1+cmd|' /C whoami'!A0\"\r\n";
 
         let mut tiny_policy = CdrPolicy::preset_default();
         tiny_policy.sys.max_object_count = 3;
-        let big_csv = b"a,b,c,d\n".repeat(tiny_policy.sys.max_element_count() / 4 + 1);
+        let rows = b"a,b,c,d\n".repeat(tiny_policy.sys.max_element_count());
+        let sha = sha256_hex(&rows);
+        let name = "big.csv";
+        let (report, _) = protect_csv(
+            &rows,
+            "text/csv",
+            name,
+            name,
+            &sha,
+            &tiny_policy,
+            Instant::now(),
+        );
+        assert_eq!(report.outcome, CdrOutcome::Clean);
+        let big_csv = b"a,".repeat(tiny_policy.sys.max_element_count() + 1);
         let sha_big = sha256_hex(&big_csv);
         let (rep_lim, out_lim) = protect_csv(
             &big_csv,

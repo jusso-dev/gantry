@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Large files can be transferred.** Every file over 10 MB was held without a malware scan, and a phone makes one of 100 MB in a minute. Files are now scanned whatever their size, and a video of 100 MB is released after about 5 seconds. `GANTRY_MAX_FILE_MIB` lets Gantry take files of up to 2 GB instead of 100 MB, wherever they come from. Connectors stopped at 50 MB, and now follow it. Console and shares say when a file is too large before it is sent.
+- **Tables with millions of rows can be transferred.** CSV files with over 2 million cells, or over 32 MB, were always held. They are now cleaned row by row, and all of their text is checked for markings and with YARA rules.
 - **Mails that Outlook saved (`.msg`) and files of old Office versions can be read** by whoever reviews a transfer: who wrote what to whom, the text as Outlook shows it, attachments, and mails in mails; the pages, notes, and comments of a `.doc`; the cells of an `.xls`; and the slides and notes of a `.ppt`. Text that is marked as hidden, white, or tiny is listed. Assistants get the text of `.msg` files too.
 - **Video, sound, and the pictures of phones are cleaned.** Until now a transfer held every MP4, MOV, M4A, 3GP, MP3, WAV, HEIC, and AVIF file, because Gantry could not clean it. They are now written again with nothing but their pictures and sound, at the same quality. The place, the time, the device, names, subtitles, messages between the pictures, and data that no player shows do not get through, and Gantry says if a part that somebody cut away is still in the file. See [Video, sound, and pictures of phones](docs/RECORDINGS.md).
 - **Files from USB drives.** Under **Drives**, the console reads a drive, checks and cleans every file as a transfer, and copies the released ones to another drive. It needs nothing but Chrome or Edge. Files that a reviewer releases later can be copied then, and a check that was interrupted can go on. The drive gets a signed list, so another computer can tell whether anything was changed: with `gantry --check-drive`, or with `openssl` and `sha256sum`. Gantry keeps who brought which drive, when, and why. See [Files from USB drives](docs/DRIVES.md).
@@ -144,6 +145,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- A file of random data, or an encrypted one, could take 20 seconds and 4 GB of memory in the marking check. It now takes 2 seconds and 0.4 GB.
 - **Mails that Outlook saved only as formatted text are checked.** Gantry could not read their text, so transfers with them were always held.
 - **MP3 files without a tag, and QuickTime files of old cameras, are recognised.**
 - **Hunt shows the folders of files in archives**, not `notes_list.txt` for `notes/list.txt`.

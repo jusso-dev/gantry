@@ -34,7 +34,7 @@ If an index points outside the recording, or two parts are in the same place, th
 
 ## Large recordings
 
-A video of a minute can have 100 MB, which is the most that Gantry takes unless [`--max-file-mib`](reference/CONFIGURATION.md) allows more, up to 2 GB. Transfers check them in full: the marking check and the YARA rules read the start of a large recording and everything in it that is not a picture or a sound. The virus scanners that you connected get the whole file, and have their own limits.
+A video of a minute can have 100 MB, which is the most that Gantry takes unless [`--max-file-mib`](reference/CONFIGURATION.md) allows more, up to 2 GB. The YARA rules look at all of it, and the marking check at everything that is not a picture or a sound. The virus scanners that you connected get the whole file, and have their own limits.
 
 ## Settings
 

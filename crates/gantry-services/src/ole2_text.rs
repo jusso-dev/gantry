@@ -204,6 +204,30 @@ pub fn wide_runs(bytes: &[u8]) -> String {
     out
 }
 
+/// [`wide_runs`] of data that is mostly not text, where almost any two bytes look like a letter.
+/// It takes at least four letters of one alphabet in a row, or eight Chinese, Japanese, or Korean.
+pub fn wide_runs_in_noise(bytes: &[u8]) -> String {
+    let script = |unit: &[u8; 2]| match u16::from_le_bytes(*unit) {
+        0x09 | 0x0A | 0x0D | 0x20..0x7F | 0xA0..0x600 | 0x2000..0x2070 => Some((0, 4)),
+        unit @ 0x600..0x2000 => Some((unit >> 8, 4)),
+        0x3000..0xA000 => Some((0x30, 8)),
+        0xAC00..0xD7A4 => Some((0xAC, 8)),
+        _ => None,
+    };
+    let mut out = String::new();
+    for offset in 0..2 {
+        let (units, _) = bytes.get(offset..).unwrap_or_default().as_chunks::<2>();
+        for run in units.chunk_by(|a, b| script(a) == script(b)) {
+            if script(&run[0]).is_some_and(|(_, least)| run.len() >= least) {
+                let run = run.iter().map(|unit| u16::from_le_bytes(*unit));
+                out.extend(char::decode_utf16(run).flatten());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 fn collect_runs(chars: impl Iterator<Item = Option<char>>, out: &mut String) {
     let mut run = String::new();
     let mut length = 0;

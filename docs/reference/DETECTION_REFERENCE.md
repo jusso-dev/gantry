@@ -397,7 +397,7 @@ Source: `crates/gantry-services/src/frankenstrings.rs`. Scans the first 8 MiB fo
 Source: `crates/gantry-services/src/yara_scanner.rs`. See section 7.
 
 - `YARA-1`: one section per matching rule. Score is the rule's `meta.score`: an integer clamped to 0..2000, a string that parses as an integer (also clamped), or 500 if missing or unparseable (`meta_score`, line 2496). ATT&CK IDs come from `meta.mitre_attack` (or `attack_id`, `mitre_attck`), separated by commas, spaces or semicolons. The section's classification is the signature's classification.
-- `YARA-2`: emitted (score 0) when the scan hit a safety limit: input over 32 MiB (only the first 32 MiB is scanned), too much time, or more matches than are kept. It is also emitted when a deployed rule or pattern cannot be used. In each case the scan counts as incomplete, and the file is not released on the strength of it.
+- `YARA-2`: emitted (score 0) when the scan hit a safety limit: more than 20 seconds, or more matches than are kept. It is also emitted when a deployed rule or pattern cannot be used. In each case the scan counts as incomplete, and the file is not released on the strength of it.
 
 ### 6.8 ScriptDocAnalyzer (`SCR-*`)
 
