@@ -4,7 +4,7 @@
 
 use super::boxes::{be16, be32, be64, name, needed, one, parts, put, table, Kind, Part};
 use super::units::Units;
-use super::{Found, Rules};
+use super::{fragments, Found, Rules};
 
 /// More than this is not a recording that fits into the largest file that Gantry takes.
 const MOST_SAMPLES: usize = 20_000_000;
@@ -148,11 +148,12 @@ pub(super) fn clean(
     is_late: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<u8>>, String> {
     let top = parts(file, 0, true)?;
-    let moov = parts_of(needed(&top, b"moov")?)?;
+    let mut moov = parts_of(needed(&top, b"moov")?)?;
     let has = |all: &[Part], kind: &Kind| all.iter().any(|part| part.kind == *kind);
-    if has(&top, b"moof") || has(&moov, b"mvex") {
-        found.cannot = Some("The recording is stored in fragments".to_string());
-        return Ok(None);
+    let joined;
+    if has(&moov, b"mvex") {
+        joined = fragments::join(&top, &moov)?;
+        moov = parts(&joined, 0, false)?;
     }
     if has(&moov, b"cmov") {
         found.cannot = Some("The index of the recording is compressed".to_string());
@@ -178,9 +179,11 @@ pub(super) fn clean(
         let handler: Kind = handler
             .and_then(|h| h.try_into().ok())
             .ok_or("A track has no kind")?;
-        if !matches!(&handler, b"vide" | b"soun") && !rules.keeps_tracks {
+        if !matches!(&handler, b"vide" | b"soun") {
             found.tracks.push(what_track(handler));
-            continue;
+            if !rules.keeps_tracks {
+                continue;
+            }
         }
         let minf = parts_of(needed(&mdia, b"minf")?)?;
         if let Some(place) = outside(&minf)? {

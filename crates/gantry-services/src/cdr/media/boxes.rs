@@ -10,7 +10,8 @@ pub(super) type Kind = [u8; 4];
 pub(super) struct Part<'a> {
     pub kind: Kind,
     pub body: &'a [u8],
-    /// Where the body starts in the file.
+    /// Where the box starts in the file, and where its body does.
+    pub from: usize,
     pub at: usize,
 }
 
@@ -43,6 +44,7 @@ pub(super) fn parts(data: &[u8], at: usize, is_file: bool) -> Result<Vec<Part<'_
         found.push(Part {
             kind,
             body: &left[head..size],
+            from: at + from,
             at: at + from + head,
         });
         if found.len() > MOST {

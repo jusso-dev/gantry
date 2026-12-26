@@ -565,7 +565,8 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
 }
 
 /// Fonts, sound, video, and pictures of the less common kinds.
-fn identify_media(data: &[u8]) -> Option<TypeMatch> {
+/// Recognise video, sound, fonts, and pictures.
+pub fn identify_media(data: &[u8]) -> Option<TypeMatch> {
     // Text can start with the same letters.
     if crate::is_likely_text(data) {
         return None;
@@ -663,6 +664,14 @@ fn identify_media(data: &[u8]) -> Option<TypeMatch> {
             b"M4A " | b"M4B " => TypeMatch::new("audio/mp4", "audio/mp4", "MPEG-4 audio"),
             _ => TypeMatch::new("video/mp4", "video/mp4", "MPEG-4 video"),
         });
+    }
+    // QuickTime files of old cameras have no name for themselves.
+    if at(4, b"moov") || at(4, b"mdat") || at(4, b"wide") && at(12, b"mdat") {
+        let found = TypeMatch::new("video/quicktime", "video/quicktime", "QuickTime video");
+        return Some(found);
+    }
+    if crate::mp3::starts_with_frames(data) {
+        return Some(TypeMatch::new("audio/mpeg", "audio/mpeg", "MP3 audio"));
     }
     (at(0, b"\x01\0\0\0") && at(40, b" EMF"))
         .then(|| TypeMatch::new("image/emf", "image/emf", "Windows enhanced metafile"))

@@ -1,61 +1,9 @@
 //! Writes MP3 and WAV files again with nothing but the sound.
 
+use gantry_identify::mp3_frame;
+
 use super::boxes::{be16, be32};
 use super::Found;
-
-/// What a frame of an MP3 file says about itself.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Frame {
-    /// Version, layer, and sampling rate, which stay the same in a file.
-    kind: (u8, u8, u8),
-    size: usize,
-}
-
-fn frame(data: &[u8]) -> Option<Frame> {
-    const RATES: [[u32; 15]; 5] = [
-        [
-            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
-        ],
-        [
-            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
-        ],
-        [
-            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
-        ],
-        [
-            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
-        ],
-        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-    ];
-    let head = be32(data, 0)?;
-    let field = |from: u32, bits: u32| (head >> from & ((1 << bits) - 1)) as u8;
-    let (version, layer) = (field(19, 2), field(17, 2));
-    let (rate, sampling, padding) = (field(12, 4), field(10, 2), usize::from(field(9, 1)));
-    if head >> 21 != 0x7FF || version == 1 || layer == 0 || matches!(rate, 0 | 15) || sampling == 3
-    {
-        return None;
-    }
-    let is_first = version == 3;
-    let rates = match (is_first, layer) {
-        (true, 3) => 0,
-        (true, 2) => 1,
-        (true, _) => 2,
-        (false, 3) => 3,
-        (false, _) => 4,
-    };
-    let bits = RATES[rates][usize::from(rate)] * 1000;
-    let hertz =
-        [44_100, 48_000, 32_000][usize::from(sampling)] >> [2, 0, 1, 0][usize::from(version)];
-    let size = match (layer, is_first) {
-        (3, _) => ((12 * bits / hertz) as usize + padding) * 4,
-        (1, false) => (72 * bits / hertz) as usize + padding,
-        _ => (144 * bits / hertz) as usize + padding,
-    };
-    Some(Frame {
-        kind: (version, layer, sampling),
-        size,
-    })
-}
 
 /// The length of a tag at the start of `data`, if there is one.
 fn tag(data: &[u8]) -> Option<usize> {
@@ -87,7 +35,7 @@ pub(super) fn clean_mp3(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>
     let is_sound = |at: usize, kind: Option<(u8, u8, u8)>| {
         let (mut at, mut kind) = (at, kind);
         for n in 0..SURE {
-            match frame(&file[at.min(file.len())..]) {
+            match mp3_frame(&file[at.min(file.len())..]) {
                 Some(next) if kind.is_none_or(|k| k == next.kind) => {
                     kind = Some(next.kind);
                     at += next.size;
@@ -105,7 +53,7 @@ pub(super) fn clean_mp3(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>
             at += size;
             continue;
         }
-        let next = frame(left).filter(|next| kind.is_none_or(|kind| kind == next.kind));
+        let next = mp3_frame(left).filter(|next| kind.is_none_or(|kind| kind == next.kind));
         match next {
             // The last frame of a recording that was cut off is not whole.
             Some(next) if next.size > left.len() => {
@@ -139,6 +87,13 @@ pub(super) fn clean_wav(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>
     let le32 = |data: &[u8], at: usize| be32(data, at).map(u32::swap_bytes);
     let mut chunks: Vec<(&[u8], &[u8])> = Vec::new();
     let mut at = 12;
+    // What follows the end that the file gives is not part of it.
+    let said = le32(file, 4).unwrap_or_default() as usize;
+    let whole = file;
+    let file = match said {
+        36.. if said + 8 <= file.len() => &file[..said + 8],
+        _ => file,
+    };
     while at + 8 <= file.len() {
         let (kind, size) = (
             &file[at..at + 4],
@@ -202,28 +157,6 @@ pub(super) fn clean_wav(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>
             _ => found.unused += body.len(),
         }
     }
-    found.unused += file.len().saturating_sub(at);
+    found.unused += whole.len().saturating_sub(at);
     Ok(Some(out))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frames_have_the_length_that_their_header_gives() {
-        let size = |head: [u8; 4]| frame(&head).map(|frame| frame.size);
-        // MPEG 1 layer 3 with 128 kbit/s at 44.1 kHz, without and with padding.
-        assert_eq!(size([0xFF, 0xFB, 0x90, 0x00]), Some(417));
-        assert_eq!(size([0xFF, 0xFB, 0x92, 0x00]), Some(418));
-        // MPEG 2 layer 3 with 64 kbit/s at 22.05 kHz.
-        assert_eq!(size([0xFF, 0xF3, 0x80, 0x00]), Some(208));
-        for wrong in [
-            [0xFF, 0xFB, 0xF0, 0],
-            [0xFF, 0xFB, 0x9C, 0],
-            [0x49, 0x44, 0x33, 3],
-        ] {
-            assert_eq!(size(wrong), None);
-        }
-    }
 }

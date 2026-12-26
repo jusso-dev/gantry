@@ -2,6 +2,7 @@
 //! and the sound, as they are, so their quality stays the same.
 
 mod boxes;
+mod fragments;
 mod heif;
 mod mp4;
 mod sound;
@@ -114,7 +115,7 @@ pub(crate) enum Media {
 }
 
 pub(crate) fn kind_of(bytes: &[u8]) -> Option<Media> {
-    let found = gantry_identify::identify_bytes(bytes).file_type;
+    let found = gantry_identify::identify_media(bytes)?.file_type;
     match found.as_str() {
         "video/mp4" | "video/quicktime" | "audio/mp4" => Some(Media::Film),
         "image/heif" | "image/avif" => Some(Media::Picture),
@@ -161,7 +162,7 @@ pub(crate) fn protect_media(
     let is_late = || is_timed_out(started, policy);
     let cleaned = match media {
         Media::Film => mp4::clean(bytes, rules, &mut found, &is_late),
-        Media::Picture => heif::clean(bytes, &mut found),
+        Media::Picture => heif::clean(bytes, rules, &mut found),
         Media::Mp3 => sound::clean_mp3(bytes, &mut found),
         Media::Wav => sound::clean_wav(bytes, &mut found),
     };

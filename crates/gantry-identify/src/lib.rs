@@ -1,6 +1,7 @@
 pub mod digests;
 pub mod magic;
 mod models;
+mod mp3;
 pub mod pickle;
 pub mod ssdeep;
 pub mod text;
@@ -13,11 +14,13 @@ use thiserror::Error;
 pub use digests::{
     compute_digests, compute_entropy, compute_entropy_profile, dotdump_preview, FileDigests,
 };
+pub use magic::identify_media;
 pub use magic::{
     identify_binary, identify_closed_container, open_zip_validated, validate_zip_bytes, TypeMatch,
     MAX_ZIP64_EXTENSIBLE_DATA_SIZE, MAX_ZIP_CENTRAL_DIRECTORY_SIZE,
 };
 pub use models::{identify_model, identify_model_archive};
+pub use mp3::{mp3_frame, Mp3Frame};
 pub use ssdeep::compute_ssdeep;
 pub use text::{identify_text, is_likely_text};
 

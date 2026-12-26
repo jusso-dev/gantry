@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::boxes::{be16, be32, name, needed, one, parts, put, Kind, Part};
 use super::mp4::brands;
 use super::units::Units;
-use super::Found;
+use super::{Found, Rules};
 
 /// A picture of 200 megapixels has about 800 tiles.
 const MOST_ITEMS: usize = 10_000;
 const MOST_PARTS: usize = 100_000;
+const XMP: &[u8] = b"application/rdf+xml\0";
 
 const BRANDS: [&[u8; 4]; 10] = [
     b"heic", b"heix", b"heim", b"heis", b"mif1", b"mif2", b"miaf", b"avif", b"MA1A", b"MA1B",
@@ -26,6 +27,9 @@ struct Item {
     /// Numbers of its properties, from one, and whether a program has to know each.
     properties: Vec<(usize, bool)>,
     made_of: Vec<u32>,
+    /// The pictures that it has notes on, and whether those are in a form that is known.
+    notes_on: Vec<u32>,
+    is_xmp: bool,
 }
 
 /// Numbers one after another.
@@ -42,7 +46,11 @@ impl Reader<'_> {
     }
 }
 
-pub(super) fn clean(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn clean(
+    file: &[u8],
+    rules: Rules,
+    found: &mut Found,
+) -> Result<Option<Vec<u8>>, String> {
     let top = parts(file, 0, true)?;
     let meta = needed(&top, b"meta")?;
     let meta = parts(meta.body.get(4..).unwrap_or_default(), meta.at + 4, false)?;
@@ -88,6 +96,14 @@ pub(super) fn clean(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>>, S
         if kept.insert(id) {
             waiting.extend(&item.made_of);
         }
+    }
+    if rules.keeps_notes {
+        let is_on_kept = |item: &Item| item.notes_on.iter().any(|id| kept.contains(id));
+        let notes = items.iter().filter(|(_, item)| {
+            (item.kind == *b"Exif" || item.kind == *b"mime" && item.is_xmp) && is_on_kept(item)
+        });
+        let notes: Vec<u32> = notes.map(|(id, _)| *id).collect();
+        kept.extend(notes);
     }
     let (mut notes, mut others) = (0, 0);
     for (_, item) in items.iter().filter(|(id, _)| !kept.contains(id)) {
@@ -244,15 +260,14 @@ fn kinds(iinf: Part, found: &mut Found) -> Result<BTreeMap<u32, Item>, String> {
             found.cannot = Some("The picture is encrypted".to_string());
         }
         let kind = (reader.number(4)? as u32).to_be_bytes();
-        let is_new = items
-            .insert(
-                id,
-                Item {
-                    kind,
-                    ..Item::default()
-                },
-            )
-            .is_none();
+        // An empty name, and what kind of text it is.
+        let is_xmp = reader.0.windows(XMP.len()).any(|part| part == XMP);
+        let item = Item {
+            kind,
+            is_xmp,
+            ..Item::default()
+        };
+        let is_new = items.insert(id, item).is_none();
         if !is_new {
             return Err("Two pictures have the same number".to_string());
         }
@@ -313,19 +328,29 @@ fn places(iloc: &[u8], items: &mut BTreeMap<u32, Item>) -> Result<(), String> {
     Ok(())
 }
 
-/// Which items are made of which others.
+/// Which items are made of which others, and which have notes on which.
 fn references(iref: Part, items: &mut BTreeMap<u32, Item>) -> Result<(), String> {
     let size = if iref.body.first() == Some(&0) { 2 } else { 4 };
     let entries = parts(iref.body.get(4..).unwrap_or_default(), iref.at + 4, false)?;
-    for entry in entries.iter().filter(|entry| entry.kind == *b"dimg") {
+    for entry in &entries {
+        if !matches!(&entry.kind, b"dimg" | b"cdsc") {
+            continue;
+        }
         let mut reader = Reader(entry.body);
         let from = reader.number(size)? as u32;
-        let mut made_of = Vec::new();
+        let mut others = Vec::new();
         for _ in 0..reader.number(2)? {
-            made_of.push(reader.number(size)? as u32);
+            others.push(reader.number(size)? as u32);
         }
-        if let Some(item) = items.get_mut(&from) {
-            item.made_of = made_of;
+        let Some(item) = items.get_mut(&from) else {
+            continue;
+        };
+        if entry.kind == *b"cdsc" {
+            item.notes_on = others;
+        } else if item.made_of.is_empty() {
+            item.made_of = others;
+        } else {
+            return Err("A picture is made of two sets of tiles".to_string());
         }
     }
     Ok(())
@@ -414,6 +439,9 @@ fn new_kinds(kept: &BTreeSet<u32>, items: &BTreeMap<u32, Item>) -> Vec<u8> {
         entry.extend([0, 0]);
         entry.extend(items[id].kind);
         entry.push(0);
+        if items[id].kind == *b"mime" {
+            entry.extend(XMP);
+        }
         put(&mut out, b"infe", &entry);
     }
     out
@@ -421,11 +449,19 @@ fn new_kinds(kept: &BTreeSet<u32>, items: &BTreeMap<u32, Item>) -> Vec<u8> {
 
 fn new_references(kept: &BTreeSet<u32>, items: &BTreeMap<u32, Item>) -> Vec<u8> {
     let mut out = vec![1, 0, 0, 0];
-    for id in kept.iter().filter(|id| !items[id].made_of.is_empty()) {
-        let mut entry = id.to_be_bytes().to_vec();
-        entry.extend((items[id].made_of.len() as u16).to_be_bytes());
-        entry.extend(items[id].made_of.iter().flat_map(|part| part.to_be_bytes()));
-        put(&mut out, b"dimg", &entry);
+    for id in kept {
+        for (kind, others) in [
+            (b"dimg", &items[id].made_of),
+            (b"cdsc", &items[id].notes_on),
+        ] {
+            let others: Vec<&u32> = others.iter().filter(|id| kept.contains(id)).collect();
+            if !others.is_empty() {
+                let mut entry = id.to_be_bytes().to_vec();
+                entry.extend((others.len() as u16).to_be_bytes());
+                entry.extend(others.iter().flat_map(|part| part.to_be_bytes()));
+                put(&mut out, kind, &entry);
+            }
+        }
     }
     out
 }
