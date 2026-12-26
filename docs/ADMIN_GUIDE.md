@@ -299,7 +299,7 @@ Every rule across all format groups accepts one of three dispositions:
 - `max_stream_bytes` (**Largest part of a file**): Default `50 MiB`.
 - `max_object_count` (**Most objects in a file**): Default `100,000`.
 - `max_expansion_ratio` (**Largest growth when unpacked**): Default `100`. What unpacks to more than this many times its size is refused, once it is over 16 MB: plain pictures and tables that repeat themselves reach high ratios in ordinary files.
-- `timeout_secs` (**Most seconds for a file**): Default `30` seconds (also drives `RLIMIT_CPU = timeout_secs + 5` in `--cdr-sandbox` mode).
+- `timeout_secs` (**Most seconds for a file**): Default `30` seconds, and one more for each MB of the file while nobody chose another time (also drives `RLIMIT_CPU = timeout_secs + 5` in `--cdr-sandbox` mode).
 
 ### 4. Using the codes in the reports (`1001..9006`)
 

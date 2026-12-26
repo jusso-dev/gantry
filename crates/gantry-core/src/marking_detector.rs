@@ -31,8 +31,9 @@ use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text,
     message_in_invisible_characters, pdf_shown_text, picture_text, preceded_document, qr_codes,
-    read_ole2, rtf_objects, unpack_compressed, wide_runs, wide_runs_in_noise, with_plain_letters,
-    without_invisible_characters, MimePartKind, Packed, Preceded,
+    read_ole2, rtf_objects, streams_without_text, strings_of_instructions, unpack_compressed,
+    wide_runs, wide_runs_in_noise, with_plain_letters, without_invisible_characters, MimePartKind,
+    Packed, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -46,6 +47,8 @@ const MAX_EXTRACTED_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// Page drawing instructions, which are mostly not text.
 const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
+/// The text in them.
+const MAX_PDF_TEXT_BYTES: usize = 128 * 1024 * 1024;
 /// Most bytes unpacked from one file, however its archives are nested.
 const MAX_UNPACKED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 512;
@@ -1186,6 +1189,31 @@ fn without_noise(text: String) -> (String, bool) {
     (kept, true)
 }
 
+/// The same for a file of any size, of which only a small part is in memory as text at a time.
+fn text_among_noise(bytes: &[u8]) -> String {
+    const PIECE: usize = 4 << 20;
+    // Longer than a marking, so that one is whole in one of the pieces.
+    const SHARED: usize = 4 << 10;
+    let mut text = String::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = bytes.len().min(start + PIECE + SHARED);
+        let piece = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+        text.push_str(&without_noise(piece).0);
+        text.push('\n');
+        start += PIECE;
+    }
+    text
+}
+
+/// Whether XMP properties or the names of a label are in the bytes.
+fn has_properties(bytes: &[u8]) -> bool {
+    static MARKS: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    MARKS
+        .get_or_init(|| regex::bytes::Regex::new("xmpmeta|MSIP_Label_|rdf:RDF").unwrap())
+        .is_match(bytes)
+}
+
 fn decode_text_utf8_or_utf16(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
@@ -1497,13 +1525,17 @@ fn extract_pdf_segments(
         let mut xmp_text = String::new();
         let mut page_text = String::new();
         let mut unread_pages = false;
-        for (&_obj_id, obj) in &doc.objects {
+        let without_text = streams_without_text(&doc);
+        for (id, obj) in &doc.objects {
             if let lopdf::Object::Stream(ref stream) = obj {
-                let Ok(decoded) = stream
-                    .decompressed_content()
-                    .or_else(|_| Ok::<_, ()>(stream.content.clone()))
-                else {
+                let is_picture = without_text.contains(id);
+                // A picture can bring a label along, next to its pixels.
+                if is_picture && !has_properties(&stream.content) {
                     continue;
+                }
+                let decoded = match stream.decompressed_content() {
+                    Ok(decoded) if !is_picture => decoded,
+                    _ => stream.content.clone(),
                 };
                 let text = String::from_utf8_lossy(&decoded);
                 if text.contains("xmpmeta")
@@ -1517,10 +1549,10 @@ fn extract_pdf_segments(
                             text: text.into_owned(),
                         });
                     }
-                } else if page_text.len() >= MAX_EXTRACTED_TEXT_BYTES {
+                } else if page_text.len() >= MAX_PDF_TEXT_BYTES {
                     unread_pages = true;
                 } else {
-                    let extracted = extract_pdf_text_operators(&text);
+                    let extracted = strings_of_instructions(&decoded);
                     if !extracted.is_empty() {
                         page_text.push_str(&extracted);
                         page_text.push('\n');
@@ -1553,14 +1585,13 @@ fn extract_pdf_segments(
             push_picture_text("pdf:picture", pictures, segments, warnings);
         }
         // Anything left in a damaged object, which other readers may be able to repair.
-        let raw = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
         segments.push(ExtractedSegment {
             source: "pdf:raw".to_string(),
-            text: without_noise(String::from_utf8_lossy(raw).into_owned()).0,
+            text: text_among_noise(bytes),
         });
         if unread_pages {
             warnings.push(format!(
-                "PDF text exceeds what can be inspected ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
+                "PDF text exceeds what can be inspected ({MAX_PDF_TEXT_BYTES} bytes); held for review"
             ));
         }
         if !xmp_text.trim().is_empty() {
@@ -1588,91 +1619,6 @@ fn pdf_object_to_string(obj: &lopdf::Object) -> String {
         lopdf::Object::Name(b) => String::from_utf8_lossy(b).into_owned(),
         _ => String::new(),
     }
-}
-
-/// Extract both PDF literal strings `(...)`, TJ kerning arrays `[(PRO)-20(TECTED)]`,
-/// and PDF hex strings `<50524F544543544544>` cleanly without breaking split runs.
-fn extract_pdf_text_operators(stream_text: &str) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = stream_text.chars().collect();
-    let mut i = 0usize;
-    let mut in_array = false;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '[' {
-            in_array = true;
-            i += 1;
-        } else if ch == ']' {
-            if in_array {
-                out.push('\n');
-            }
-            in_array = false;
-            i += 1;
-        } else if ch == '(' {
-            // Parse balanced literal string
-            i += 1;
-            let mut depth = 1usize;
-            let mut escaped = false;
-            let mut cur = String::new();
-            while i < chars.len() && depth > 0 {
-                let c = chars[i];
-                if escaped {
-                    cur.push(c);
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '(' {
-                    depth += 1;
-                    cur.push(c);
-                } else if c == ')' {
-                    depth -= 1;
-                    if depth > 0 {
-                        cur.push(c);
-                    }
-                } else {
-                    cur.push(c);
-                }
-                i += 1;
-            }
-            if !cur.is_empty() {
-                out.push_str(&cur);
-                if !in_array {
-                    out.push('\n');
-                }
-            }
-        } else if ch == '<' && i + 1 < chars.len() && chars[i + 1] != '<' {
-            // Parse PDF hex string `<50524F...>`
-            i += 1;
-            let mut hex_str = String::new();
-            while i < chars.len() && chars[i] != '>' {
-                if chars[i].is_ascii_hexdigit() {
-                    hex_str.push(chars[i]);
-                }
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == '>' {
-                i += 1;
-            }
-            if hex_str.len() >= 2 && hex_str.len().is_multiple_of(2) {
-                if let Ok(raw_bytes) = hex::decode(&hex_str) {
-                    let decoded = decode_text_utf8_or_utf16(&raw_bytes);
-                    let printable: String = decoded
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == ' ')
-                        .collect();
-                    if !printable.trim().is_empty() {
-                        out.push_str(&printable);
-                        if !in_array {
-                            out.push('\n');
-                        }
-                    }
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]

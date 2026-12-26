@@ -329,3 +329,19 @@ async fn a_file_can_be_rejected_without_looking() {
     assert_eq!((status, &item["status"]), (200, &json!("rejected")));
     assert_eq!(item["approvals"][0]["looked_at"], Value::Null);
 }
+
+#[tokio::test]
+async fn a_marking_in_a_file_does_not_replace_the_approval() {
+    let (server, admin) = ready().await;
+    // It says that it is already as high as the system that it goes to.
+    let id = transfer(
+        &server,
+        &admin,
+        "marked.txt",
+        b"TLP:AMBER\nMinutes of today",
+    )
+    .await;
+    let path = format!("quarantine/{id}");
+    let (_, transfer) = call(&server, &admin, "get", &path, &Value::Null).await;
+    assert_eq!(transfer["direction"], "low_to_high", "{transfer}");
+}

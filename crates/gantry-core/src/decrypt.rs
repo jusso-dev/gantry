@@ -12,8 +12,12 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 const MAX_PASSWORDS_TRIED: usize = 32;
-const MAX_DECRYPTED_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 512;
+
+/// The most that the files of a locked archive may have together.
+fn most_unpacked() -> usize {
+    (64 << 20).max(2 * gantry_services::cdr::largest_file())
+}
 
 /// Outcome of the pre-inspection decryption stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,16 +194,13 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
             if entry.is_dir() {
                 continue;
             }
-            let remaining = MAX_DECRYPTED_TOTAL_BYTES.saturating_sub(total_bytes);
+            let remaining = most_unpacked().saturating_sub(total_bytes);
             let mut buf = Vec::new();
             let read_n = (&mut entry)
                 .take((remaining + 1) as u64)
                 .read_to_end(&mut buf)?;
             if read_n > remaining {
-                anyhow::bail!(
-                    "its contents are larger than {} MB",
-                    MAX_DECRYPTED_TOTAL_BYTES / (1024 * 1024)
-                );
+                anyhow::bail!("its contents are larger than {} MB", most_unpacked() >> 20);
             }
             total_bytes += read_n;
             writer.start_file(&name, opts)?;
@@ -213,13 +214,6 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
 }
 
 fn try_decrypt_pdf(bytes: &[u8], candidates: &[(String, &'static str)]) -> DecryptOutcome {
-    if bytes.len() > MAX_DECRYPTED_TOTAL_BYTES {
-        return DecryptOutcome::FailedClosed {
-            format: "pdf".to_string(),
-            reason: "PDF exceeds controlled decryption memory budget".to_string(),
-            remediation: "Reduce PDF file size or submit an unencrypted copy.".to_string(),
-        };
-    }
     match open_pdf(bytes) {
         OpenedPdf::Encrypted => {}
         // Rebuilding refuses one that is damaged.
@@ -297,7 +291,7 @@ mod tests {
         for (files, expected) in [
             (vec![("../a.txt", "one", 9)], "unsafe path"),
             (vec![("a", "one", 9), ("b", "two", 9)], "file 2 of 2"),
-            (vec![("a", "one", MAX_DECRYPTED_TOTAL_BYTES + 1)], "64 MB"),
+            (vec![("a", "one", most_unpacked() + 1)], "200 MB"),
             (vec![("a", "two", 9)], "candidate password"),
         ] {
             match open(&zip(&files)) {

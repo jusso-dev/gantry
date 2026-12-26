@@ -30,7 +30,7 @@ The first line says how many files match, and of how many. If something was not 
 
 | It says | Meaning |
 | --- | --- |
-| **2 files could only be searched in part, because of the size, a password, or the time it takes.** | They may match. Only the first 32 MiB of a file are searched, and archives with a password stay closed. |
+| **2 files could only be searched in part, because of the size, a password, or the time it takes.** | They may match. Archives with a password stay closed, and a very large file can take too long. |
 | **1 file could not be searched, because of the size or damage.** | It has more than 128 MiB, or cannot be read |
 | **5 files could not be searched, because Gantry does not have the contents any more.** | They were deleted after the time for which submissions are kept |
 | **There are more files. Only the latest were searched.** | There are more than 200,000. Choose a shorter time. |

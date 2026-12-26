@@ -3,6 +3,7 @@
 //! People scan them with a phone that nothing protects, and cannot see where a code leads before
 //! they do. A code can also carry text out of a network in what looks like a decoration.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use image::imageops::{self, FilterType};
@@ -112,33 +113,27 @@ pub fn in_picture(picture: &GrayImage) -> QrCodes {
     if (width.min(height) as usize) < MIN_MODULES {
         return found;
     }
+    let small = resized(picture, longest.min(SMALL_SIDE));
+    // Blur and noise disappear at half the size.
+    let half = (longest > 400).then(|| resized(&small, longest.min(SMALL_SIDE) / 2).into_owned());
+    let large = match longest {
+        ..ENLARGE_BELOW => Some(resized(picture, longest * 2)),
+        ENLARGE_BELOW..=SMALL_SIDE => None,
+        _ => Some(resized(picture, longest.min(MAX_SIDE))),
+    };
+    let mut inverted = small.clone().into_owned();
+    imageops::invert(&mut inverted);
     let sizes = [
-        Some(longest.min(SMALL_SIDE)),
-        (longest > SMALL_SIDE).then_some(longest.min(MAX_SIDE)),
-        (longest < ENLARGE_BELOW).then_some(longest * 2),
-        // Blur and noise disappear at half the size.
-        (longest > 400).then_some(longest.min(SMALL_SIDE) / 2),
+        Some(small),
+        Some(Cow::Owned(inverted)),
+        large,
+        half.map(Cow::Owned),
     ];
     let mut is_complete = true;
-    for (i, side) in sizes.into_iter().flatten().enumerate() {
+    for sized in sizes.into_iter().flatten() {
+        let side = sized.width().max(sized.height());
         let scale = f64::from(side) / f64::from(longest);
-        let scaled = |side: u32| ((f64::from(side) * scale) as u32).max(1);
-        let mut picture = if side == longest {
-            std::borrow::Cow::Borrowed(picture)
-        } else {
-            let size = (scaled(width), scaled(height));
-            std::borrow::Cow::Owned(imageops::resize(
-                picture,
-                size.0,
-                size.1,
-                FilterType::Triangle,
-            ))
-        };
-        is_complete &= look(&picture, scale, &mut found);
-        if i == 0 {
-            imageops::invert(picture.to_mut());
-            is_complete &= look(&picture, scale, &mut found);
-        }
+        is_complete &= look(&sized, scale, &mut found);
         if found.texts.len() >= MAX_CODES {
             break;
         }
@@ -151,6 +146,24 @@ pub fn in_picture(picture: &GrayImage) -> QrCodes {
         }
     }
     found
+}
+
+/// The picture with another longest side.
+fn resized(picture: &GrayImage, side: u32) -> Cow<'_, GrayImage> {
+    let (width, height) = picture.dimensions();
+    let longest = width.max(height);
+    if side == longest {
+        return Cow::Borrowed(picture);
+    }
+    let scale = f64::from(side) / f64::from(longest);
+    let scaled = |side: u32| ((f64::from(side) * scale) as u32).max(1);
+    let (width, height) = (scaled(width), scaled(height));
+    // Averages are as good for this when a picture shrinks, and take a fraction of the time.
+    Cow::Owned(if side < longest {
+        imageops::thumbnail(picture, width, height)
+    } else {
+        imageops::resize(picture, width, height, FilterType::Triangle)
+    })
 }
 
 /// Add the codes in a picture. Returns whether all of it was looked at.

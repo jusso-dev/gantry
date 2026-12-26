@@ -14,3 +14,5 @@ What is different here, marked with "Changed for Gantry" in the source:
 - The search for the fourth mark stays in the picture.
 
 If rqrr gets a limit of its own, go back to the published crate.
+
+Preparing a picture takes half the time, because it no longer divides for each pixel. The numbers are the same.

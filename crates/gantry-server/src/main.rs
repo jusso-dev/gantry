@@ -427,6 +427,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         info!(folder, "reading the text in pictures and scanned pages");
     }
 
+    gantry_services::picture_text::use_threads();
     gantry_services::cdr::set_largest_file((cfg.max_file_mib as usize) << 20);
     let engine_cfg = EngineConfig {
         alert_threshold: cfg.alert_threshold,

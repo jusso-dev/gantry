@@ -14,15 +14,14 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use gantry_core::{
-    attempt_controlled_decryption, azure_put_to, deliver_status_callback,
-    evaluate_directional_transfer, evaluate_gatekeeper, evaluate_gatekeeper_with_cdr,
-    inspect_file_markings_and_keywords, inspect_rebuilt_file, pack_diode_bundle,
-    remediation_steps_for_reasons, resolve_confined_transfer_dir, sign_release_receipt,
-    spawn_transfer_notification, validate_callback_url, verify_and_unpack_diode_bundle,
-    verify_signed_release_receipt, ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput,
-    ObjectStore, ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest, ScanScope,
-    SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
-    MAX_DIODE_PAYLOAD_BYTES,
+    attempt_controlled_decryption, azure_put_to, deliver_status_callback, evaluate_gatekeeper,
+    evaluate_gatekeeper_with_cdr, evaluate_stated_and_found, inspect_file_markings_and_keywords,
+    inspect_rebuilt_file, pack_diode_bundle, remediation_steps_for_reasons,
+    resolve_confined_transfer_dir, sign_release_receipt, spawn_transfer_notification,
+    validate_callback_url, verify_and_unpack_diode_bundle, verify_signed_release_receipt,
+    ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput, ObjectStore,
+    ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest, ScanScope, SignedReleaseReceipt,
+    TransferNotificationEvent, TransferNotificationPayload, MAX_DIODE_PAYLOAD_BYTES,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -1671,10 +1670,10 @@ pub async fn submit_transfer(
 
     let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
     let dlp_blocked = is_dlp_blocked(&gk_eval);
-    let dir_eval = evaluate_directional_transfer(
+    let dir_eval = evaluate_stated_and_found(
         state.markings(),
         &dir_policy,
-        &effective_src_cls,
+        (&classification, &effective_src_cls),
         &target_classification,
         cdr_ok,
         dlp_blocked,
@@ -2206,10 +2205,10 @@ pub async fn review_quarantine(
                 &item.classification,
                 item.highest_detected_marking.as_deref(),
             );
-            let live_dir_eval = evaluate_directional_transfer(
+            let live_dir_eval = evaluate_stated_and_found(
                 state.markings(),
                 &dir_policy,
-                &effective_src_cls,
+                (&item.classification, &effective_src_cls),
                 &item.target_classification,
                 cdr_ok,
                 dlp_blocked,
@@ -2547,10 +2546,10 @@ pub(crate) fn authorise_release_blob(
         &item.classification,
         item.highest_detected_marking.as_deref(),
     );
-    let live_dir_eval = evaluate_directional_transfer(
+    let live_dir_eval = evaluate_stated_and_found(
         state.markings(),
         &dir_policy,
-        &effective_src_cls,
+        (&item.classification, &effective_src_cls),
         &item.target_classification,
         cdr_ok,
         dlp_blocked,
@@ -3217,10 +3216,10 @@ async fn receive_share_upload(
     // embedded marking/MIP/RMS/dirty-word checks consistently with submit_transfer.
     let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
     let dlp_blocked = is_dlp_blocked(&gk_eval);
-    let dir_eval = evaluate_directional_transfer(
+    let dir_eval = evaluate_stated_and_found(
         state.markings(),
         &dir_policy,
-        &effective_src_cls,
+        (state.markings().unrestricted(), &effective_src_cls),
         &share.classification,
         cdr_ok,
         dlp_blocked,
@@ -4251,10 +4250,10 @@ async fn sweep_connector_locked(
 
         let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
         let dlp_blocked = is_dlp_blocked(&gk_eval);
-        let dir_eval = evaluate_directional_transfer(
+        let dir_eval = evaluate_stated_and_found(
             state.markings(),
             &dir_policy,
-            &effective_src_cls,
+            (&effective_classification, &effective_src_cls),
             &target_classification,
             cdr_ok,
             dlp_blocked,
@@ -6731,14 +6730,15 @@ pub async fn ingest_diode_bundle(
     .await?;
 
     // The receiving side enforces its own transfer policy; the sender's may differ or be wrong.
-    let dir_eval = evaluate_directional_transfer(
+    let effective_src_cls = effective_source_classification(
+        &state,
+        &source_classification,
+        content_report.highest_detected_marking.as_deref(),
+    );
+    let dir_eval = evaluate_stated_and_found(
         state.markings(),
         &dir_policy,
-        &effective_source_classification(
-            &state,
-            &source_classification,
-            content_report.highest_detected_marking.as_deref(),
-        ),
+        (&source_classification, &effective_src_cls),
         &target_classification,
         is_cdr_clean_or_sanitized(&gk_eval) && decrypt_err.is_none(),
         is_dlp_blocked(&gk_eval),

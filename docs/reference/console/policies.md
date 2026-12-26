@@ -143,7 +143,7 @@ The values are the same in all three policies, unless the table says otherwise.
 | **Largest part of a file (MB)** | `sys.max_stream_bytes` | Of one picture, page, or sheet, once unpacked (1 to 2,048) | 50 |
 | **Most objects in a file** | `sys.max_object_count` | Objects in a PDF, or elements in an Office file (10 to 5,000,000) | 100,000 |
 | **Largest growth when unpacked** | `sys.max_expansion_ratio` | How many times larger something may get. This stops zip bombs (1 to 10,000). | 100 |
-| **Most seconds for a file** | `sys.timeout_secs` | Cleaning that takes longer is stopped, and the file is blocked (1 to 600) | 30 |
+| **Most seconds for a file** | `sys.timeout_secs` | Cleaning that takes longer is stopped, and the file is blocked (1 to 600). While this is 30, a file gets one more second for each MB | 30 |
 
 **Scan ICAP traffic for malware** (`sys.icap_malware_scan`) is on. Turn it off only if another product scans this traffic. Files are still cleaned, and transfers, email, and connectors are always scanned.
 

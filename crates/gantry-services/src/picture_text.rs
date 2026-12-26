@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -72,7 +73,8 @@ impl PictureText {
     fn add(&mut self, other: Self) {
         self.text.push_str(&other.text);
         self.text.push('\n');
-        if self.unread.is_none() {
+        // That is the reason which matters even where words are not read.
+        if self.unread.is_none() || other.unread.as_deref() == Some(OUT_OF_TIME) {
             self.unread = other.unread;
         }
         self.codes.extend(other.codes);
@@ -143,7 +145,7 @@ static READER: OnceLock<Reader> = OnceLock::new();
 
 /// The one to use while reading words is off.
 static CODE_READER: LazyLock<Reader> =
-    LazyLock::new(|| Reader::new(None, Duration::from_secs(30), 2));
+    LazyLock::new(|| Reader::new(None, Duration::from_secs(60), 2));
 
 fn reader() -> &'static Reader {
     READER.get().unwrap_or_else(|| &CODE_READER)
@@ -301,7 +303,8 @@ pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<Pict
     }
     let mut found = read_all_in_pdf(doc, inline)?;
     if !is_enabled() {
-        found.unread = None;
+        // There can be codes on the pages that nobody got to.
+        found.unread = found.unread.filter(|reason| reason == OUT_OF_TIME);
     }
     Some(found)
 }
@@ -342,23 +345,68 @@ fn read_all_in_pdf(doc: &Document, inline: &InlinePictures) -> Option<PictureTex
     }
     let stored = stored_pictures(doc).filter(|(id, _)| !joined.contains(id));
     let pictures = stored.map(|(_, stream)| stream).chain(&inline.pictures);
-    for stream in pictures {
-        let found = if turn.is_none() || out_of_time() {
-            PictureText::unread(OUT_OF_TIME)
-        } else {
-            match pdf_picture(doc, stream, false) {
-                Ok(Some((picture, unread))) => {
-                    let mut found = reader.read(&picture);
-                    found.unread = found.unread.or(unread);
-                    found
-                }
-                Ok(None) => PictureText::default(),
-                Err(reason) => PictureText::unread(reason),
+    let pictures: Vec<_> = pictures.collect();
+    let has_turn = turn.is_some();
+    let found = side_by_side(&pictures, reader.pages_at_once(), |stream| {
+        if !has_turn || out_of_time() {
+            return PictureText::unread(OUT_OF_TIME);
+        }
+        match pdf_picture(doc, stream, false) {
+            Ok(Some((picture, unread))) => {
+                let mut found = reader.read(&picture);
+                found.unread = found.unread.or(unread);
+                found
             }
-        };
+            Ok(None) => PictureText::default(),
+            Err(reason) => PictureText::unread(reason),
+        }
+    });
+    for found in found {
         all.get_or_insert_with(PictureText::default).add(found);
     }
     all
+}
+
+/// How many pages of a document are looked at side by side.
+static PAGES_AT_ONCE: AtomicUsize = AtomicUsize::new(1);
+
+/// Look at several pages at once from now on. Not for sandboxed workers, which may not start threads.
+pub fn use_threads() {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    PAGES_AT_ONCE.store((cores / 2).clamp(1, 4), Ordering::Relaxed);
+}
+
+/// What `look` finds in each of the items, in their order. They share the time limit of the file.
+fn side_by_side<T: Sync, F: Send>(
+    items: &[T],
+    at_once: usize,
+    look: impl Fn(&T) -> F + Sync,
+) -> Vec<F> {
+    if at_once <= 1 || items.len() <= 1 {
+        return items.iter().map(look).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let all = Mutex::new(Vec::with_capacity(items.len()));
+    let deadline = DEADLINE.get();
+    std::thread::scope(|scope| {
+        for _ in 0..at_once.min(items.len()) {
+            scope.spawn(|| {
+                DEADLINE.set(deadline);
+                loop {
+                    let number = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(number) else {
+                        return;
+                    };
+                    let found = look(item);
+                    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+                    all.push((number, found));
+                }
+            });
+        }
+    });
+    let mut all = all.into_inner().unwrap_or_else(|e| e.into_inner());
+    all.sort_by_key(|(number, _)| *number);
+    all.into_iter().map(|(_, found)| found).collect()
 }
 
 pub(crate) fn decode_limits() -> Limits {
@@ -368,6 +416,14 @@ pub(crate) fn decode_limits() -> Limits {
 }
 
 impl Reader {
+    /// Reading words keeps every processor busy with one page.
+    fn pages_at_once(&self) -> usize {
+        if self.engine.is_some() {
+            return 1;
+        }
+        PAGES_AT_ONCE.load(Ordering::Relaxed)
+    }
+
     /// A sandboxed worker may not open files, so nothing here may ask how many processors there are.
     fn new(engine: Option<OcrEngine>, time_per_file: Duration, at_once: usize) -> Self {
         Self {

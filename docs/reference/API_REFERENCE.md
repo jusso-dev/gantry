@@ -235,7 +235,7 @@ Routes are registered without trailing slashes. The router is wrapped in `Normal
 | Login | 8 KiB | `POST /api/v4/auth/login` |
 | Request time | 15 s | paths starting `/api/v4/auth/` or `/api/v4/user/` |
 | Request time | 420 s | `/api/v4/ingest`, where the caller may give the scan up to 300 s |
-| Request time | 145 s, and more if `--max-file-mib` is larger: 1 s for every 4 MiB | all other `/api/` paths |
+| Request time | 245 s, and more if `--max-file-mib` is larger: 5 s for every 4 MiB | all other `/api/` paths |
 | Request time | none | `/api/v4/ws/*`, `/healthz`, `/readyz`, `/metrics`, static files |
 
 A timeout returns HTTP 408 with the envelope and the message `Request timed out` (`lib.rs:194-217`). Below, 100 MiB stands for what `--max-file-mib` says. `GET /api/v4/user/whoami` has the limit of a server in bytes, as `system_config.max_file_size`.
@@ -1111,7 +1111,7 @@ Sources: `crates/gantry-server/src/routes/{submit,ingest,submission,file}.rs`.
 |---|---|---|
 | Request body, default | 1 MiB | — |
 | Request body, `POST /api/v4/submit` and `POST /api/v4/ingest` | 100 MiB | — |
-| Request time, any `/api/` path | 145 s | 408 `Request timed out` (enveloped) |
+| Request time, any `/api/` path | 245 s | 408 `Request timed out` (enveloped) |
 | Per-IP rate limit, when configured | — | 429 `API rate limit exceeded (<n> req/min); retry after <s>s`, with `X-RateLimit-*` and `Retry-After` headers |
 
 **Verdict buckets** (`crates/gantry-models/src/common.rs:42-50`):
@@ -3793,7 +3793,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
   - `POST /api/v4/dlp/scan`
   - `POST /api/v4/sbom/assess`
   - `POST /api/v4/feeds/import`
-- **Request timeout.** All `/api/` paths have a 145 s handler budget. When it runs out, the response is 408 with `"Request timed out"` (`lib.rs:194-215`).
+- **Request timeout.** All `/api/` paths have a 245 s handler budget. When it runs out, the response is 408 with `"Request timed out"` (`lib.rs:194-215`).
 - **Auth extractors.**
   - `AuthUser`: any authenticated, active user. Accepts the session cookie `gantry_session`, the `X-User` + `X-Apikey` pair, or `Authorization: Bearer <apikey>`.
     - API keys need ACL `R` for GET/HEAD/OPTIONS and `W` for everything else. `E` or `C` satisfies any requirement.
@@ -5063,7 +5063,7 @@ Source: `crates/gantry-server/src/routes/transfers.rs`, with models in `crates/g
 - **Body limit.** The default is 1 MiB. `POST /api/v4/transfer/submit` and `POST /api/v4/public/share/{token}/upload` raise it to 100 MiB. Those two handlers also enforce `engine.config().max_file_size`, which defaults to 100 MiB (see `ensure_payload_bounds`).
 - **Global middleware.** This applies to every `/api/` path:
   - an optional per-IP rate limit (429 `"API rate limit exceeded (N req/min); retry after Ss"`, with `X-RateLimit-*` and `Retry-After` headers)
-  - a 145-second request timeout (408 `"Request timed out"`)
+  - a 245-second request timeout (408 `"Request timed out"`)
   - a CSRF Origin check on mutating requests that carry a `gantry_session` cookie (or any mutating request when the server runs with `--no-auth`) and no explicit `Authorization: Bearer` or `X-User`/`X-Apikey` pair (403 `"Cross-origin state-changing request rejected by CSRF protection"`)
 - **`CallerAuth`.** This is `AuthUser` plus API-key ACL awareness. "Effective admin" means `is_admin` and either session-cookie auth or an API key holding `E` (or `C`).
 - **Role helpers (lines 843–859).**

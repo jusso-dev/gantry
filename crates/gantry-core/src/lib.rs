@@ -40,8 +40,9 @@ pub use diode::{
     MAX_DIODE_PAYLOAD_BYTES,
 };
 pub use directional::{
-    deliver_status_callback, evaluate_directional_transfer, hmac_sha256_hex,
-    is_forbidden_callback_ip, resolve_confined_transfer_dir, validate_callback_url,
+    deliver_status_callback, evaluate_directional_transfer, evaluate_stated_and_found,
+    hmac_sha256_hex, is_forbidden_callback_ip, resolve_confined_transfer_dir,
+    validate_callback_url,
 };
 pub use dispatcher::Dispatcher;
 pub use error::{CoreError, CoreResult};

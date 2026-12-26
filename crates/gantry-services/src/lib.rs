@@ -31,6 +31,7 @@ mod page_text;
 pub mod pdf_extras;
 mod pdf_seen;
 mod pdf_squares;
+mod pdf_strings;
 mod pdf_strips;
 pub mod pdf_text;
 mod pe_ordinals;
@@ -115,6 +116,7 @@ pub use metadefender_core::{
 pub use model_inspector::ModelInspectorService;
 pub use old_office::{old_office_text, OldOfficeText};
 pub use ole2_text::{read_ole2, wide_runs, wide_runs_in_noise, Ole2Stream};
+pub use pdf_strings::{streams_without_text, strings_of_instructions};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use qr_code_reader::QrCodeReaderService;
 pub use safe_text::{safe_text, LeftOut, SafeText};
@@ -543,16 +545,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_large_file_in_an_archive_is_passed_over_and_the_rest_is_scanned() {
-        // It repeats too far apart for the compression to notice.
-        let video: Vec<u8> = (0..26u32 << 18)
-            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
-            .collect();
+    async fn a_file_in_an_archive_that_is_too_large_is_passed_over_and_the_rest_is_scanned() {
+        let video = vec![0u8; crate::cdr::largest_file() + 1];
         let mut program = vec![0u8; 0x200];
         program[..2].copy_from_slice(b"MZ");
         program[0x3C] = 0x80;
         program[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let zip = make_zip(&[("video.mp4", &video), ("setup.exe", &program)]);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in [("video.mp4", &video), ("setup.exe", &program)] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        let zip = zip.finish().unwrap().into_inner();
         let request = make_request(
             "holiday.zip",
             zip,
@@ -849,14 +855,10 @@ mod tests {
         assert_eq!(fired(&out), ["EXT-4"]);
         assert!(reason(&out).contains("could not be unpacked"));
 
-        // Too large to inspect, but not suspicious.
+        // As large as a bomb, but not suspicious.
         let out = extracted("video.gz", gzip(&noise(26 << 20))).await;
-        assert!(fired(&out).is_empty());
-        assert!(
-            reason(&out).contains("'video' is larger than"),
-            "{}",
-            reason(&out)
-        );
+        assert_eq!((fired(&out), reason(&out).as_str()), (vec![], ""));
+        assert_eq!(out.extracted[0].data.len(), 26 << 20);
 
         // A backup of more than one member can hold.
         let tar = |sizes: &[(&str, u32)]| {

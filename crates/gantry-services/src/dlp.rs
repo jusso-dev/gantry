@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::cdr::recording_notes;
-use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::cdr::{extract_mime_parts, largest_file, recording_notes, MimePartKind};
 use crate::data_uri::data_uris;
 use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
@@ -26,6 +25,9 @@ use crate::office_text::{
 };
 use crate::ole2_text::{read_ole2, wide_runs};
 use crate::pdf_extras::{attached_files, pdf_attachments};
+use crate::pdf_strings::{
+    drawing_streams, streams_without_text, strings_of_instructions, PdfStrings,
+};
 use crate::pdf_text::pdf_shown_text;
 use crate::picture_text;
 use crate::qr_codes;
@@ -51,11 +53,10 @@ const MAX_ZIP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NESTED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ZIP_PASSTHROUGH_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ZIP_TOTAL_PASSTHROUGH_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PDF_INPUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PDF_PAGES: usize = 500;
-const MAX_PDF_TEXT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PDF_STREAMS: usize = 256;
-const MAX_PDF_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Most text read from one PDF, which is 20,000 full pages.
+const MAX_PDF_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// Most drawing instructions and other streams unpacked from one PDF.
+const MAX_PDF_UNPACKED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CUSTOM_RULES: usize = 64;
 const MAX_CUSTOM_PATTERN_BYTES: usize = 4096;
 const MAX_CUSTOM_REGEX_SIZE: usize = 2 * 1024 * 1024;
@@ -2063,6 +2064,7 @@ fn extract_printable_runs(data: &[u8], max_out: usize) -> String {
     out
 }
 
+#[derive(Default)]
 struct PdfExtraction {
     text: String,
     /// Page and watermark text with words that were drawn in pieces put back together.
@@ -2072,328 +2074,125 @@ struct PdfExtraction {
     reason: Option<String>,
 }
 
-fn collect_pdf_object_strings(
-    obj: &lopdf::Object,
-    depth: usize,
-    out: &mut String,
-    budget: &mut usize,
-    visited: &mut usize,
-) {
-    if depth > 8 || *budget == 0 || *visited >= 4096 {
-        return;
+impl PdfExtraction {
+    /// Some of it was not looked at. The first reason is the one that is shown.
+    fn lacks(&mut self, reason: impl Into<String>) {
+        self.truncated = true;
+        self.reason.get_or_insert_with(|| reason.into());
     }
-    *visited += 1;
-    match obj {
-        lopdf::Object::String(bytes, _) => {
-            if bytes.is_empty() {
-                return;
-            }
-            let (decoded, _) = decode_text_with_encoding(bytes);
-            let trimmed = decoded.trim();
-            if trimmed.len() >= 4 {
-                let take = prev_char_boundary(trimmed, (*budget).min(trimmed.len()));
-                if take > 0 {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(&trimmed[..take]);
-                    *budget = budget.saturating_sub(take);
-                }
-            }
-        }
-        lopdf::Object::Array(arr) => {
-            for item in arr {
-                if *budget == 0 || *visited >= 4096 {
-                    break;
-                }
-                collect_pdf_object_strings(item, depth + 1, out, budget, visited);
-            }
-        }
-        lopdf::Object::Dictionary(dict) => {
-            for (_k, v) in dict.iter() {
-                if *budget == 0 || *visited >= 4096 {
-                    break;
-                }
-                collect_pdf_object_strings(v, depth + 1, out, budget, visited);
-            }
-        }
-        lopdf::Object::Stream(stream) => {
-            for (_k, v) in stream.dict.iter() {
-                if *budget == 0 || *visited >= 4096 {
-                    break;
-                }
-                collect_pdf_object_strings(v, depth + 1, out, budget, visited);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// IDs of streams whose decoded bytes are PDF syntax or binary rather than document text,
-/// established from their document role rather than from keys they carry:
-/// - embedded font programs: streams referenced from a `/FontDescriptor`'s
-///   `/FontFile`, `/FontFile2` or `/FontFile3` entry;
-/// - image XObjects: `/Type /XObject` (or untyped) streams with `/Subtype /Image`;
-/// - cross-reference streams (`/Type /XRef`);
-/// - object streams (`/Type /ObjStm`), but only when every object the xref table places
-///   in them was loaded into `doc.objects`, so their members are walked for strings.
-///
-/// Printable runs from these streams are integer arrays (glyph widths, offsets) that
-/// spuriously satisfy checksum-validated ID rules such as `123 456 782`-formatted TFNs.
-/// Anything not positively identified (metadata, attachments, content) is still scanned.
-fn non_text_pdf_stream_ids(doc: &lopdf::Document) -> std::collections::HashSet<lopdf::ObjectId> {
-    let mut ids = std::collections::HashSet::new();
-    let name_of = |d: &lopdf::Dictionary, key: &[u8]| -> Option<Vec<u8>> {
-        d.get(key)
-            .ok()
-            .and_then(|o| o.as_name().ok())
-            .map(|n| n.to_vec())
-    };
-
-    // Objects the xref table says live in each object stream.
-    let mut objstm_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (num, entry) in &doc.reference_table.entries {
-        if let lopdf::xref::XrefEntry::Compressed { container, .. } = entry {
-            objstm_members.entry(*container).or_default().push(*num);
-        }
-    }
-
-    for (id, obj) in &doc.objects {
-        match obj {
-            lopdf::Object::Stream(stream) => {
-                let ty = name_of(&stream.dict, b"Type");
-                let subtype = name_of(&stream.dict, b"Subtype");
-                let is_image = subtype.as_deref() == Some(b"Image".as_slice())
-                    && matches!(ty.as_deref(), None | Some(b"XObject"));
-                let is_xref = ty.as_deref() == Some(b"XRef".as_slice());
-                let is_loaded_objstm = ty.as_deref() == Some(b"ObjStm".as_slice())
-                    && objstm_members.get(&id.0).is_some_and(|members| {
-                        members.iter().all(|n| doc.objects.contains_key(&(*n, 0)))
-                    });
-                if is_image || is_xref || is_loaded_objstm {
-                    ids.insert(*id);
-                }
-            }
-            lopdf::Object::Dictionary(dict)
-                if name_of(dict, b"Type").as_deref() == Some(b"FontDescriptor".as_slice()) =>
-            {
-                for key in [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"] {
-                    if let Ok(lopdf::Object::Reference(r)) = dict.get(key) {
-                        if matches!(doc.objects.get(r), Some(lopdf::Object::Stream(_))) {
-                            ids.insert(*r);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    ids
 }
 
 fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
     let working = find_pdf_header(bytes)
         .map(|off| &bytes[off..])
         .unwrap_or(bytes);
-    let mut extracted = String::new();
-    let mut joined = String::new();
-    let mut attachments = Vec::new();
-    let mut truncated = false;
-    let mut reason: Option<String> = None;
+    let mut found = PdfExtraction::default();
+    match lopdf::Document::load_mem(working) {
+        Ok(doc) => read_pdf(&doc, &mut found),
+        Err(_) => found.lacks("PDF failed structural parse"),
+    }
+    if found.text.is_empty() {
+        found.text = extract_printable_runs(working, MAX_PDF_TEXT_BYTES);
+    }
+    let readings = [&found.text, &found.joined].map(|text| letters_as_shown(text));
+    for reading in readings.iter().flatten() {
+        found.joined.push('\n');
+        found.joined.push_str(reading);
+    }
+    found
+}
 
-    if working.len() > MAX_PDF_INPUT_BYTES {
-        truncated = true;
-        reason = Some(format!(
-            "PDF size ({} bytes) exceeds {} MiB inspection limit",
-            working.len(),
-            MAX_PDF_INPUT_BYTES / (1024 * 1024)
-        ));
-    } else {
-        match lopdf::Document::load_mem(working) {
-            Ok(doc) => {
-                let all_pages = doc.get_pages();
-                if all_pages.len() > MAX_PDF_PAGES {
-                    truncated = true;
-                    reason = Some(format!(
-                        "PDF page count ({}) exceeds {MAX_PDF_PAGES}-page inspection limit",
-                        all_pages.len()
-                    ));
+fn read_pdf(doc: &lopdf::Document, found: &mut PdfExtraction) {
+    let pages: Vec<u32> = doc.get_pages().into_keys().collect();
+    if !pages.is_empty() {
+        match doc.extract_text_with_limit(&pages, MAX_PDF_TEXT_BYTES) {
+            Ok(text) => {
+                if text.len() >= MAX_PDF_TEXT_BYTES {
+                    found.lacks("PDF extracted text reached byte inspection cap");
                 }
-                let pages: Vec<u32> = all_pages.keys().copied().take(MAX_PDF_PAGES).collect();
-                if !pages.is_empty() {
-                    match doc.extract_text_with_limit(&pages, MAX_PDF_TEXT_BYTES) {
-                        Ok(text) => {
-                            if text.len() >= MAX_PDF_TEXT_BYTES {
-                                truncated = true;
-                                reason.get_or_insert_with(|| {
-                                    "PDF extracted text reached byte inspection cap".to_string()
-                                });
-                            }
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                extracted.push_str(trimmed);
-                            }
-                        }
-                        Err(_) => {
-                            truncated = true;
-                            reason.get_or_insert_with(|| {
-                                "PDF text extraction returned parse error".to_string()
-                            });
-                        }
-                    }
-                }
-
-                // Watermarks, stamps, and form fields are not part of a page's own text.
-                let shown = pdf_shown_text(&doc, MAX_PDF_DECOMPRESSED_BYTES);
-                if shown.incomplete {
-                    truncated = true;
-                    reason.get_or_insert_with(|| "PDF has text that could not be read".to_string());
-                }
-                joined = shown.pages.joined;
-                joined.push_str(&shown.forms.joined);
-                if joined.len() > MAX_PDF_TEXT_BYTES {
-                    joined = String::new();
-                    truncated = true;
-                    reason.get_or_insert_with(|| {
-                        "PDF extracted text reached byte inspection cap".to_string()
-                    });
-                }
-
-                if let Some(pictures) =
-                    picture_text::read_pdf_pictures(&doc, &shown.inline_pictures)
-                {
-                    joined.push('\n');
-                    joined.push_str(&pictures.text);
-                    if let Some(unread) = pictures.unread {
-                        truncated = true;
-                        reason.get_or_insert_with(|| format!("PDF could not be read: {unread}"));
-                    }
-                }
-
-                // Always inspect PDF metadata/annotations/form strings AND bounded decompressed
-                // streams (even when page text is non-empty) under strict decompression budgets.
-                let mut text_budget = MAX_PDF_TEXT_BYTES.saturating_sub(extracted.len());
-                let mut visited_objs = 0usize;
-                for (_k, v) in doc.trailer.iter() {
-                    if text_budget == 0 || visited_objs >= 4096 {
-                        break;
-                    }
-                    collect_pdf_object_strings(
-                        v,
-                        0,
-                        &mut extracted,
-                        &mut text_budget,
-                        &mut visited_objs,
-                    );
-                }
-
-                let mut decompressed_budget = MAX_PDF_DECOMPRESSED_BYTES;
-                let mut streams_processed = 0usize;
-                let mut skip_streams = non_text_pdf_stream_ids(&doc);
-                match pdf_attachments(&doc, MAX_PDF_DECOMPRESSED_BYTES) {
-                    Ok(files) => {
-                        attachments = files;
-                        skip_streams.extend(attached_files(&doc).into_keys());
-                    }
-                    Err(problem) => {
-                        truncated = true;
-                        reason.get_or_insert_with(|| format!("PDF could not be read: {problem}"));
-                    }
-                }
-                for (obj_id, obj) in &doc.objects {
-                    if text_budget > 0 && visited_objs < 4096 {
-                        collect_pdf_object_strings(
-                            obj,
-                            0,
-                            &mut extracted,
-                            &mut text_budget,
-                            &mut visited_objs,
-                        );
-                    }
-                    if let lopdf::Object::Stream(stream) = obj {
-                        if skip_streams.contains(obj_id) {
-                            continue;
-                        }
-                        if streams_processed >= MAX_PDF_STREAMS {
-                            truncated = true;
-                            reason.get_or_insert_with(|| {
-                                format!(
-                                    "PDF stream count exceeds {MAX_PDF_STREAMS} inspection limit"
-                                )
-                            });
-                            break;
-                        }
-                        if decompressed_budget == 0 {
-                            truncated = true;
-                            reason.get_or_insert_with(|| {
-                                "PDF cumulative stream decompression budget exhausted".to_string()
-                            });
-                            break;
-                        }
-                        streams_processed += 1;
-                        let cap = decompressed_budget.min(2 * 1024 * 1024);
-                        match stream.decompressed_content_with_limit(cap) {
-                            Ok(decompressed) => {
-                                // Charge cumulative budget by TOTAL decompressed bytes (even if 0 printable!)
-                                // to prevent zero-printable NUL stream decompression amplification.
-                                decompressed_budget =
-                                    decompressed_budget.saturating_sub(decompressed.len().max(1));
-                                if decompressed.len() >= cap {
-                                    truncated = true;
-                                    reason.get_or_insert_with(|| {
-                                        "PDF stream exceeded decompression cap".to_string()
-                                    });
-                                }
-                                if text_budget > 0 {
-                                    let printable =
-                                        extract_printable_runs(&decompressed, text_budget.min(cap));
-                                    if !printable.is_empty() {
-                                        if !extracted.is_empty() {
-                                            extracted.push('\n');
-                                        }
-                                        extracted.push_str(&printable);
-                                        text_budget = text_budget.saturating_sub(printable.len());
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                decompressed_budget = decompressed_budget.saturating_sub(4096);
-                                if stream.is_compressed() {
-                                    truncated = true;
-                                    reason.get_or_insert_with(|| {
-                                        "PDF stream decompression failed or exceeded limit"
-                                            .to_string()
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+                found.text.push_str(text.trim());
             }
-            Err(_) => {
-                truncated = true;
-                reason = Some("PDF failed structural parse".to_string());
-            }
+            Err(_) => found.lacks("PDF text extraction returned parse error"),
         }
     }
 
-    if extracted.is_empty() {
-        let capped_working = &working[..working.len().min(MAX_PDF_INPUT_BYTES)];
-        extracted = extract_printable_runs(capped_working, MAX_PDF_TEXT_BYTES);
+    // Watermarks, stamps, and form fields are not part of a page's own text.
+    let shown = pdf_shown_text(doc, MAX_PDF_UNPACKED_BYTES);
+    if shown.incomplete {
+        found.lacks("PDF has text that could not be read");
+    }
+    found.joined = shown.pages.joined;
+    found.joined.push_str(&shown.forms.joined);
+    if found.joined.len() > MAX_PDF_TEXT_BYTES {
+        found.joined = String::new();
+        found.lacks("PDF extracted text reached byte inspection cap");
+    }
+    if let Some(pictures) = picture_text::read_pdf_pictures(doc, &shown.inline_pictures) {
+        found.joined.push('\n');
+        found.joined.push_str(&pictures.text);
+        if let Some(unread) = pictures.unread {
+            found.lacks(format!("PDF could not be read: {unread}"));
+        }
     }
 
-    let readings = [&extracted, &joined].map(|text| letters_as_shown(text));
-    for reading in readings.iter().flatten() {
-        joined.push('\n');
-        joined.push_str(reading);
+    let mut without_text = streams_without_text(doc);
+    match pdf_attachments(doc, largest_file()) {
+        Ok(files) => {
+            found.attachments = files;
+            without_text.extend(attached_files(doc).into_keys());
+        }
+        Err(problem) => found.lacks(format!("PDF could not be read: {problem}")),
     }
 
-    PdfExtraction {
-        attachments,
-        text: extracted,
-        joined,
-        truncated,
-        reason,
+    // Whatever else is written in the file, whether or not a page shows it.
+    let mut rest = PdfStrings::new(MAX_PDF_TEXT_BYTES);
+    for (_, value) in doc.trailer.iter() {
+        rest.add(value, 0);
+    }
+    for object in doc.objects.values() {
+        rest.add(object, 0);
+    }
+    let drawings = drawing_streams(doc);
+    let mut left = MAX_PDF_UNPACKED_BYTES;
+    for (id, object) in &doc.objects {
+        let lopdf::Object::Stream(stream) = object else {
+            continue;
+        };
+        if without_text.contains(id) {
+            continue;
+        }
+        if left == 0 {
+            found.lacks("PDF cumulative stream decompression budget exhausted");
+            break;
+        }
+        match stream.decompressed_content_with_limit(left) {
+            Ok(content) => {
+                if content.len() >= left {
+                    found.lacks("PDF stream exceeded decompression cap");
+                }
+                left = left.saturating_sub(content.len().max(1));
+                if drawings.contains(id) {
+                    rest.push(&strings_of_instructions(&content));
+                } else {
+                    rest.push(&extract_printable_runs(&content, MAX_PDF_TEXT_BYTES));
+                }
+            }
+            Err(_) => {
+                left = left.saturating_sub(4096);
+                if stream.is_compressed() {
+                    found.lacks("PDF stream decompression failed or exceeded limit");
+                }
+            }
+        }
+    }
+    if rest.is_cut {
+        found.lacks("PDF extracted text reached byte inspection cap");
+    }
+    if !rest.text.is_empty() {
+        if !found.text.is_empty() {
+            found.text.push('\n');
+        }
+        found.text.push_str(&rest.text);
     }
 }
 
@@ -4726,7 +4525,7 @@ impl GantryService for ProactiveDlpService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Finds passwords and keys, card and account numbers, government IDs, and personal data.",
+            "Finds keys and tokens, card and bank numbers, government IDs, and personal data.",
             "Data Loss Prevention",
             ServiceStage::Core,
             ".*",

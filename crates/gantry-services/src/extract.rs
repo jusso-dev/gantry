@@ -12,7 +12,7 @@ use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::cdr::{extract_mime_parts, preceded_document, MimePartKind};
+use crate::cdr::{extract_mime_parts, largest_file, preceded_document, MimePartKind};
 use crate::disk_image::{iso_files, onenote_files};
 use crate::pdf_extras::{open_pdf, pdf_scripts, readable_attachments, unlock_pdf, OpenedPdf};
 use crate::sdk::{
@@ -28,10 +28,6 @@ const SERVICE_VERSION: &str = "0.1.0";
 const DEFAULT_MAX_EXTRACTED: usize = 50;
 /// Files that are taken out of one file at most, whatever the settings say.
 const MOST_INSIDE: usize = 500;
-/// Maximum individual extracted file size (25 MiB) to guard against archive bombs.
-const MAX_MEMBER_SIZE: usize = 25 * 1024 * 1024;
-/// Maximum aggregate extracted / decompressed bytes per container (100 MiB).
-const MAX_TOTAL_EXTRACTED: usize = 100 * 1024 * 1024;
 /// Maximum total archive entries inspected per container to prevent O(entries) CPU/memory DoS.
 const MAX_INSPECTED_ENTRIES: usize = 1024;
 /// Maximum summary rows and `file.name.extracted` tags recorded per container.
@@ -46,7 +42,7 @@ const MAX_DECRYPT_ATTEMPTS: usize = 128;
 const MAX_COMPRESSION_RATIO: f64 = 100.0;
 /// Expanded size from which the ratio counts. Ordinary logs and tables that repeat themselves reach
 /// high ratios too, and what is smaller than this can simply be unpacked and scanned.
-const BOMB_MIN_EXPANDED_BYTES: usize = MAX_MEMBER_SIZE;
+const BOMB_MIN_EXPANDED_BYTES: usize = 25 << 20;
 /// Most bytes read from a compressed TAR, including members that are passed over.
 const MAX_TAR_STREAM: u64 = 512 * 1024 * 1024;
 
@@ -68,6 +64,16 @@ struct MemberRow {
     file_type: String,
     sha256: String,
     status: String,
+}
+
+/// The largest file that is taken out of another one, which is also the largest that Gantry takes.
+fn largest_member() -> usize {
+    largest_file().max(25 << 20)
+}
+
+/// The most that is taken out of one file.
+fn most_extracted() -> usize {
+    2 * largest_member()
 }
 
 #[derive(Default)]
@@ -99,7 +105,7 @@ impl ExtractState {
     fn pass_over_large(&mut self, name: String, size: usize) {
         self.note_not_inspected(format!(
             "'{name}' is larger than the {} MiB that can be inspected",
-            MAX_MEMBER_SIZE / (1024 * 1024)
+            largest_member() / (1024 * 1024)
         ));
         self.push_row(MemberRow {
             name,
@@ -132,7 +138,7 @@ impl ExtractState {
     }
 
     fn remaining_decompression_budget(&self) -> usize {
-        MAX_TOTAL_EXTRACTED.saturating_sub(self.total_decompressed_bytes)
+        most_extracted().saturating_sub(self.total_decompressed_bytes)
     }
 
     fn charge_decompressed(&mut self, bytes: usize) {
@@ -299,7 +305,7 @@ fn record_part(
         return None;
     }
 
-    if state.total_extracted_bytes.saturating_add(data.len()) > MAX_TOTAL_EXTRACTED {
+    if state.total_extracted_bytes.saturating_add(data.len()) > most_extracted() {
         state.note_not_inspected("archive exceeded the decompression budget");
         state.push_row(MemberRow {
             name,
@@ -376,11 +382,11 @@ fn extract_pdf(
         }
     };
 
-    let (files, problem) = readable_attachments(&doc, MAX_TOTAL_EXTRACTED);
+    let (files, problem) = readable_attachments(&doc, most_extracted());
     if let Some(problem) = problem {
         state.note_not_inspected(problem);
     }
-    let scripts = pdf_scripts(&doc, MAX_MEMBER_SIZE).unwrap_or_else(|problem| {
+    let scripts = pdf_scripts(&doc, largest_member()).unwrap_or_else(|problem| {
         state.note_not_inspected(problem);
         String::new()
     });
@@ -513,7 +519,7 @@ fn extract_zip(
             break;
         }
 
-        if declared_size > MAX_MEMBER_SIZE {
+        if declared_size > largest_member() {
             state.pass_over_large(safe_name, declared_size);
             continue;
         }
@@ -523,7 +529,7 @@ fn extract_zip(
             state.note_not_inspected("archive exceeded the decompression budget");
             break;
         }
-        let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
+        let read_limit = largest_member().min(remaining_budget);
 
         let read_result: Option<Result<(Vec<u8>, bool), String>> = if encrypted {
             state.encrypted_detected = true;
@@ -535,7 +541,7 @@ fn extract_zip(
                     break;
                 }
                 decrypt_attempts += 1;
-                let attempt_limit = MAX_MEMBER_SIZE.min(state.remaining_decompression_budget());
+                let attempt_limit = largest_member().min(state.remaining_decompression_budget());
                 if attempt_limit == 0 {
                     break;
                 }
@@ -698,7 +704,7 @@ fn extract_tar(
         }
 
         let declared_size = entry.header().size().unwrap_or(0) as usize;
-        if declared_size > MAX_MEMBER_SIZE {
+        if declared_size > largest_member() {
             state.pass_over_large(safe_name, declared_size);
             continue;
         }
@@ -708,7 +714,7 @@ fn extract_tar(
             state.note_not_inspected("archive exceeded the decompression budget");
             break;
         }
-        let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
+        let read_limit = largest_member().min(remaining_budget);
 
         match read_bounded(&mut entry, read_limit) {
             Ok((member_bytes, exceeded)) => {
@@ -794,7 +800,7 @@ fn extract_iso(
             state.path_traversals.push(file.path);
         }
         match file.bytes {
-            Ok(bytes) if bytes.len() > MAX_MEMBER_SIZE => state.pass_over_large(name, bytes.len()),
+            Ok(bytes) if bytes.len() > largest_member() => state.pass_over_large(name, bytes.len()),
             Ok(bytes) => {
                 let description = format!("On the disk image {}", params.file_name);
                 record_extracted_member(state, out, params, name, bytes.to_vec(), description);
@@ -1002,7 +1008,7 @@ fn extract_7z(
                 if entry.is_directory {
                     return Ok(true);
                 }
-                let budget = state.remaining_decompression_budget().min(MAX_MEMBER_SIZE);
+                let budget = state.remaining_decompression_budget().min(largest_member());
                 if members.len() >= params.max_extracted || budget == 0 {
                     stopped = true;
                     return Ok(false);
@@ -1088,7 +1094,12 @@ fn extract_stream(
         return;
     }
 
-    let (decompressed, exceeded) = match format.decompress(data, MAX_MEMBER_SIZE) {
+    // What grows this much is not unpacked any further.
+    let suspicious = data
+        .len()
+        .saturating_mul(MAX_COMPRESSION_RATIO as usize + 1);
+    let most = largest_member().min(suspicious.max(BOMB_MIN_EXPANDED_BYTES));
+    let (decompressed, exceeded) = match format.decompress(data, most) {
         Ok(v) => v,
         Err(e) => {
             state
@@ -1555,7 +1566,7 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         extract_7z(data, params, &mut state, &mut out);
     } else if is_tar_buffer(data) || ftype == "archive/tar" {
         extract_tar(data, params, &mut state, &mut out);
-    } else if let Some(streams) = crate::read_ole2(data, MAX_TOTAL_EXTRACTED) {
+    } else if let Some(streams) = crate::read_ole2(data, most_extracted()) {
         extract_ole2(streams, params, &mut state, &mut out);
     } else if let Some(objects) = crate::rtf_objects(data) {
         extract_rtf_objects(objects, params, &mut state, &mut out);
@@ -1585,7 +1596,7 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
                 break;
             }
             let name = format!("embedded {}", n + 1);
-            if file.len() > MAX_MEMBER_SIZE {
+            if file.len() > largest_member() {
                 state.pass_over_large(name, file.len());
                 continue;
             }

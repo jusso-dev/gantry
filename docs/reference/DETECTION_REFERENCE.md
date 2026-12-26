@@ -335,7 +335,7 @@ Source: `crates/gantry-services/src/extract.rs`.
 | ID | Trigger |
 | --- | --- |
 | `EXT-1` | A ZIP or 7z member is encrypted, or a PDF needs a password. Fires whether or not a password unlocked it. Passwords tried, in order: the `password` service param, `passwords` from submission data (up to 8 from the submit request), then `infected`, `malware`, `password`, `virus`, `1234`, `123456`, `infected123`, `pass`. At most 32 passwords and 128 decryption attempts. |
-| `EXT-2` | A member expands to more than 25 MiB at a ratio above 100:1, or to more than its header says; or a compressed stream does. What is smaller is unpacked and scanned at any ratio. A member over 25 MiB, or more than 100 MiB in total, does not score. It counts as not fully scanned, so a transfer of it is held, and the other members are still scanned. |
+| `EXT-2` | A member expands to more than 25 MiB at a ratio above 100:1, or to more than its header says; or a compressed stream does. What is smaller is unpacked and scanned at any ratio. A member larger than the largest file that the server takes (`--max-file-mib`), or more than twice that in total, does not score. It counts as not fully scanned, so a transfer of it is held, and the other members are still scanned. |
 | `EXT-3` | Any extracted member whose detected type starts with `executable/`, or whose name ends with `.exe .dll .scr .com .cpl .msi .bat .cmd .ps1 .vbs .vbe .js .jse .hta .wsf .elf .so .sh .jar .apk`. Also applies to Base64 payloads decoded from scripts. |
 | `EXT-4` | ZIP structural validation fails (bad or multiple EOCD, ZIP64 errors, central-directory bounds, duplicate entry names, multi-disk), an entry header cannot be read, or an entry name is not valid UTF-8. An archive with more than 1024 files does not score. It counts as not fully scanned, so a transfer of it is held. |
 
@@ -615,7 +615,7 @@ Source: `crates/gantry-services/src/dlp.rs`.
 ### 8.1 What is scanned
 
 - **ZIP containers** (including OOXML and ODF): up to 512 entries and 16 MiB of decompressed data; XML parts are scanned as text, other parts as printable runs.
-- **PDF**: page text (up to 500 pages, 8 MiB), strings from the trailer and objects (metadata, annotations, forms), and printable runs of 6+ characters from decompressed streams (up to 256 streams, 16 MiB total). Font programs, pictures, and the tables of the file itself are left out.
+- **PDF**: the text of all pages, forms, and stamps, the strings of the trailer and all objects (metadata, annotations, forms), the strings and comments in drawing instructions whether or not they show anything, and printable runs of 6+ characters from other streams. Up to 64 MiB of text and 256 MiB of unpacked streams; what has more counts as not fully checked. Font programs, pictures, and the tables of the file itself are left out.
 - **Text formats** (`text/*`, `code/*`, text BOMs, and several extensions): the decoded text.
 - **Everything else** (except images, audio and video, which the service rejects): printable runs of 6+ characters.
 
@@ -1059,7 +1059,7 @@ A releasability caveat that was not declared holds the file. So does a codeword,
 
 **Where Gantry looks:** file names, text, headers and footers, comments, notes, properties, bullets, hidden and deleted text, attachments, embedded files, and archives up to three levels deep. Pictures and scanned pages are read if the text recognition models are installed. The rebuilt file is inspected as well, because that is the one that is released.
 
-**What is held because it cannot be read:** encrypted files, encrypted messages in the text of an email or a file, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 32 MiB of text in a document), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
+**What is held because it cannot be read:** encrypted files, encrypted messages in the text of an email or a file, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 32 MiB of text in a document, 128 MiB in a PDF), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
 
 **What it does not do:** Gantry looks for the words of a marking. It does not judge whether unmarked content is sensitive, and it does not calculate formulas or run scripts to see what they would show. Somebody who sets out to hide a marking may find a way, so use review by a second person for transfers from high to low.
 

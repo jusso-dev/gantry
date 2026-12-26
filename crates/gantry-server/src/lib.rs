@@ -80,7 +80,9 @@ pub fn seconds_to_scan(bytes: usize) -> u64 {
 
 /// How long a request may take. A file is scanned and cleaned before the answer.
 pub fn seconds_per_request() -> u64 {
-    90 + seconds_to_scan(gantry_services::cdr::largest_file())
+    let largest = gantry_services::cdr::largest_file();
+    let seconds_to_clean = 30 + (largest as u64 >> 20);
+    60 + seconds_to_scan(largest) + seconds_to_clean
 }
 /// Default global HTTP request body limit (1 MiB) for non-upload API endpoints.
 pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;

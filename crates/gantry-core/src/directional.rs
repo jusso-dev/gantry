@@ -590,6 +590,48 @@ pub fn validate_diode_fec_frame_header(
 const CALLBACK_TIMEOUT_SECS: u64 = 10;
 const CALLBACK_MAX_ATTEMPTS: usize = 3;
 
+/// Evaluate a transfer by the marking that its sender stated, and by the one that it has if the file
+/// itself says more. The policy has to allow both, and approval is needed if either asks for it.
+/// Otherwise a file could avoid the approval for going to a higher system by naming its level.
+pub fn evaluate_stated_and_found(
+    engine: &ClassificationEngine,
+    policy: &DirectionalPolicy,
+    (stated, found): (&str, &str),
+    target_classification: &str,
+    cdr_clean_or_sanitized: bool,
+    dlp_blocked: bool,
+) -> DirectionalEvalResult {
+    let evaluate = |source: &str| {
+        evaluate_directional_transfer(
+            engine,
+            policy,
+            source,
+            target_classification,
+            cdr_clean_or_sanitized,
+            dlp_blocked,
+        )
+    };
+    let mut result = evaluate(found);
+    if stated == found {
+        return result;
+    }
+    let by_statement = evaluate(stated);
+    result.allowed &= by_statement.allowed;
+    result.requires_human_approval |= by_statement.requires_human_approval;
+    let directions = [result.direction, by_statement.direction];
+    for direction in [TransferDirection::LowToHigh, TransferDirection::HighToLow] {
+        if directions.contains(&direction) {
+            result.direction = direction;
+        }
+    }
+    for reason in by_statement.reasons {
+        if !result.reasons.contains(&reason) {
+            result.reasons.push(reason);
+        }
+    }
+    result
+}
+
 /// Evaluate a cross-domain transfer against a `DirectionalPolicy` and the active
 /// `ClassificationEngine`.
 ///
@@ -1075,6 +1117,31 @@ pub fn resolve_confined_transfer_dir(data_dir: &Path, subdir: &str) -> Result<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_cannot_change_its_direction_by_what_it_says() {
+        let engine = ClassificationEngine::default();
+        let evaluate = |policy: &DirectionalPolicy, stated, found, target| {
+            evaluate_stated_and_found(&engine, policy, (stated, found), target, true, false)
+        };
+        let mut policy = DirectionalPolicy::preset_one_way_low_to_high();
+        policy.require_human_approval_low_to_high = true;
+        // It says that it is as high as where it goes.
+        let up = evaluate(&policy, "TLP:CLEAR", "TLP:AMBER", "TLP:AMBER");
+        assert!(up.allowed && up.requires_human_approval);
+        assert_eq!(up.direction, TransferDirection::LowToHigh);
+        assert_eq!(up.reasons.len(), 1, "{:?}", up.reasons);
+        // It says that it is higher.
+        let down = evaluate(&policy, "TLP:CLEAR", "TLP:RED", "TLP:AMBER");
+        assert!(!down.allowed && down.requires_human_approval);
+        assert_eq!(down.direction, TransferDirection::HighToLow);
+
+        policy.allow_low_to_high = false;
+        assert!(!evaluate(&policy, "TLP:CLEAR", "TLP:AMBER", "TLP:AMBER").allowed);
+        let level = evaluate(&policy, "TLP:AMBER", "TLP:AMBER", "TLP:AMBER");
+        assert!(level.allowed && !level.requires_human_approval);
+        assert_eq!(level.direction, TransferDirection::Lateral);
+    }
 
     #[test]
     fn one_way_low_to_high_allows_ingress_and_blocks_high_to_low_return() {

@@ -86,6 +86,15 @@ pub(crate) fn largest_total(policy: &CdrPolicy) -> u64 {
     }
 }
 
+/// How long cleaning a file may take. If nobody chose another time, large files get more.
+pub fn seconds_to_clean(policy: &CdrPolicy, size: usize) -> u64 {
+    const USUAL: u64 = 30;
+    match policy.sys.timeout_secs {
+        USUAL => USUAL + (size as u64 >> 20),
+        chosen => chosen,
+    }
+}
+
 /// The size up to which a policy takes files. If nobody chose one, that is what the server takes.
 pub fn largest_input(policy: &CdrPolicy) -> usize {
     match policy.sys.max_input_bytes {
@@ -1026,11 +1035,13 @@ pub fn protect_bytes(
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut nested_archives = 0usize;
     let mut shared_uncompressed = 0u64;
+    let mut policy = policy.clone();
+    policy.sys.timeout_secs = seconds_to_clean(&policy, bytes.len());
     let (report, out) = protect_bytes_with_budget(
         bytes,
         file_type,
         filename,
-        policy,
+        &policy,
         0,
         &mut nested_archives,
         &mut shared_uncompressed,

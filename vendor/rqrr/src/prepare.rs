@@ -179,35 +179,46 @@ impl<S> PreparedImage<S>
 where
     S: ImageBuffer,
 {
+    /// Changed for Gantry: the same result as before without a division for each pixel, which took
+    /// half of the time that looking for codes takes.
     pub fn prepare(mut buf: S) -> Self {
         let w = buf.width();
         let h = buf.height();
-        let mut row_average = vec![0; w];
+        let threshold_s = cmp::max(w / 8, 1) as u64;
+        // This is exact while the product of the parts is below 2^40, which it is up to that width.
+        let reciprocal = (threshold_s < 1600).then_some((1 << 40) / threshold_s + 1);
+        let faded = |average: u64| {
+            let product = average * (threshold_s - 1);
+            match reciprocal {
+                Some(reciprocal) => (product * reciprocal) >> 40,
+                None => product / threshold_s,
+            }
+        };
+        let mut row = vec![0u64; w];
+        let mut row_average = vec![0u64; w];
         let mut avg_v = 0;
         let mut avg_u = 0;
 
-        let threshold_s = cmp::max(w / 8, 1);
-
         for y in 0..h {
             row_average.fill(0);
-
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = buf.get_pixel(x, y).into();
+            }
             for x in 0..w {
                 let (v, u) = if y % 2 == 0 {
                     (w - 1 - x, x)
                 } else {
                     (x, w - 1 - x)
                 };
-                avg_v = avg_v * (threshold_s - 1) / threshold_s + buf.get_pixel(v, y) as usize;
-                avg_u = avg_u * (threshold_s - 1) / threshold_s + buf.get_pixel(u, y) as usize;
+                avg_v = faded(avg_v) + row[v];
+                avg_u = faded(avg_u) + row[u];
                 row_average[v] += avg_v;
                 row_average[u] += avg_u;
             }
-
-            #[allow(clippy::needless_range_loop)]
-            for x in 0..w {
-                let fill = if (buf.get_pixel(x, y) as usize)
-                    < row_average[x] * (100 - 5) / (200 * threshold_s)
-                {
+            for (x, (pixel, average)) in row.iter().zip(&row_average).enumerate() {
+                // pixel < average * 95 / (200 * threshold_s)
+                let is_black = (pixel + 1) * 200 * threshold_s <= average * (100 - 5);
+                let fill = if is_black {
                     PixelColor::Black
                 } else {
                     PixelColor::White
