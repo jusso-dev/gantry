@@ -22,6 +22,9 @@ const MAX_SIDE: u32 = 4000;
 const ENLARGE_BELOW: u32 = 800;
 /// No real picture has more. Each is up to 3 KB of text.
 const MAX_CODES: usize = 100;
+/// How many pixels may be copied to find the codes in one picture at one size. Codes need a small
+/// part of it, and noise would take hours.
+const MAX_COPIED: usize = 2 << 30;
 /// The smallest code has 21 modules on each side.
 const MIN_MODULES: usize = 21;
 const MAX_DRAWN_LINES: usize = 400;
@@ -116,6 +119,7 @@ pub fn in_picture(picture: &GrayImage) -> QrCodes {
         // Blur and noise disappear at half the size.
         (longest > 400).then_some(longest.min(SMALL_SIDE) / 2),
     ];
+    let mut is_complete = true;
     for (i, side) in sizes.into_iter().flatten().enumerate() {
         let scale = f64::from(side) / f64::from(longest);
         let scaled = |side: u32| ((f64::from(side) * scale) as u32).max(1);
@@ -130,27 +134,36 @@ pub fn in_picture(picture: &GrayImage) -> QrCodes {
                 FilterType::Triangle,
             ))
         };
-        look(&picture, scale, &mut found);
+        is_complete &= look(&picture, scale, &mut found);
         if i == 0 {
             imageops::invert(picture.to_mut());
-            look(&picture, scale, &mut found);
+            is_complete &= look(&picture, scale, &mut found);
         }
         if found.texts.len() >= MAX_CODES {
             break;
         }
     }
+    if !is_complete {
+        // A phone may read more, so nothing in the picture can be relied on.
+        found.unreadable += 1;
+        if found.places.is_empty() {
+            found.places.push([0, 0, width.into(), height.into()]);
+        }
+    }
     found
 }
 
-fn look(picture: &GrayImage, scale: f64, found: &mut QrCodes) {
+/// Add the codes in a picture. Returns whether all of it was looked at.
+fn look(picture: &GrayImage, scale: f64, found: &mut QrCodes) -> bool {
     let (width, height) = picture.dimensions();
     let codes = unless_it_panics(|| {
         let mut prepared =
             PreparedImage::prepare_from_greyscale(width as usize, height as usize, |x, y| {
                 picture.get_pixel(x as u32, y as u32).0[0]
             });
-        let grids = prepared.detect_grids().into_iter().take(MAX_CODES);
-        let codes = grids.map(|grid| {
+        let (grids, is_complete) = prepared.detect_grids(MAX_COPIED);
+        let is_complete = is_complete && grids.len() <= MAX_CODES;
+        let codes = grids.into_iter().take(MAX_CODES).map(|grid| {
             let text = unless_it_panics(|| {
                 let mut raw = Vec::new();
                 let is_read = grid.decode_to(&mut raw).is_ok();
@@ -158,20 +171,13 @@ fn look(picture: &GrayImage, scale: f64, found: &mut QrCodes) {
             });
             (text.flatten(), edges(&grid.bounds, scale))
         });
-        codes.collect::<Vec<_>>()
+        (codes.collect::<Vec<_>>(), is_complete)
     });
-    // There may be a code that a phone can read, so nothing in the picture can be relied on.
-    let whole = [
-        Point { x: 0, y: 0 },
-        Point {
-            x: width as i32,
-            y: height as i32,
-        },
-    ];
-    let whole = edges(&[whole[0], whole[1], whole[0], whole[1]], scale);
-    for (text, place) in codes.unwrap_or_else(|| vec![(None, whole)]) {
+    let (codes, is_complete) = codes.unwrap_or_default();
+    for (text, place) in codes {
         found.add(text, place);
     }
+    is_complete
 }
 
 /// The library stops with a panic at some distorted pictures.
@@ -598,6 +604,49 @@ mod tests {
         texts.sort();
         assert_eq!(texts, [LINK, "second"]);
         assert!(in_picture(&GrayImage::from_pixel(900, 900, Luma([200]))).is_empty());
+    }
+
+    /// Codes next to each other, eight in a row.
+    fn sheet(count: u32) -> GrayImage {
+        let codes: Vec<_> = (0..count)
+            .map(|i| picture(&format!("{LINK}/{i}"), 3))
+            .collect();
+        let side = codes.iter().map(GrayImage::width).max().unwrap();
+        let mut page = GrayImage::from_pixel(8 * side, count.div_ceil(8) * side, Luma([255]));
+        for (i, code) in (0..).zip(&codes) {
+            let at = (i64::from(i % 8 * side), i64::from(i / 8 * side));
+            imageops::replace(&mut page, code, at.0, at.1);
+        }
+        page
+    }
+
+    #[test]
+    fn all_codes_on_a_sheet_are_read() {
+        let found = in_picture(&sheet(24));
+        assert_eq!((found.texts.len(), found.unreadable), (24, 0));
+        // There are more than are listed.
+        let found = in_picture(&sheet(120));
+        assert!(found.texts.len() >= MAX_CODES && found.unreadable > 0);
+    }
+
+    #[test]
+    fn noise_does_not_take_long() {
+        let mut number = 1u32;
+        let mut noise = GrayImage::from_fn(1600, 1200, |_, _| {
+            number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            Luma([(number >> 24) as u8])
+        });
+        // As many corner marks as fit, which belong to no code.
+        for (x, y, pixel) in noise.enumerate_pixels_mut().filter(|(x, ..)| *x < 800) {
+            let (a, b) = (x / 2 % 8, y / 2 % 8);
+            let ring = a.min(6u32.wrapping_sub(a)).min(b.min(6u32.wrapping_sub(b)));
+            let is_gap = a == 7 || b == 7 || ring == 1;
+            *pixel = Luma([if is_gap { 255 } else { 0 }]);
+        }
+        let started = std::time::Instant::now();
+        in_picture(&noise);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{took:?}");
     }
 
     #[test]

@@ -32,7 +32,7 @@ use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text,
     message_in_invisible_characters, pdf_shown_text, picture_text, preceded_document, qr_codes,
     read_ole2, rtf_objects, unpack_compressed, wide_runs, wide_runs_in_noise, with_plain_letters,
-    without_invisible_characters, MimePartKind, Preceded,
+    without_invisible_characters, MimePartKind, Packed, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -1758,6 +1758,7 @@ fn extract_zip_or_office_container(
         });
 
         let mut total_read = 0usize;
+        let mut packed = Packed::new(bytes);
         let mut custom_xml = Vec::new();
         let mut shows_custom_xml = false;
         for (idx, name) in entry_names {
@@ -1801,12 +1802,13 @@ fn extract_zip_or_office_container(
             };
             if !interesting && !is_housekeeping {
                 // An embedded file, or one that has no place in a document at all.
-                let remaining = MAX_PLAIN_TEXT_BYTES.min(*unpack_budget);
+                let free = packed.free(entry.compressed_size());
+                let remaining = free + MAX_PLAIN_TEXT_BYTES.min(*unpack_budget);
                 let mut buf = Vec::new();
                 let read = (&mut entry)
                     .take(remaining as u64 + 1)
                     .read_to_end(&mut buf);
-                *unpack_budget = unpack_budget.saturating_sub(buf.len());
+                *unpack_budget = unpack_budget.saturating_sub(buf.len().saturating_sub(free));
                 if read.is_err() || buf.len() > remaining {
                     warnings.push(format!(
                         "'{name}' in '{filename}' could not be read to the end; held for review"
@@ -1901,6 +1903,7 @@ fn extract_zip_or_office_container(
             return;
         }
         let mut total_read = 0usize;
+        let mut packed = Packed::new(bytes);
         for (idx, name) in entry_names {
             push_name("zip:entry-name", &name, segments);
             if name.ends_with('/') {
@@ -1918,15 +1921,18 @@ fn extract_zip_or_office_container(
                 ));
                 continue;
             };
+            let free = packed.free(entry.compressed_size());
             let remaining = MAX_PLAIN_TEXT_BYTES
                 .saturating_sub(total_read)
                 .min(*unpack_budget);
+            let remaining = free + remaining;
             let mut buf = Vec::new();
             let read = (&mut entry)
                 .take(remaining as u64 + 1)
                 .read_to_end(&mut buf);
-            total_read += buf.len();
-            *unpack_budget = unpack_budget.saturating_sub(buf.len());
+            let grown = buf.len().saturating_sub(free);
+            total_read += grown;
+            *unpack_budget = unpack_budget.saturating_sub(grown);
             if read.is_err() || buf.len() > remaining {
                 warnings.push(format!(
                     "Archive entry '{name}' in '{filename}' could not be read to the end; held for review"

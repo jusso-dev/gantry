@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **All QR codes on a sheet are read.** Of codes that are close together, only a few were found, and the rest were not reported. Of 12 on a page, that was 2. What the others said was not checked for markings and sensitive data.
+- A picture with noise or a dense pattern could keep the QR code reader busy for minutes or hours. The work for one picture is limited now, and Gantry says if it may have missed a code.
 - EPUB books kept every file in them that Gantry did not know, such as a Word document, without a look at it. Only what a book is made of stays now: pages, styles, pictures, fonts, and recordings.
 - **Terminal codes are taken out of tables too.** A CSV file kept the characters that make a terminal clear its screen, rename its window, or hide text from whoever looks at the file there. Text files lost them already. So do characters that change the direction of text or that nobody sees, now also in text files with HTML tags in them.
 - **Names in archives and mails cannot pose as others.** A character that turns text around makes `invoice…fdp.exe` look like `invoiceexe.pdf`. Programs were blocked under such names too, but the names of files in cleaned ZIP, TAR, and 7z archives and of attachments kept the character. It is taken out now, and an archive is blocked if the policy does not allow unsafe paths.

@@ -1131,6 +1131,24 @@ fn extract_stream(
 /// The files inside a compressed file, or why they cannot be read.
 pub type Unpacked = Result<Vec<(String, Vec<u8>)>, String>;
 
+/// Limits for unpacking are there for what grows. A photo or a video has the same size packed as
+/// unpacked, so reading it is no more work than the archive was. This says how much of each part
+/// need not count, and never more in total than the archive has.
+pub struct Packed(usize);
+
+impl Packed {
+    pub fn new(archive: &[u8]) -> Self {
+        Self(archive.len())
+    }
+
+    /// For the next part, which says that it takes `size` bytes in the archive.
+    pub fn free(&mut self, size: u64) -> usize {
+        let size = usize::try_from(size).unwrap_or(usize::MAX).min(self.0);
+        self.0 -= size;
+        size + size / 8
+    }
+}
+
 /// Open a gzip, bzip2, xz, Zstandard, 7z or tar file, unpacking at most `max_bytes`.
 ///
 /// Returns `None` for anything else, including ZIP and email, which callers handle themselves. Other

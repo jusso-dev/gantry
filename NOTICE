@@ -32,3 +32,7 @@ container image) are the Ocrs models by Robert Knight
 by Google Research (https://github.com/google-research-datasets/hiertext). They
 are unmodified and licensed under CC BY-SA 4.0
 (https://creativecommons.org/licenses/by-sa/4.0/), not under the Apache License.
+
+vendor/rqrr is a changed copy of rqrr (https://github.com/WanzenBug/rqrr) by
+Moritz Wanzenböck, licensed under (MIT OR Apache-2.0) AND ISC. Its README says
+what was changed.

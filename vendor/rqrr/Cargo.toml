@@ -1,0 +1,17 @@
+[package]
+name = "rqrr"
+edition = "2021"
+version = "0.11.0"
+authors = ["WanzenBug <moritz@wanzenbug.xyz>"]
+license = "(MIT OR Apache-2.0) AND ISC"
+repository = "https://github.com/WanzenBug/rqrr"
+description = "Detect and read QR codes. A copy of rqrr 0.11.0 with a limit on the work for one picture."
+publish = false
+
+[features]
+img = ["image"]
+
+[dependencies]
+g2p = "1.0"
+lru = "0.18"
+image = { version = ">= 0.24, <= 0.25", optional = true, default-features = false }

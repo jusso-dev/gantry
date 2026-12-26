@@ -13,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::cdr::recording_notes;
 use crate::cdr::{extract_mime_parts, MimePartKind};
 use crate::data_uri::data_uris;
 use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
 use crate::embedded::EmbeddedFile;
+use crate::extract::Packed;
 use crate::extract::{holds_encrypted_text, unpack_compressed};
 use crate::office_text::{
     letter_by_number, sheet_page_headers, whole_card_lines, without_hidden_runs,
@@ -3740,7 +3742,9 @@ fn scan_zip_member_bytes(
         scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
         scan_data_uris(name, &text, nesting, policy, custom_rules, collector);
     } else {
-        let mut printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
+        let notes = recording_notes(buf);
+        let read = notes.as_deref().unwrap_or(buf);
+        let mut printable = extract_printable_runs(read, MAX_ZIP_TOTAL_BYTES);
         if xlsb::is_workbook_part(name) {
             // The records come first, because they keep each value apart from its neighbours. The
             // rest catches text in records that are not read here.
@@ -3818,6 +3822,7 @@ pub fn scan_bytes_dlp(
                     );
                 }
                 let mut total_scanned_bytes = 0usize;
+                let mut packed = Packed::new(bytes);
                 for i in 0..total_entries.min(MAX_ZIP_ENTRIES) {
                     let Ok(entry) = archive.by_index(i) else {
                         collector.record_inspection_failure(
@@ -3850,6 +3855,8 @@ pub fn scan_bytes_dlp(
                         );
                         break;
                     }
+                    let free = packed.free(entry.compressed_size());
+                    let remaining = free + remaining;
                     let mut buf = Vec::new();
                     if entry
                         .take((remaining + 1) as u64)
@@ -3872,7 +3879,7 @@ pub fn scan_bytes_dlp(
                             enforcing,
                         );
                     }
-                    total_scanned_bytes = total_scanned_bytes.saturating_add(buf.len());
+                    total_scanned_bytes += buf.len().saturating_sub(free);
                     scan_zip_member_bytes(&name, &buf, 1, policy, &custom_rules, &mut collector);
                     if entry_truncated {
                         break;
@@ -3971,7 +3978,9 @@ pub fn scan_bytes_dlp(
     }
 
     // 4. Generic binary fallback: inspect printable ASCII runs (read-only)
-    let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
+    let notes = recording_notes(bytes);
+    let read = notes.as_deref().unwrap_or(bytes);
+    let printable = extract_printable_runs(read, MAX_ZIP_TOTAL_BYTES);
     if !printable.is_empty() {
         let (spans, cap_hit) = scan_text_spans(&printable, "", policy, &custom_rules);
         if cap_hit {
@@ -4033,6 +4042,7 @@ pub fn redact_bytes_dlp(
 
                 let mut entries_out: Vec<(String, Vec<u8>, CompressionMethod)> = Vec::new();
                 let mut total_scanned_bytes = 0usize;
+                let mut packed = Packed::new(bytes);
                 let mut total_passthrough_bytes = 0usize;
                 let mut any_xml_modified = false;
                 let mut any_unredacted_sensitive = collector.has_redact_finding;
@@ -4085,6 +4095,9 @@ pub fn redact_bytes_dlp(
                         break;
                     }
 
+                    let free = packed.free(entry.compressed_size());
+                    let remaining_scan = free + remaining_scan;
+                    let remaining_pass = free + remaining_pass;
                     let mut buf = Vec::new();
                     if entry
                         .take((remaining_scan + 1) as u64)
@@ -4109,7 +4122,7 @@ pub fn redact_bytes_dlp(
                             enforcing,
                         );
                     }
-                    total_scanned_bytes = total_scanned_bytes.saturating_add(buf.len());
+                    total_scanned_bytes += buf.len().saturating_sub(free);
 
                     let is_xml = named_xml && !picture_text::is_picture(&buf, &name);
                     let out_entry_bytes = if is_xml {
@@ -4214,8 +4227,7 @@ pub fn redact_bytes_dlp(
                     if out_entry_bytes.len() > remaining_pass {
                         can_rebuild_zip = false;
                     } else if can_rebuild_zip {
-                        total_passthrough_bytes =
-                            total_passthrough_bytes.saturating_add(out_entry_bytes.len());
+                        total_passthrough_bytes += out_entry_bytes.len().saturating_sub(free);
                         entries_out.push((name, out_entry_bytes, compression));
                     }
 

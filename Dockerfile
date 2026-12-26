@@ -27,6 +27,7 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
+COPY vendor/ ./vendor/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 RUN if [ -n "$CARGO_FEATURES" ]; then \

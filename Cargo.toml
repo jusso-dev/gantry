@@ -9,7 +9,7 @@ members = [
     "crates/gantry-services",
     "crates/gantry-server",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor/rqrr"]
 
 [workspace.package]
 version = "0.1.0"
@@ -97,7 +97,8 @@ ocrs = { version = "0.14", default-features = false, features = ["onnx"] }
 rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
 fax = "0.2.7"
 # Reads QR codes. No decoder in C, and no `unsafe`.
-rqrr = { version = "0.11", default-features = false }
+# A copy with a limit on the work for one picture, see its README.
+rqrr = { path = "vendor/rqrr" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff", "ico", "pnm", "tga", "qoi"] }
 
 # Static embedding & HTTP
