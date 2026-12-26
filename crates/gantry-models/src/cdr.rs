@@ -1079,7 +1079,9 @@ impl CdrPolicy {
         Self {
             schema_version: 1,
             name: "default".to_string(),
-            description: "Balanced enterprise CDR policy: sanitises active content, metadata, and polyglot payloads, keeps embedded images cleanly re-encoded, and recursively rebuilds archives.".to_string(),
+            description:
+                "Takes out active content and hidden details, and keeps the pictures and the text."
+                    .to_string(),
             is_builtin: true,
             sys: SysPolicyLimits::default(),
             pdf: PdfPolicyRules::default(),
@@ -1100,7 +1102,7 @@ impl CdrPolicy {
         Self {
             schema_version: 1,
             name: "strict".to_string(),
-            description: "High-security zero-trust CDR policy: disallows macros, JavaScript, ActiveX, DDE, HTML scripts, unsafe archive paths, and trailing image polyglots.".to_string(),
+            description: "Blocks files with macros, scripts, or other active content instead of cleaning them.".to_string(),
             is_builtin: true,
             sys: SysPolicyLimits::default(),
             pdf: PdfPolicyRules {
@@ -1176,7 +1178,9 @@ impl CdrPolicy {
         Self {
             schema_version: 1,
             name: "permissive".to_string(),
-            description: "Permissive CDR policy: allows document/image metadata, hyperlinks, and embedded images while sanitising macros, scripts, DDE, and JavaScript.".to_string(),
+            description:
+                "Keeps links, pictures, and document details, and takes out macros and scripts."
+                    .to_string(),
             is_builtin: true,
             sys: SysPolicyLimits::default(),
             pdf: PdfPolicyRules {

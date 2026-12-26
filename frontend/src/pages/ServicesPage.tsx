@@ -174,7 +174,7 @@ export function ServicesPage() {
                         key={svc.name}
                         className={`g-row-hover ${svc.enabled && isSetUp ? '' : 'text-[var(--color-muted)]'}`}
                       >
-                        <td className="px-4 py-3 align-top">
+                        <td className="px-4 py-2.5 align-middle">
                           <div className={svc.enabled && isSetUp ? 'font-medium text-[var(--color-ink)]' : 'font-medium'}>
                             {svc.name}
                           </div>
@@ -183,18 +183,18 @@ export function ServicesPage() {
                           )}
                         </td>
 
-                        <td className={`px-4 py-3 align-top ${svc.enabled && isSetUp ? 'text-[var(--color-ink-2)]' : ''}`}>
+                        <td className={`px-4 py-2.5 align-middle ${svc.enabled && isSetUp ? 'text-[var(--color-ink-2)]' : ''}`}>
                           {svc.description}
                         </td>
 
-                        <td className="px-4 py-3 align-top text-right tabular-nums whitespace-nowrap">
+                        <td className="px-4 py-2.5 align-middle text-right tabular-nums whitespace-nowrap">
                           {isSetUp && runs.toLocaleString()}
                           {errors > 0 && (
                             <div className="text-[var(--verdict-critical)]">{errors.toLocaleString()} failed</div>
                           )}
                         </td>
 
-                        <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                        <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                           {!isSetUp ? (
                             <Link to="/status" className="hover:underline hover:text-[var(--color-ink)]">
                               Not set up

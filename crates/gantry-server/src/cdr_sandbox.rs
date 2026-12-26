@@ -301,6 +301,16 @@ async fn read_bounded_stderr(stderr: tokio::process::ChildStderr) -> Result<Vec<
     Ok(buf)
 }
 
+/// The program that is running. An upgrade can replace or delete its file before the restart. Linux
+/// still knows the one that runs, which is also the version that the worker has to be.
+fn own_program() -> std::io::Result<std::path::PathBuf> {
+    let running = std::path::Path::new("/proc/self/exe");
+    if cfg!(target_os = "linux") && running.exists() {
+        return Ok(running.to_path_buf());
+    }
+    std::env::current_exe()
+}
+
 /// Execute CDR protection either in-process (when `sandbox == false`) or inside an isolated
 /// `gantry --cdr-worker` child process with OS rlimits and wall-clock timeout (when `sandbox == true`).
 ///
@@ -369,7 +379,7 @@ pub async fn protect_bytes_with_isolation(
     let orig_sha = hex::encode(Sha256::digest(&bytes));
     let orig_len = bytes.len();
 
-    let exe = std::env::current_exe()?;
+    let exe = own_program()?;
     let meta_json = serde_json::to_vec(&WorkerMeta {
         file_type: file_type.clone(),
         filename: filename.clone(),
@@ -808,7 +818,7 @@ async fn run_parser_in_sandbox(
     .map_err(|_| anyhow::anyhow!("isolated parser worker pool saturated for '{service_name}'"))?
     .map_err(|_| anyhow::anyhow!("isolated parser worker semaphore closed"))?;
 
-    let exe = std::env::current_exe()?;
+    let exe = own_program()?;
     let meta = ParserWorkerMeta {
         service_name: service_name.to_string(),
         sid: req.sid.clone(),

@@ -9,6 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { SecretInput } from '../components/SecretInput';
 import { Tabs } from '../components/Tabs';
 import { serviceApi, submissionApi } from '../api/client';
 import type { ServiceSpec } from '../api/types';
@@ -56,7 +57,6 @@ export function SubmitPage() {
   const [servicesFailed, setServicesFailed] = useState(false);
   const [selectedServices, setSelectedServices] = useState<Set<string>>(() => new Set());
   const [filePassword, setFilePassword] = useState('');
-  const [showFilePassword, setShowFilePassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -327,31 +327,13 @@ export function SubmitPage() {
                 </Field>
 
                 {mode === 'file' && (
-                  <div className="md:col-span-2">
-                    <label
-                      htmlFor="submit-file-password"
-                      className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5"
-                    >
-                      File password (optional)
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="submit-file-password"
-                        type={showFilePassword ? 'text' : 'password'}
-                        value={filePassword}
-                        onChange={(e) => setFilePassword(e.target.value)}
-                        autoComplete="off"
-                        className="g-input flex-1"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowFilePassword((prev) => !prev)}
-                        className="g-btn-secondary h-9 px-3 text-xs shrink-0"
-                      >
-                        {showFilePassword ? 'Hide' : 'Show'}
-                      </button>
-                    </div>
-                  </div>
+                  <Field label="File password (optional)" className="md:col-span-2">
+                    <SecretInput
+                      name="file password"
+                      value={filePassword}
+                      onChange={(e) => setFilePassword(e.target.value)}
+                    />
+                  </Field>
                 )}
 
                 <Field label="Classification">

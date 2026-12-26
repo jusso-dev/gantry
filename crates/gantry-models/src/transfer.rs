@@ -632,7 +632,7 @@ impl DirectionalPolicy {
     pub fn preset_one_way_low_to_high() -> Self {
         Self {
             name: "one-way-low-to-high".to_string(),
-            description: "Unidirectional low-to-high cross-domain policy allowing sanitized ingress from PROTECTED to SECRET while blocking all high-to-low releases.".to_string(),
+            description: "Files go up from PROTECTED to SECRET once they are cleaned, and nothing comes back down.".to_string(),
             is_builtin: true,
             source_domain: "PROTECTED".to_string(),
             target_domain: "SECRET".to_string(),
@@ -663,7 +663,7 @@ impl DirectionalPolicy {
     pub fn preset_bidirectional_controlled() -> Self {
         Self {
             name: "bidirectional-controlled".to_string(),
-            description: "Controlled bidirectional cross-domain transfer policy requiring CDR sanitization, DLP verification, and mandatory human approval on high-to-low release.".to_string(),
+            description: "Files go both ways once they are cleaned and checked for sensitive data. Somebody has to approve what goes down.".to_string(),
             is_builtin: true,
             source_domain: "PROTECTED".to_string(),
             target_domain: "SECRET".to_string(),
@@ -698,7 +698,7 @@ impl DirectionalPolicy {
     pub fn preset_external_exchange() -> Self {
         Self {
             name: "external-exchange".to_string(),
-            description: "External entity exchange policy governing transfers between EXTERNAL partners and INTERNAL domains with mandatory CDR, DLP inspection, and human review on downgrades.".to_string(),
+            description: "Files to and from partners are cleaned and checked for sensitive data. Somebody has to approve what goes to a lower marking.".to_string(),
             is_builtin: true,
             source_domain: "EXTERNAL".to_string(),
             target_domain: "INTERNAL".to_string(),

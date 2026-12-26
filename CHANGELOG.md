@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A password that somebody else knows has to be replaced at the first sign-in.** That is so for the administrator password that Gantry generates and for accounts created in the console unless **Ask for a new password at first sign-in** is cleared (ISM-1595). API requests can ask for it with `must_change_password`. A `GANTRY_ADMIN_PASSWORD` that you chose still works for scripts.
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
+### Changed
+- **The console is simpler.** It says things in plain words, shows less at once, and has each setting where people look for it: two-factor authentication on **Account**, single sign-on on **Users**, and sending, policies, shares, and watched folders in tabs of their own under **Transfers**. **Status** has tabs for health, connections, and the audit log. The results of a file show the services that found something and name the others in one line. Tabs and filters are part of the address, so a link or a reload shows the same.
+- **Submissions from the console raise an alert only if something is found.** Every file raised one before, unless the submitter turned that off. **Raise an alert even if nothing is found** does it for one submission. The API is unchanged.
+
 ### Security
 - **All QR codes on a sheet are read.** Of codes that are close together, only a few were found, and the rest were not reported. Of 12 on a page, that was 2. What the others said was not checked for markings and sensitive data.
 - A picture with noise or a dense pattern could keep the QR code reader busy for minutes or hours. The work for one picture is limited now, and Gantry says if it may have missed a code.
@@ -149,6 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Files are still cleaned while Gantry is being upgraded.** Once its program file was replaced, everything that is opened in the sandbox was held until the restart, because the sandbox could not start (Linux).
 - A file of random data, or an encrypted one, could take 20 seconds and 4 GB of memory in the marking check. It now takes 2 seconds and 0.4 GB.
 - **Mails that Outlook saved only as formatted text are checked.** Gantry could not read their text, so transfers with them were always held.
 - **MP3 files without a tag, and QuickTime files of old cameras, are recognised.**

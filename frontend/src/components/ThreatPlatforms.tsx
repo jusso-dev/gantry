@@ -166,7 +166,7 @@ export function ThreatPlatforms() {
             Threat intelligence platforms
           </h2>
         </div>
-        <button type="button" onClick={() => setEditing('new')} className="g-btn-primary h-8">
+        <button type="button" onClick={() => setEditing('new')} className="g-btn-secondary h-8">
           <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
           Add platform
         </button>

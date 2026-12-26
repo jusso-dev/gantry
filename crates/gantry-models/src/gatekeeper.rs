@@ -220,7 +220,8 @@ impl GatekeeperProfile {
     pub fn preset_default() -> Self {
         Self {
             name: "default".to_string(),
-            description: "Balanced general-purpose gatekeeper profile with true-type verification, DLP detection, Deep CDR sanitization, and quarantine for encrypted archives.".to_string(),
+            description: "For everyday files. Threats are blocked, and locked archives are held."
+                .to_string(),
             is_builtin: true,
             channel: "general".to_string(),
             verify_true_type: true,
@@ -242,7 +243,7 @@ impl GatekeeperProfile {
     pub fn preset_zero_trust() -> Self {
         Self {
             name: "zero-trust".to_string(),
-            description: "Zero-trust web upload gate blocking type mismatches, encrypted archives, critical CVEs, and scores >= 300 while redacting PII and applying strict watermarked CDR.".to_string(),
+            description: "For uploads from the web. Sensitive data is blacked out, and anything doubtful is blocked.".to_string(),
             is_builtin: true,
             channel: "web_upload".to_string(),
             verify_true_type: true,
@@ -264,7 +265,7 @@ impl GatekeeperProfile {
     pub fn preset_email_gateway() -> Self {
         Self {
             name: "email-gateway".to_string(),
-            description: "Email attachment gateway blocking spoofed extensions, DLP violations, and high/critical CVEs while quarantining encrypted archives and high-scoring threats.".to_string(),
+            description: "For attachments of emails. Threats and locked archives are held, and sensitive data is blocked.".to_string(),
             is_builtin: true,
             channel: "email".to_string(),
             verify_true_type: true,
@@ -286,7 +287,8 @@ impl GatekeeperProfile {
     pub fn preset_kiosk() -> Self {
         Self {
             name: "kiosk".to_string(),
-            description: "High-assurance media kiosk transfer gate with low threat threshold (100), strict DLP blocking, high/critical CVE gating, and strict watermarked Deep CDR.".to_string(),
+            description: "For files from USB sticks and other media. The strictest one."
+                .to_string(),
             is_builtin: true,
             channel: "kiosk".to_string(),
             verify_true_type: true,

@@ -517,6 +517,7 @@ export function StatusPage() {
             System status
           </h1>
         </div>
+        {shown !== 'audit' && (
         <button
           type="button"
           onClick={() => void refreshAll()}
@@ -525,6 +526,7 @@ export function StatusPage() {
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
           Refresh
         </button>
+        )}
       </div>
 
       {!!status?.audit_write_failures && (

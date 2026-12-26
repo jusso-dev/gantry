@@ -313,6 +313,52 @@ async fn login_cookie(client: &reqwest::Client, base: &str, user: &str, pass: &s
     cookie
 }
 
+/// Whoever upgrades a server puts the new program in place of the old one, and then restarts it.
+/// Until then files still have to be cleaned.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn files_are_cleaned_while_the_program_is_being_replaced() {
+    let folder = TempDir::new().unwrap();
+    let program = folder.path().join("gantry");
+    std::fs::copy(gantry_bin(), &program).unwrap();
+    let base = format!("http://127.0.0.1:{}", free_loopback_port());
+    let password = "Gantry-High-Assurance-2026!";
+    let child = Command::new(&program)
+        .args(["--bind", base.trim_start_matches("http://")])
+        .args(["--data-dir", folder.path().join("data").to_str().unwrap()])
+        .args(["--admin-password", password])
+        .env("GANTRY_CDR_SANDBOX", "true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _server = ChildGuard(child);
+    let client = reqwest::Client::new();
+    for _ in 0..100 {
+        let ready = client.get(format!("{base}/readyz")).send().await;
+        if ready.is_ok_and(|reply| reply.status() == 200) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = login_cookie(&client, &base, "admin", password).await;
+
+    std::fs::remove_file(&program).unwrap();
+    let reply = client
+        .post(format!(
+            "{base}/api/v4/cdr/protect?policy=default&format=binary&name=page.html"
+        ))
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body("<html><body><p>Hello</p><script>run()</script></body></html>")
+        .send()
+        .await
+        .unwrap();
+    let (status, page) = (reply.status(), reply.text().await.unwrap());
+    assert_eq!(status, 200, "{page}");
+    assert!(page.contains("Hello") && !page.contains("run()"), "{page}");
+}
+
 #[tokio::test]
 async fn live_binary_sandbox_icap_smtp_structured_mcp_and_encrypted_storage_e2e() {
     // -------------------------------------------------------------------------

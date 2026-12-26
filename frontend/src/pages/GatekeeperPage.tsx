@@ -1275,7 +1275,7 @@ function GatekeeperProfilesTab({
                   onClick={() => evalFileInputRef.current?.click()}
                   className="g-btn-secondary h-8"
                 >
-                  Select file
+                  Choose file
                 </button>
                 {evalFile && (
                   <button
@@ -2148,7 +2148,7 @@ function SbomVulnTab() {
                   className="g-btn-secondary h-8"
                 >
                   <Upload className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  Select file
+                  Choose file
                 </button>
                 {selectedFile && (
                   <button

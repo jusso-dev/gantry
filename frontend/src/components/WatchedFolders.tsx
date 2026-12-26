@@ -322,88 +322,87 @@ export function WatchedFolders({
         </div>
       )}
 
-      <div className="g-surface overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[720px] text-xs text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2.5 font-medium">Name</th>
-                <th className="px-4 py-2.5 font-medium">From and to</th>
-                <th className="px-4 py-2.5 font-medium">Policy</th>
-                <th className="px-4 py-2.5 font-medium text-right">Files</th>
-                <th className="px-4 py-2.5 font-medium text-right">Held</th>
-                <th className="px-4 py-2.5 font-medium text-right">Last run</th>
-                <th className="px-4 py-2.5">
-                  <span className="sr-only">Actions</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--color-rule)]">
-              {connectors.map((c) => (
-                <tr key={c.id} className="g-row-hover">
-                  <td className="px-4 py-2.5">
-                    <div className="font-semibold text-[var(--color-ink)]">{c.name}</div>
-                    <div className="text-[11px] text-[var(--color-muted)]">
-                      {CONNECTOR_KINDS[c.kind]}
-                      {!c.enabled && <span className="text-[var(--verdict-suspicious)]">, paused</span>}
-                    </div>
-                    {c.last_error && (
-                      <p role="alert" className="mt-1 max-w-sm text-[11px] text-[var(--verdict-critical)] break-words">
-                        {c.last_error}
-                      </p>
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--color-ink-2)] break-all">
-                    /{c.watch_subdir} → /{c.output_subdir}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--color-ink-2)]">{c.directional_policy_name}</td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">{c.files_processed}</td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">{c.files_quarantined}</td>
-                  <td className="px-4 py-2.5 text-right text-[var(--color-muted)] tabular-nums whitespace-nowrap">
-                    {c.last_run ? formatRelativeTime(c.last_run) : 'Never'}
-                  </td>
-                  <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => void handleRunConnector(c)}
-                      disabled={runningConnectorId !== null}
-                      className="g-btn-ghost h-7! px-2! text-xs!"
-                    >
-                      {runningConnectorId === c.id ? 'Running…' : 'Run now'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConnectorDraft({ ...c })}
-                      className="g-btn-ghost h-7! w-7! p-0!"
-                      title="Edit"
-                      aria-label={`Edit ${c.name}`}
-                    >
-                      <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteConnector(c)}
-                      disabled={deletingConnectorId === c.id}
-                      className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
-                      title="Delete"
-                      aria-label={`Delete ${c.name}`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    </button>
-                  </td>
+      {connectors.length === 0 ? (
+        <p className="g-surface px-4 py-10 text-center text-xs text-[var(--color-muted)]">
+          {loadingConnectors ? 'Loading…' : 'Gantry watches no folder yet.'}
+        </p>
+      ) : (
+        <div className="g-surface overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[720px] text-xs text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                  <th className="px-4 py-2.5 font-medium">Name</th>
+                  <th className="px-4 py-2.5 font-medium">From and to</th>
+                  <th className="px-4 py-2.5 font-medium">Policy</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Files</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Held</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Last run</th>
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
                 </tr>
-              ))}
-              {connectors.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-[var(--color-muted)]">
-                    {loadingConnectors ? 'Loading…' : 'Gantry watches no folder yet.'}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[var(--color-rule)]">
+                {connectors.map((c) => (
+                  <tr key={c.id} className="g-row-hover">
+                    <td className="px-4 py-2.5">
+                      <div className="font-semibold text-[var(--color-ink)]">{c.name}</div>
+                      <div className="text-[11px] text-[var(--color-muted)]">
+                        {CONNECTOR_KINDS[c.kind]}
+                        {!c.enabled && <span className="text-[var(--verdict-suspicious)]">, paused</span>}
+                      </div>
+                      {c.last_error && (
+                        <p role="alert" className="mt-1 max-w-sm text-[11px] text-[var(--verdict-critical)] break-words">
+                          {c.last_error}
+                        </p>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-[var(--color-ink-2)] break-all">
+                      /{c.watch_subdir} → /{c.output_subdir}
+                    </td>
+                    <td className="px-4 py-2.5 text-[var(--color-ink-2)]">{c.directional_policy_name}</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">{c.files_processed}</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">{c.files_quarantined}</td>
+                    <td className="px-4 py-2.5 text-right text-[var(--color-muted)] tabular-nums whitespace-nowrap">
+                      {c.last_run ? formatRelativeTime(c.last_run) : 'Never'}
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => void handleRunConnector(c)}
+                        disabled={runningConnectorId !== null}
+                        className="g-btn-ghost h-7! px-2! text-xs!"
+                      >
+                        {runningConnectorId === c.id ? 'Running…' : 'Run now'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConnectorDraft({ ...c })}
+                        className="g-btn-ghost h-7! w-7! p-0!"
+                        title="Edit"
+                        aria-label={`Edit ${c.name}`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteConnector(c)}
+                        disabled={deletingConnectorId === c.id}
+                        className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
+                        title="Delete"
+                        aria-label={`Delete ${c.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
 
       {connectorDraft && (
         <Modal

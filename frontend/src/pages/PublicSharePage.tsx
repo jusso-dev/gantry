@@ -325,7 +325,7 @@ export function PublicSharePage() {
                       htmlFor="share-file-input"
                       className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5"
                     >
-                      Select file
+                      Choose file
                     </label>
                     <input
                       id="share-file-input"

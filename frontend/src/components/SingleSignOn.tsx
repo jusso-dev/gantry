@@ -373,76 +373,75 @@ export function SingleSignOn() {
         </button>
       </div>
 
-      <div className="g-surface overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[640px] text-xs text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2.5 font-medium">Name</th>
-                <th className="px-4 py-2.5 font-medium">Issuer</th>
-                <th className="px-4 py-2.5 font-medium">New accounts</th>
-                <th className="px-4 py-2.5 font-medium">Second factor</th>
-                <th className="px-4 py-2.5">
-                  <span className="sr-only">Actions</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--color-rule)]">
-              {ssoProviders.map((provider) => (
-                <tr key={provider.id} className="g-row-hover">
-                  <td className="px-4 py-2.5">
-                    <span className="font-semibold text-[var(--color-ink)]">{provider.name}</span>
-                    {provider.kind === 'saml' ? (
-                      <span className="block text-[11px] text-[var(--verdict-critical)]">
-                        SAML does not work any more
-                      </span>
-                    ) : (
-                      !provider.enabled && (
-                        <span className="block text-[11px] text-[var(--color-muted)]">Off</span>
-                      )
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--color-ink-2)] break-all">{provider.issuer_url}</td>
-                  <td className="px-4 py-2.5 text-[var(--color-ink-2)]">
-                    {provider.allow_jit_provisioning ? 'Made at first sign-in' : 'Not made'}
-                  </td>
-                  <td className="px-4 py-2.5 text-[var(--color-ink-2)]">
-                    {provider.enforces_mfa ? 'Trusted' : 'If the provider says so'}
-                  </td>
-                  <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => edit(provider)}
-                      className="g-btn-ghost h-7! w-7! p-0!"
-                      title="Edit"
-                      aria-label={`Edit ${provider.name}`}
-                    >
-                      <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteSsoProvider(provider)}
-                      disabled={deletingSsoId === provider.id}
-                      className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
-                      title="Delete"
-                      aria-label={`Delete ${provider.name}`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    </button>
-                  </td>
+      {ssoProviders.length === 0 ? (
+        <p className="g-surface px-4 py-10 text-center text-xs text-[var(--color-muted)]">
+          {loadingSso ? 'Loading…' : 'Everybody signs in with a Gantry password.'}
+        </p>
+      ) : (
+        <div className="g-surface overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-xs text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                  <th className="px-4 py-2.5 font-medium">Name</th>
+                  <th className="px-4 py-2.5 font-medium">Issuer</th>
+                  <th className="px-4 py-2.5 font-medium">New accounts</th>
+                  <th className="px-4 py-2.5 font-medium">Second factor</th>
+                  <th className="px-4 py-2.5">
+                    <span className="sr-only">Actions</span>
+                  </th>
                 </tr>
-              ))}
-              {ssoProviders.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-[var(--color-muted)]">
-                    {loadingSso ? 'Loading…' : 'Everybody signs in with a Gantry password.'}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[var(--color-rule)]">
+                {ssoProviders.map((provider) => (
+                  <tr key={provider.id} className="g-row-hover">
+                    <td className="px-4 py-2.5">
+                      <span className="font-semibold text-[var(--color-ink)]">{provider.name}</span>
+                      {provider.kind === 'saml' ? (
+                        <span className="block text-[11px] text-[var(--verdict-critical)]">
+                          SAML does not work any more
+                        </span>
+                      ) : (
+                        !provider.enabled && (
+                          <span className="block text-[11px] text-[var(--color-muted)]">Off</span>
+                        )
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-[var(--color-ink-2)] break-all">{provider.issuer_url}</td>
+                    <td className="px-4 py-2.5 text-[var(--color-ink-2)]">
+                      {provider.allow_jit_provisioning ? 'Made at first sign-in' : 'Not made'}
+                    </td>
+                    <td className="px-4 py-2.5 text-[var(--color-ink-2)]">
+                      {provider.enforces_mfa ? 'Trusted' : 'If the provider says so'}
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => edit(provider)}
+                        className="g-btn-ghost h-7! w-7! p-0!"
+                        title="Edit"
+                        aria-label={`Edit ${provider.name}`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSsoProvider(provider)}
+                        disabled={deletingSsoId === provider.id}
+                        className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
+                        title="Delete"
+                        aria-label={`Delete ${provider.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
 
       <Modal
         open={editing !== null}

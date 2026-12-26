@@ -358,9 +358,12 @@ async fn a_hunt_says_what_it_did_not_look_at() {
     assert!(server.state.filestore().delete(&gone).await.unwrap());
 
     let (_, found) = hunt(&server, &ada, json!({ "rule": RULE, "days": 7 })).await;
-    assert_eq!(names(&found), ["new.txt"]);
+    // The end of a large file is looked at too. Nobody gave this one a name.
+    let mut names = names(&found);
+    names.sort_unstable();
+    assert_eq!(names, [sha256(&large).as_str(), "new.txt"]);
     let numbers = ["files", "seen", "found", "gone", "unsure"].map(|n| found[n].as_u64().unwrap());
-    assert_eq!(numbers, [3, 3, 1, 1, 1]);
+    assert_eq!(numbers, [3, 3, 2, 1, 0]);
 }
 
 #[tokio::test]
