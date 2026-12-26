@@ -77,6 +77,11 @@ pub fn upload_limit() -> usize {
 pub fn seconds_to_scan(bytes: usize) -> u64 {
     30 + bytes as u64 / (4 << 20)
 }
+
+/// How long a request may take. A file is scanned and cleaned before the answer.
+pub fn seconds_per_request() -> u64 {
+    90 + seconds_to_scan(gantry_services::cdr::largest_file())
+}
 /// Default global HTTP request body limit (1 MiB) for non-upload API endpoints.
 pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
@@ -235,9 +240,7 @@ async fn security_headers_and_csrf(
             120 + routes::ingest::MAX_INGEST_TIMEOUT_SECS,
         ))
     } else if path.starts_with("/api/") {
-        // A file is scanned and cleaned before the answer.
-        let scan = seconds_to_scan(gantry_services::cdr::largest_file());
-        Some(Duration::from_secs(90 + scan))
+        Some(Duration::from_secs(seconds_per_request()))
     } else {
         None
     };

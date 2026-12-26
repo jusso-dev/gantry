@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use gantry_models::{ConnectorKind, MftEndpointConfig};
+use gantry_services::cdr::largest_file;
 use gantry_services::net_guard::{is_metadata_host, is_never_a_server};
 use gantry_services::with_plain_letters;
 use regex::Regex;
@@ -21,8 +22,16 @@ use sha2::{Digest, Sha256};
 
 use crate::sinks::is_official_entra_login_host;
 
-/// Maximum single file size pulled by an MFT connector (50 MiB).
-pub const MAX_MFT_OBJECT_BYTES: usize = 50 * 1024 * 1024;
+/// The time to move files of this size: at least 30 seconds, and 1 MiB in a second.
+pub(crate) fn time_to_move(bytes: usize) -> Duration {
+    Duration::from_secs(30 + (bytes >> 20) as u64)
+}
+
+/// The time to fetch these files from a file server.
+fn time_to_fetch(files: &[RemoteMftObject]) -> Duration {
+    let sizes = files.iter().map(|file| file.size.unwrap_or(0));
+    REMOTE_FETCH_TIMEOUT.max(time_to_move(sizes.sum::<u64>() as usize))
+}
 /// Maximum number of objects fetched in a single connector sweep.
 pub const MAX_MFT_SWEEP_ITEMS: usize = 64;
 
@@ -506,7 +515,7 @@ pub async fn sharepoint_download_item(
     let mut resp = http
         .get(&url)
         .bearer_auth(bearer_token)
-        .timeout(Duration::from_secs(30))
+        .timeout(time_to_move(largest_file()))
         .send()
         .await
         .context("SharePoint download request failed")?;
@@ -524,7 +533,7 @@ pub async fn sharepoint_download_item(
         }
         resp = http
             .get(&location)
-            .timeout(Duration::from_secs(30))
+            .timeout(time_to_move(largest_file()))
             .send()
             .await
             .context("SharePoint redirected download failed")?;
@@ -534,8 +543,8 @@ pub async fn sharepoint_download_item(
     }
     let mut data = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
-        if data.len().saturating_add(chunk.len()) > MAX_MFT_OBJECT_BYTES {
-            bail!("SharePoint file exceeds {MAX_MFT_OBJECT_BYTES}-byte limit");
+        if data.len().saturating_add(chunk.len()) > largest_file() {
+            bail!("SharePoint file exceeds {}-byte limit", largest_file());
         }
         data.extend_from_slice(&chunk);
     }
@@ -577,7 +586,7 @@ pub async fn sharepoint_upload_item(
         .put(&url)
         .bearer_auth(bearer_token)
         .header("content-type", "application/octet-stream")
-        .timeout(Duration::from_secs(30))
+        .timeout(time_to_move(bytes.len()))
         .body(bytes.to_vec())
         .send()
         .await
@@ -592,9 +601,9 @@ pub async fn sharepoint_upload_item(
 // 2. SFTP Batch Connector (OpenSSH `sftp`, zero shell interpolation)
 // ============================================================================
 
-/// Timeout for one SFTP or SMB session that only lists, deletes, or uploads a single file.
+/// Timeout for one SFTP or SMB session that only lists or deletes.
 const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-/// Timeout for one SFTP or SMB session that downloads a batch of files.
+/// The least time for one SFTP or SMB session that downloads a batch of files.
 const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 async fn run_sftp_batch(
@@ -833,7 +842,7 @@ pub async fn sftp_fetch_files(
         commands.push_str(&format!("-get -- \"{}\" {dest}\n", file.remote_key));
     }
     let batch = sftp_inbound_batch(cfg, &commands)?;
-    let download = run_sftp_batch(cfg, &batch, REMOTE_FETCH_TIMEOUT);
+    let download = run_sftp_batch(cfg, &batch, time_to_fetch(files));
     let output = within_listed_size(download, files, dest_dir).await?;
     Ok(parse_sftp_listing(&output))
 }
@@ -865,7 +874,8 @@ pub async fn sftp_push_file(
         bail!("Unsafe SFTP destination path");
     }
     let batch = format!("put -- \"{}\" \"{remote_dest}\"\n", local_src.display());
-    run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
+    let size = tokio::fs::metadata(local_src).await?.len();
+    run_sftp_batch(cfg, &batch, time_to_move(size as usize)).await?;
     Ok(())
 }
 
@@ -1020,7 +1030,7 @@ pub async fn smb_fetch_files(
         let dest = quoted_local_path(&dest_dir.join(idx.to_string()))?;
         commands.push_str(&format!("get \"{}\" {dest}; ", file.remote_key));
     }
-    let download = smb_inbound(cfg, password, &commands, REMOTE_FETCH_TIMEOUT);
+    let download = smb_inbound(cfg, password, &commands, time_to_fetch(files));
     within_listed_size(download, files, dest_dir).await
 }
 
@@ -1060,7 +1070,8 @@ pub async fn smb_push_file(
         format!("{out_dir}/{safe_name}")
     };
     let commands = format!("put \"{}\" \"{remote_rel}\"", local_src.display());
-    run_smbclient(cfg, password, "", &commands, REMOTE_COMMAND_TIMEOUT).await?;
+    let size = tokio::fs::metadata(local_src).await?.len();
+    run_smbclient(cfg, password, "", &commands, time_to_move(size as usize)).await?;
     Ok(())
 }
 
@@ -1076,7 +1087,7 @@ pub const TOO_LARGE_PROBLEM: &str = "file exceeds the connector size limit";
 
 /// Whether the server lists a file as larger than a connector will download.
 pub fn is_too_large(file: &RemoteMftObject) -> bool {
-    file.size.is_some_and(|s| s > MAX_MFT_OBJECT_BYTES as u64)
+    file.size.is_some_and(|s| s > largest_file() as u64)
 }
 
 /// Whether a remote name follows a common convention for an upload still in progress.

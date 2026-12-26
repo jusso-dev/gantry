@@ -178,7 +178,7 @@ Add this condition to the role assignments of the people and applications that r
 - Archives, emails, and documents are opened, and what is in them is checked too. Markings are read as they are for transfers, with the Purview labels that your transfer policies map.
 - Cloud lookups such as VirusTotal are not used, because they would send something about every file outside.
 
-**Not scanned** means that Gantry cannot vouch for a file: it is larger than the limit (100 MiB), locked with a password, could not be read, or an engine did not answer. The entry says why. If the cause was not the file, the next run tries again.
+**Not scanned** means that Gantry cannot vouch for a file: it is larger than the limit (100 MiB, unless [`--max-file-mib`](reference/CONFIGURATION.md) says otherwise), locked with a password, could not be read, or an engine did not answer. The entry says why. If the cause was not the file, the next run tries again.
 
 ## Limits
 

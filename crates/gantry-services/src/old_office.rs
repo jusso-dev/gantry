@@ -365,7 +365,7 @@ fn workbook(book: &[u8]) -> Option<OldOfficeText> {
                 let font = usize::from(u16_at(data, 0)?);
                 // There is no font with the number 4.
                 let font = if font > 4 { font - 1 } else { font };
-                styles.push(Some(font).filter(|_| !has_ground));
+                styles.push((!has_ground).then_some(font));
             }
             _ => {}
         }

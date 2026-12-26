@@ -85,11 +85,15 @@ impl BodyError for axum::extract::rejection::BytesRejection {
 impl ApiError {
     /// `what` could not be read, because it is too large or because the request is malformed.
     pub(crate) fn unreadable(what: &str, err: impl BodyError) -> Self {
-        let message = format!("Failed reading {what}: {err}");
         if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            ApiError::PayloadTooLarge(message)
+            let most = gantry_services::cdr::largest_file() >> 20;
+            let hint = match what {
+                "the JSON body" => String::new(),
+                _ => format!(". This server takes files of up to {most} MiB"),
+            };
+            ApiError::PayloadTooLarge(format!("Failed reading {what}: it is too large{hint}"))
         } else {
-            ApiError::BadRequest(message)
+            ApiError::BadRequest(format!("Failed reading {what}: {err}"))
         }
     }
 }

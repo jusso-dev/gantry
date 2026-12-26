@@ -341,7 +341,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
             },
             { cells: ['Login body', '8 KiB', '`POST /api/v4/auth/login`'] },
             { cells: ['Request time', '15 s', 'Paths starting `/api/v4/auth/` or `/api/v4/user/`'] },
-            { cells: ['Request time', '120 s', 'All other `/api/` paths'] },
+            { cells: ['Request time', '145 s, and more if `--max-file-mib` is larger', 'All other `/api/` paths'] },
             {
               cells: [
                 'Request time',

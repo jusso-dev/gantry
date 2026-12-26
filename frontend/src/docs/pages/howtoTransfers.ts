@@ -89,7 +89,7 @@ export const PAGES: DocPage[] = [
           'The directional policy does not allow this direction, or requires human approval for it.',
           'The Gatekeeper profile does not allow the file.',
           'Mark urgent was ticked (reason `manual_hold`).',
-          'The inline malware scan was skipped because the payload is larger than 10 MiB.',
+          'The malware scan did not read all of the file.',
           'Decryption failed.',
           'Content inspection found classification marking, MIP label, RMS, dirty-word, caveat or structured-data issues.',
           'Under `one-way-low-to-high`, CDR could not clean or sanitise the file, or DLP found a match.',

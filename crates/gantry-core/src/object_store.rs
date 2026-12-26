@@ -19,10 +19,11 @@ use sha2::Digest;
 
 use crate::mft_connectors::{
     check_endpoint, hmac_sha256_raw, is_this_machine, resolve_mft_secret, sanitize_leaf_filename,
-    sha256_hex_bytes, uri_encode_aws, validate_mft_config, RemoteMftObject,
+    sha256_hex_bytes, time_to_move, uri_encode_aws, validate_mft_config, RemoteMftObject,
 };
 
 const QUICK: Duration = Duration::from_secs(20);
+/// The least time for a file.
 const TRANSFER: Duration = Duration::from_secs(120);
 const AZURE_VERSION: &str = "2021-12-02";
 /// The most tags that both clouds keep on an object.
@@ -152,7 +153,7 @@ impl<'a> ObjectStore<'a> {
     /// Read an object, unless it is larger than `most` bytes.
     pub async fn get(&self, key: &str, most: usize) -> Result<StoredObject> {
         let mut ask = Ask::new(Method::GET, Some(key));
-        ask.time = TRANSFER;
+        ask.time = TRANSFER.max(time_to_move(most));
         let mut answer = accepted(self.send(ask).await?, "read the object").await?;
         let header = |name: &str| {
             let value = answer.headers().get(name)?.to_str().ok()?;
@@ -178,7 +179,7 @@ impl<'a> ObjectStore<'a> {
 
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
         let mut ask = Ask::new(Method::PUT, Some(key));
-        ask.time = TRANSFER;
+        ask.time = TRANSFER.max(time_to_move(bytes.len()));
         ask.body = bytes;
         if matches!(self.login, Login::Azure(_)) {
             ask.headers
@@ -323,7 +324,7 @@ pub async fn azure_put_to(
         ensure_azure_host(&host)?;
     }
     let mut ask = Ask::new(Method::PUT, Some(&key));
-    ask.time = TRANSFER;
+    ask.time = TRANSFER.max(time_to_move(bytes.len()));
     ask.body = bytes;
     ask.headers
         .push(("x-ms-blob-type", "BlockBlob".to_string()));

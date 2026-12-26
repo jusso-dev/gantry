@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { bytesToSize, formatTimestamp, truncateHash } from '../lib/format';
+import { setLargestFile, whyTooLarge } from '../lib/largestFile';
 
 interface PublicShareMeta {
   entity_name: string;
@@ -20,7 +21,8 @@ interface PublicShareMeta {
   filename: string | null;
   expires_at: string;
   has_passphrase: boolean;
-  remaining_uses: number | null;
+    remaining_uses: number | null;
+  max_file_size: number;
 }
 
 interface PublicUploadReceipt {
@@ -100,12 +102,18 @@ export function PublicSharePage() {
       setActionError('This dropbox requires a passphrase.');
       return;
     }
+        const fd = new FormData();
+    fd.append('file', selectedFile, selectedFile.name);
+    setLargestFile(meta?.max_file_size);
+    const problem = whyTooLarge(fd);
+    if (problem) {
+      setActionError(problem);
+      return;
+    }
     setUploading(true);
     setActionError(null);
     setReceipt(null);
     try {
-      const fd = new FormData();
-      fd.append('file', selectedFile, selectedFile.name);
       const headers: Record<string, string> = {};
       if (passphrase.trim()) {
         headers['X-Share-Passphrase'] = passphrase.trim();

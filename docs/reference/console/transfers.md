@@ -346,7 +346,7 @@ The form always sends `kind: "watched_folder"` for new connectors. There is no k
    - Blocked: error toast `Transfer "<file>" was blocked by policy.`; `Outcome: blocked`. The item is stored as `rejected`.
    - Request error: error toast with the backend message, and the same message in a red box above **Submit transfer**.
 
-A transfer is held (not released) when any of these is true: the directional policy does not allow it; the policy requires human approval for this direction; Gatekeeper does not allow it; **Mark urgent** is ticked; the inline malware scan was skipped (payload larger than 10 MiB); decryption failed; or content inspection found marking, MIP label, RMS, dirty-word, caveat or structured-data issues. Under `one-way-low-to-high` (CDR and DLP required), a file that CDR cannot clean or sanitise, or that has a DLP match, is held.
+A transfer is held (not released) when any of these is true: the directional policy does not allow it; the policy requires human approval for this direction; Gatekeeper does not allow it; **Mark urgent** is ticked; the malware scan did not read all of the file; decryption failed; or content inspection found marking, MIP label, RMS, dirty-word, caveat or structured-data issues. Under `one-way-low-to-high` (CDR and DLP required), a file that CDR cannot clean or sanitise, or that has a DLP match, is held.
 
 After a successful submit the queue is reloaded in the background.
 

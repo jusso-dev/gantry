@@ -40,6 +40,7 @@ import type {
 } from './types';
 
 import { describeActivity } from '../lib/activity';
+import { setLargestFile, whyTooLarge } from '../lib/largestFile';
 
 /** Fired when the server says a request needs a sign-in, so the app can check whether the session ended. */
 export const SIGN_IN_NEEDED_EVENT = 'gantry:sign-in-needed';
@@ -100,7 +101,9 @@ export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Pro
 
   let payload: BodyInit | undefined;
   if (body !== undefined && body !== null) {
-    if (body instanceof FormData) {
+        if (body instanceof FormData) {
+      const problem = whyTooLarge(body);
+      if (problem) throw new ApiError(413, problem);
       payload = body;
     } else if (typeof body === 'string') {
       headers['Content-Type'] = headers['Content-Type'] ?? 'text/plain';
@@ -165,7 +168,11 @@ export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Pro
 // ============================================================================
 
 export const authApi = {
-  whoami: () => apiRequest<WhoAmIResponse>('/api/v4/user/whoami/'),
+    whoami: async () => {
+    const me = await apiRequest<WhoAmIResponse>('/api/v4/user/whoami/');
+    setLargestFile(me.system_config?.max_file_size);
+    return me;
+  },
   mfaStatus: () => apiRequest<{ enabled: boolean }>('/api/v4/auth/mfa/status'),
   login: (
     user: string,

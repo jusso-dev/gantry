@@ -268,6 +268,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 | `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require a second factor for reviewing transfers and for changes by administrators. |
 | `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | Addresses and CIDR ranges, comma-separated | Unset | Load balancers and reverse proxies whose `X-Forwarded-For` header is believed. |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | Minutes | `15` | Sign people out after this long without activity. `0` sets no limit. |
+| `--max-file-mib` | `GANTRY_MAX_FILE_MIB` | MiB, 1 to 2048 | `100` | Largest file that is taken. |
 | `--look-back-days` | `GANTRY_LOOK_BACK_DAYS` | Days | `365` | Remember this long which files went out, to tell people if one turns out to be malicious. `0` remembers nothing. |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | Folder | Unset (`/usr/share/gantry/ocr` in the container) | Read the text in pictures and scanned pages, using the models in this folder. |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | Seconds | `30` | Time allowed for the pictures in one file. |
@@ -328,6 +329,15 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - Keyboard and pointer input counts as activity. Requests that an open page makes by itself do not: the console marks them with `X-Gantry-Background`.
 - Live updates (WebSocket) stop within 5 seconds of the session ending.
 - A script that uses a session cookie keeps its session alive with every request it sends.
+
+### `--max-file-mib` / `GANTRY_MAX_FILE_MIB`
+
+- Covers uploads, transfers, shares, drives, connectors, storage scans, and the ICAP gateway. The mail gateway takes messages of up to 25 MiB, and a bundle for a data diode has at most 32 MiB.
+- CDR policies in which nobody changed **Max Input Size** (100 MiB) follow it. In the others, that size still counts.
+- Files are held in memory while they are checked. A video needs about twelve times its size for that, so 12 GB for one of 1 GB, and two at the same time need twice as much. It takes about 45 seconds for each GB on a fast computer.
+- Requests may take longer the larger this is: 120 seconds, and one more for every 4 MiB. A proxy in front of Gantry needs the same limits for the size and the time.
+- Some checks only read the first part of a file, such as 32 MiB of text. If something is left unread, the file is held for review. Videos, sound, and pictures are read in full, because only their notes have text.
+- SharePoint takes files of up to 250 MB from Gantry.
 
 ### `--look-back-days` / `GANTRY_LOOK_BACK_DAYS`
 
@@ -1044,7 +1054,7 @@ Listed so that operators do not look for options that do not exist.
 | :--- | :--- | :--- |
 | Alert retention | 90 days | `crates/gantry-core/src/config.rs` |
 | Default submission retention | 30 days | same |
-| Maximum file size (unless `params.ignore_size`) | 100 MiB | same |
+
 | Concurrent submissions | 16 | same |
 | Concurrent services per file | 8 | same |
 | Housekeeping interval | 60 s | same |
@@ -1052,9 +1062,9 @@ Listed so that operators do not look for options that do not exist.
 | Default extraction depth / files | 5 / 100 | same |
 | Session lifetime | 86,400 s (24 h) | `crates/gantry-server/src/state.rs` |
 | Concurrent Argon2 jobs / WebSocket connections / packing jobs | 8 / 128 / 4 | same |
-| API request body limit / upload limit | 1 MiB / 100 MiB | `crates/gantry-server/src/lib.rs` |
+| API request body limit, except for files | 1 MiB | `crates/gantry-server/src/lib.rs` |
 | Concurrent CDR workers | 8 | `crates/gantry-server/src/cdr_sandbox.rs` |
-| Sandbox payload limit | 256 MiB | same |
+| Memory of a sandbox worker (Linux) | 512 MiB, or 256 MiB and four times the file if that is more | same |
 | ICAP connections | 100 | `crates/gantry-server/src/icap.rs` |
 | SMTP gateway Gatekeeper profile | `email-gateway` | `crates/gantry-server/src/main.rs` |
 | Rate-limit window | 60 s | `crates/gantry-server/src/enterprise_auth.rs` |

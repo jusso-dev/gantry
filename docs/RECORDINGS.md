@@ -32,6 +32,10 @@ If an index points outside the recording, or two parts are in the same place, th
 - **What was cut away.** Many phones and editors only note where a video starts and ends, and what part of a picture is shown. The rest is still in the file. Gantry says so with `MEDIA-CUT`, and leaves it. Export the recording again to get rid of it.
 - **The data for the decoder.** Gantry checks how it is divided, and does not decode it. A fault in a player that a damaged picture sets off is not fixed by this. AV1 and VP9 can have notes between the pictures too, and those stay.
 
+## Large recordings
+
+A video of a minute can have 100 MB, which is the most that Gantry takes unless [`--max-file-mib`](reference/CONFIGURATION.md) allows more, up to 2 GB. Transfers check them in full: the marking check and the YARA rules read the start of a large recording and everything in it that is not a picture or a sound. The virus scanners that you connected get the whole file, and have their own limits.
+
 ## Settings
 
 Under **Video, Sound & Phone Pictures** in [Policies](reference/console/policies.md):

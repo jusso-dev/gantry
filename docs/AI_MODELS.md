@@ -61,7 +61,7 @@ Under **AI Models** in [Policies](reference/console/policies.md):
 
 ## Large models
 
-Gantry takes files up to 100 MB through its pages, API, and gateways. Check larger ones where they are, for example on the computer that writes the disk for a closed network. Only what is needed is read, so it takes a moment for any size:
+Gantry takes files up to 100 MB through its pages, API, and gateways, and up to 2 GB with [`--max-file-mib`](reference/CONFIGURATION.md). Check larger ones where they are, for example on the computer that writes the disk for a closed network. Only what is needed is read, so it takes a moment for any size:
 
 ```bash
 gantry --check-model /models            # a file, or every model in a folder

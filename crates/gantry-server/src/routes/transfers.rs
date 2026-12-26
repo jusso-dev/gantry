@@ -63,7 +63,6 @@ use crate::smtp_gateway::with_extension_of;
 use crate::state::{AppState, SecondFactorFor};
 
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
-const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 120;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub(crate) const MAX_CONNECTOR_SWEEP_FILES: usize = 32;
 /// A watched file must be this old before a scheduled sweep takes it, so a copy still in progress
@@ -1529,7 +1528,7 @@ pub async fn submit_transfer(
             scoped_key,
             &request_hash,
             Utc::now(),
-            IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
+            crate::seconds_per_request() as i64,
         )? {
             if existing.request_hash != request_hash {
                 return Err(ApiError::Conflict(
@@ -3028,6 +3027,7 @@ pub async fn public_share_info(
         true
     };
 
+    let largest = state.engine.config().max_file_size;
     if passphrase_verified {
         ok_no_store(json!({
             "entity_name": share.entity_name,
@@ -3037,6 +3037,7 @@ pub async fn public_share_info(
             "expires_at": share.expires_at,
             "has_passphrase": share.has_passphrase,
             "remaining_uses": remaining_uses,
+            "max_file_size": largest,
         }))
     } else {
         ok_no_store(json!({
@@ -3047,6 +3048,7 @@ pub async fn public_share_info(
             "expires_at": share.expires_at,
             "has_passphrase": share.has_passphrase,
             "remaining_uses": remaining_uses,
+            "max_file_size": largest,
         }))
     }
 }

@@ -257,7 +257,7 @@ Subtitle: "Parser guardrails protecting worker threads against zip bombs, stream
 | `Max Expansion Ratio` | 2–10,000 | 100 | 1.0 – 10,000; must be finite and ≥ 1.0, otherwise 400 `sys.max_expansion_ratio must be a finite number >= 1.0` | "Abort inflation if uncompressed-to-compressed ratio exceeds this threshold." |
 | `Wall-Clock Timeout (secs)` | 1–600 | 30 | 1–600 | "Hard wall-clock budget for completing reconstruction of a single file." |
 
-Every server preset uses the same `sys` limits (`SysPolicyLimits::default()`). The HTTP upload cap for `/api/v4/cdr/protect` is separate, at 100 MiB. A file larger than `Max Input Size` is not refused at upload. Instead the engine returns outcome `Disallowed` with item `9001 SYS-TOOLARGE`.
+Every server preset uses the same `sys` limits (`SysPolicyLimits::default()`). A `Max Input Size` of 100 MiB stands for what [`--max-file-mib`](../CONFIGURATION.md) allows. A file larger than `Max Input Size` is not refused at upload. Instead the engine returns outcome `Disallowed` with item `9001 SYS-TOOLARGE`.
 
 ### Number-field behaviour
 

@@ -58,7 +58,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'If the evaluation fails',
-            body: 'A red banner and an error toast show the reason. Common causes: no file or blank paste (nothing is sent); profile not found (404, for example a deleted profile); the profile names a CDR or DLP policy that does not exist (404); payload over 10 MiB (413 — the console cannot send `run_scan=true`, so files between 10 MiB and 100 MiB cannot be evaluated from this page); payload over the 100 MiB maximum (413).',
+            body: 'A red banner and an error toast show the reason. Common causes: no file or blank paste (nothing is sent); profile not found (404, for example a deleted profile); the profile names a CDR or DLP policy that does not exist (404);  file larger than the server takes (413).',
           },
         ],
       },

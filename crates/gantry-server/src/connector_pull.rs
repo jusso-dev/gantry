@@ -14,10 +14,11 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use gantry_core::{
     claimed_file, is_claimed, is_partial_upload_name, is_too_large, local_name_for_remote,
-    remote_file_problem, resolve_mft_secret, ObjectStore, RemoteMftObject, MAX_MFT_OBJECT_BYTES,
-    MAX_MFT_SWEEP_ITEMS, TOO_LARGE_PROBLEM,
+    remote_file_problem, resolve_mft_secret, ObjectStore, RemoteMftObject, MAX_MFT_SWEEP_ITEMS,
+    TOO_LARGE_PROBLEM,
 };
 use gantry_models::{ConnectorKind, MftEndpointConfig, TransferConnector};
+use gantry_services::cdr::largest_file;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -292,7 +293,7 @@ impl Pull<'_> {
             .await?;
 
         for file in wanted {
-            let fetched = store.get(&file.remote_key, MAX_MFT_OBJECT_BYTES).await;
+            let fetched = store.get(&file.remote_key, largest_file()).await;
             if !self
                 .stage(&file, fetched.map(|object| object.bytes))
                 .await?
@@ -350,7 +351,7 @@ impl Pull<'_> {
         let password = password.as_deref();
 
         let mut wanted: Vec<RemoteMftObject> = Vec::new();
-        let mut budget = MAX_SWEEP_BYTES;
+        let mut budget = MAX_SWEEP_BYTES.max(largest_file() as u64);
         let listed = self.list_file_server(password).await?;
         for file in self.failed_last(listed) {
             if is_partial_upload_name(&file.remote_key) {

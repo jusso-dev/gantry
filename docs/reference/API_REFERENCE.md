@@ -231,14 +231,14 @@ Routes are registered without trailing slashes. The router is wrapped in `Normal
 | Limit | Value | Where |
 |---|---|---|
 | Default request body | 1 MiB (`DEFAULT_API_BODY_LIMIT_BYTES`) | every route not listed below |
-| Upload routes | 100 MiB (`MAX_BODY_SIZE_BYTES`) | `POST /api/v4/submit`, `POST /api/v4/ingest`, `POST /api/v4/cdr/protect`, `POST /api/v4/gatekeeper/evaluate`, `POST /api/v4/dlp/scan`, `POST /api/v4/sbom/assess`, `POST /api/v4/feeds/import`, `POST /api/v4/transfer/submit`, `POST /api/v4/diode/ingest`, `POST /api/v4/gatekeeper/structured/validate`, `POST /api/v4/gatekeeper/structured/sanitize`, `POST /api/v4/public/share/{token}/upload`, `GET`/`PUT /api/v1/service/file/{sha256}` |
+| Upload routes | 100 MiB, or what [`--max-file-mib`](CONFIGURATION.md) says, and 1 MiB for what is around the file | `POST /api/v4/submit`, `POST /api/v4/ingest`, `POST /api/v4/cdr/protect`, `POST /api/v4/gatekeeper/evaluate`, `POST /api/v4/dlp/scan`, `POST /api/v4/sbom/assess`, `POST /api/v4/feeds/import`, `POST /api/v4/transfer/submit`, `POST /api/v4/diode/ingest`, `POST /api/v4/gatekeeper/structured/validate`, `POST /api/v4/gatekeeper/structured/sanitize`, `POST /api/v4/public/share/{token}/upload`, `GET`/`PUT /api/v1/service/file/{sha256}` |
 | Login | 8 KiB | `POST /api/v4/auth/login` |
 | Request time | 15 s | paths starting `/api/v4/auth/` or `/api/v4/user/` |
 | Request time | 420 s | `/api/v4/ingest`, where the caller may give the scan up to 300 s |
-| Request time | 120 s | all other `/api/` paths |
+| Request time | 145 s, and more if `--max-file-mib` is larger: 1 s for every 4 MiB | all other `/api/` paths |
 | Request time | none | `/api/v4/ws/*`, `/healthz`, `/readyz`, `/metrics`, static files |
 
-A timeout returns HTTP 408 with the envelope and the message `Request timed out` (`lib.rs:194-217`). Handlers may enforce further limits (for example the engine's `max_file_size`, which defaults to 100 MiB).
+A timeout returns HTTP 408 with the envelope and the message `Request timed out` (`lib.rs:194-217`). Below, 100 MiB stands for what `--max-file-mib` says. `GET /api/v4/user/whoami` has the limit of a server in bytes, as `system_config.max_file_size`.
 
 ### 3.5 Rate limiting
 
@@ -1110,8 +1110,8 @@ Sources: `crates/gantry-server/src/routes/{submit,ingest,submission,file}.rs`.
 | Limit | Value | Error |
 |---|---|---|
 | Request body, default | 1 MiB | — |
-| Request body, `POST /api/v4/submit` and `POST /api/v4/ingest` | 100 MiB (`MAX_BODY_SIZE_BYTES`) | — |
-| Request time, any `/api/` path | 120 s | 408 `Request timed out` (enveloped) |
+| Request body, `POST /api/v4/submit` and `POST /api/v4/ingest` | 100 MiB | — |
+| Request time, any `/api/` path | 145 s | 408 `Request timed out` (enveloped) |
 | Per-IP rate limit, when configured | — | 429 `API rate limit exceeded (<n> req/min); retry after <s>s`, with `X-RateLimit-*` and `Retry-After` headers |
 
 **Verdict buckets** (`crates/gantry-models/src/common.rs:42-50`):
@@ -3793,7 +3793,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
   - `POST /api/v4/dlp/scan`
   - `POST /api/v4/sbom/assess`
   - `POST /api/v4/feeds/import`
-- **Request timeout.** All `/api/` paths have a 120 s handler budget. When it runs out, the response is 408 with `"Request timed out"` (`lib.rs:194-215`).
+- **Request timeout.** All `/api/` paths have a 145 s handler budget. When it runs out, the response is 408 with `"Request timed out"` (`lib.rs:194-215`).
 - **Auth extractors.**
   - `AuthUser`: any authenticated, active user. Accepts the session cookie `gantry_session`, the `X-User` + `X-Apikey` pair, or `Authorization: Bearer <apikey>`.
     - API keys need ACL `R` for GET/HEAD/OPTIONS and `W` for everything else. `E` or `C` satisfies any requirement.
@@ -4151,7 +4151,7 @@ Returns the decision and any releasable output.
 **Filename default:** `upload.bin`.
 
 **Scanning rule:**
-- If `run_scan` is not set and the payload is over 10 MiB (10,485,760 bytes), the request fails with 413. This stops callers padding files past the inline limit to skip scanning.
+
 - If `run_scan=false`, the threat score is 0, and the `malware_scan` stage is rewritten to `status: "skipped"` with `detail: "Malware scan skipped by explicit caller request"`.
 - Otherwise the file is scanned through `scan_ingress_for_user`:
   - `persist: Never`
@@ -4180,7 +4180,7 @@ Returns the decision and any releasable output.
 - `400 "Failed reading gatekeeper request body: <e>"`
 - `400 "Gatekeeper evaluate payload cannot be empty"`
 - `413 "Payload size <n> bytes exceeds maximum allowed <max> bytes"`
-- `413 "Payload size <n> bytes exceeds default inline Gatekeeper scan limit (10485760 bytes); pass run_scan=true to scan larger payloads"`
+
 - `404 "Gatekeeper profile '<name>' not found"` (explicitly named profile missing)
 - `404 "CDR policy '<name>' not found"`. The profile's CDR policy is missing; only `default` falls back to the preset.
 - `404 "DLP policy '<name>' not found"`. The profile's DLP policy is missing and is not a built-in name.
@@ -4269,7 +4269,7 @@ curl -sS -X POST "https://gantry.example/api/v4/gatekeeper/evaluate" \
 #### `POST /api/v4/dlp/scan`
 **Auth:** `AuthUser`. An API key needs `W`.
 **Purpose:** Runs a DLP scan on demand, with optional inline redaction.
-**Body limit:** 100 MiB, plus the engine's `max_file_size`. There is no 10 MiB rule here.
+**Body limit:** 100 MiB, plus the engine's `max_file_size`. 
 
 **Query parameters:**
 
@@ -5060,10 +5060,10 @@ Source: `crates/gantry-server/src/routes/transfers.rs`, with models in `crates/g
 - **Success envelope.** `{ "api_response": <data>, "api_error_message": "", "api_server_version": "<ver>", "api_status_code": 200 }`.
 - **Error envelope.** `{ "api_response": null, "api_error_message": "<msg>", "api_server_version": "<ver>", "api_status_code": <code> }`. Every 5xx message is replaced with `"Internal server error"`.
 - **Requests that cannot be read** are described in [3.2](#32-errors).
-- **Body limit.** The default is 1 MiB. `POST /api/v4/transfer/submit` and `POST /api/v4/public/share/{token}/upload` raise it to 100 MiB (`MAX_BODY_SIZE_BYTES`). Those two handlers also enforce `engine.config().max_file_size`, which defaults to 100 MiB (see `ensure_payload_bounds`).
+- **Body limit.** The default is 1 MiB. `POST /api/v4/transfer/submit` and `POST /api/v4/public/share/{token}/upload` raise it to 100 MiB. Those two handlers also enforce `engine.config().max_file_size`, which defaults to 100 MiB (see `ensure_payload_bounds`).
 - **Global middleware.** This applies to every `/api/` path:
   - an optional per-IP rate limit (429 `"API rate limit exceeded (N req/min); retry after Ss"`, with `X-RateLimit-*` and `Retry-After` headers)
-  - a 120-second request timeout (408 `"Request timed out"`)
+  - a 145-second request timeout (408 `"Request timed out"`)
   - a CSRF Origin check on mutating requests that carry a `gantry_session` cookie (or any mutating request when the server runs with `--no-auth`) and no explicit `Authorization: Bearer` or `X-User`/`X-Apikey` pair (403 `"Cross-origin state-changing request rejected by CSRF protection"`)
 - **`CallerAuth`.** This is `AuthUser` plus API-key ACL awareness. "Effective admin" means `is_admin` and either session-cookie auth or an API key holding `E` (or `C`).
 - **Role helpers (lines 843–859).**
@@ -5287,7 +5287,7 @@ Empty or whitespace-only values are ignored.
 | `callback_url` | string | no | — | Must pass `validate_callback_url`: `https://` only, no embedded credentials, no whitespace or control characters, not this machine or a cloud metadata service, no trailing dot, and the host has to be in `GANTRY_CALLBACK_ALLOWED_HOSTS`. It can be on your own network. |
 | `retention_days` | u32 | no | none (no expiry) | Clamped to 1..3650. Sets `expires_at`. |
 | `retention_purpose` | string | no | — | |
-| `run_scan` | bool | no | scan if the effective payload is ≤ 10 MiB | Multipart also accepts `scan_threat` as an alias. If `false`, or the payload is over 10 MiB, the scan is skipped and the item is held with `manual_hold`. |
+| `run_scan` | bool | no | `true` | Multipart also accepts `scan_threat` as an alias. If `false`, the scan is skipped and the item is held with `manual_hold`. |
 
 Multipart-only text field aliases: `name` (filename), `scan_threat` (run_scan), `password` or `file_password`.
 
@@ -5363,7 +5363,7 @@ The item is held when any of these is true:
 - 409:
   - `"Idempotency-Key already used with different request payload"`
   - `"Transfer with this Idempotency-Key is currently in progress; retry shortly"`
-- 408: request timeout after 120 s (middleware).
+- 408: request timeout after 145 s (middleware).
 
 **Behaviour notes**
 - **Idempotency.**
@@ -5753,7 +5753,8 @@ On the 10th failure the share is revoked and audit action `share.passphrase_lock
 
 **Headers:** `X-Share-Passphrase` (optional).
 
-**Response:** 200 with no-store headers. `api_response` = `{ "entity_name", "folder_label", "mode", "filename", "expires_at", "has_passphrase", "remaining_uses" }`.
+**Response:** 200 with no-store headers. `api_response` = `{ "entity_name", "folder_label", "mode", "filename", "expires_at", "has_passphrase", "remaining_uses", "max_file_size" }`.
+- `max_file_size` is the largest file that can be sent, in bytes.
 - `remaining_uses` is `max_uses - use_count`, or `null` when the share is unlimited.
 - On a passphrase-protected share requested without the header, `entity_name` and `folder_label` are `""` and `filename` is `null`.
 
@@ -5831,7 +5832,7 @@ The detailed Gatekeeper decision is deliberately left out.
   - source classification: the unrestricted level
   - target classification: the share's `classification`
   - Gatekeeper profile: the share's `profile_name`
-  - malware scan: inline when the payload is ≤ 10 MiB; larger files are held with `manual_hold`
+  - malware scan: a file that could not be scanned in full is held with `manual_hold`
 - **Hold conditions** are the same as for submit, except that `urgent` does not apply.
 - **When held,** a TransferQuarantineItem is created with:
   - `source_domain` `EXTERNAL:<entity_name>`, `target_domain` `INTERNAL`
@@ -5895,9 +5896,9 @@ curl -sS -o released.pdf \
 - **Success envelope.** Handlers that return `ok(..)` produce the standard envelope `{api_response, api_error_message, api_server_version, api_status_code}` with HTTP 200. Handlers marked **no-store** use `ok_no_store` (`transfers.rs:1149`). These also send `Content-Type: application/json`, `Cache-Control: no-store, no-cache, must-revalidate` and `Pragma: no-cache`.
 - **Errors.** `ApiError` renders as the error envelope. Any 5xx message is replaced with `"Internal server error"`. Some `ApiError::Internal` texts appear below; clients never see them. Malformed JSON parsed with `serde_json::from_slice` (only in `mfa_enroll`) gives 400 `"Invalid JSON payload: <serde error>"`. The other endpoints use axum's `Json<T>` extractor. Its rejections (missing `Content-Type: application/json`, bad syntax, wrong types, unknown enum values) are axum's default plain-text responses, not the envelope. No custom rejection handler exists in `gantry-server`.
 - **CSRF.** Middleware applies to POST, PUT and DELETE (`lib.rs:134-192`). If the request carries a `gantry_session` cookie (or the server runs `--no-auth`) and has no explicit token (`Authorization: Bearer …`, or both `X-User` and `X-Apikey`), then any `Origin` header must match `Host` or `GANTRY_CORS_ORIGINS`. Otherwise the response is 403 `"Cross-origin state-changing request rejected by CSRF protection"`, or 403 `"Malformed Origin header rejected by CSRF protection"`.
-- **Timeouts.** `/api/v4/auth/*` routes get 15 s. All other routes here get 120 s. On expiry the response is 408 `"Request timed out"`.
+- **Timeouts.** `/api/v4/auth/*` routes get 15 s. All other routes here get 145 s. On expiry the response is 408 `"Request timed out"`.
 - **Per-IP API rate limiter.** Applies to all `/api/` paths when enabled. Over the limit gives 429 `"API rate limit exceeded (<n> req/min); retry after <s>s"` with `X-RateLimit-*` and `Retry-After` headers.
-- **Body limits.** The default is 1 MiB. Only `POST /api/v4/diode/ingest`, `/api/v4/gatekeeper/structured/validate` and `/api/v4/gatekeeper/structured/sanitize` raise it to 100 MiB (`MAX_BODY_SIZE_BYTES`).
+- **Body limits.** The default is 1 MiB. Only `POST /api/v4/diode/ingest`, `/api/v4/gatekeeper/structured/validate` and `/api/v4/gatekeeper/structured/sanitize` raise it to 100 MiB.
 - **`AdminUser` failures.** 403 `"Administrator privileges required"`, or 403 `"API key lacks required 'E' (extended/admin) ACL"`. In `--no-auth` mode every extractor resolves to the stored `admin` user, or a fallback admin.
 - **Identifier rule** (`validate_identifier_name`, `transfers.rs:99`). The value is trimmed and must be 1–64 characters of ASCII alphanumerics, `-` or `_`. Otherwise: 400 `"<Label> name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"`.
 - **Callback webhooks.** None of these endpoints sends a status callback, so `GANTRY_CALLBACK_SECRET` is not used here. Quarantine items created by connectors have `callback_url: null`.
@@ -6046,7 +6047,7 @@ All fields default (`#[serde(default)]`).
 - **File selection.** Regular files only (symlinks skipped), sorted, at most 32 per run. Each is opened with `O_NOFOLLOW` and size-checked to 1..=`max_file_size` (engine config).
 - **Live re-check.** Before each file and again before release, the connector is re-read. If it was deleted, disabled, or its `profile_name`, `directional_policy_name`, `classification` or `target_classification` changed, the sweep stops (`break`) without an error.
 - **Classification lift.** If the file's SHA-256 already exists in the file registry, the source classification is raised to the higher of the two. If the markings are incomparable, the file is held with reason `directional_blocked`.
-- **Inline malware scan.** Runs only for effective bytes ≤ 10 MiB (`DEFAULT_INLINE_SCAN_LIMIT_BYTES`). A larger file or a scan error holds the file with `manual_hold`.
+- **Malware scan.** Runs for every file, for 30 s and one more for every 4 MiB. A scan that fails or does not finish holds the file with `manual_hold`.
 - **Release condition.** Directional allowed, no human approval required, Gatekeeper allowed, scan not skipped, no lift error, no decrypt failure, and no content hold reasons or block recommendation.
 - **Release output.** File name `<first 8 hex of input sha256>_<sanitised name>`, written atomically. If `remote_outbound_path` is set, the file is pushed (S3 put; SharePoint upload; SFTP to `<prefix>/<out_name>`; SMB via `smbclient`).
 - **Quarantine.** The original bytes are written as `tx-<16 hex>_<sanitised name>` in `quarantine_dir`. A `TransferQuarantineItem` is created with `submitter` = `connector:<id>`, `sponsor` = the admin username, and status `rejected` if content inspection recommends a block, otherwise `pending_review`. `required_approvals` comes from the directional policy (clamped 1..=10).
@@ -6968,8 +6969,8 @@ Source: `crates/gantry-server/src/routes/system.rs`.
 - **Not enveloped.** `GET /healthz`, `GET /readyz`, `GET /metrics` and `GET /api/v1/service/file/{sha256}` return raw bodies.
 - **Requests that cannot be read** are described in [3.2](#32-errors).
 - **Trailing slashes** are normalised. `/api/v4/user/list` and `/api/v4/user/list/` resolve to the same route (`crates/gantry-server/src/lib.rs:311-313`).
-- **Body limit.** The default is 1 MiB. `GET` and `PUT /api/v1/service/file/{sha256}` allow up to 100 MiB (`MAX_BODY_SIZE_BYTES`, `lib.rs:46-48`; `routes/mod.rs:429-434`).
-- **Request timeout.** Paths starting `/api/v4/auth/` or `/api/v4/user/` have 15 s. All other `/api/` paths have 120 s, except `/api/v4/ws/`, which has none. `/healthz`, `/readyz` and `/metrics` have no timeout. A timeout returns status 408 in the envelope with message `Request timed out` (`lib.rs:195-216`).
+- **Body limit.** The default is 1 MiB. `GET` and `PUT /api/v1/service/file/{sha256}` allow up to 100 MiB.
+- **Request timeout.** Paths starting `/api/v4/auth/` or `/api/v4/user/` have 15 s. All other `/api/` paths have 145 s, except `/api/v4/ws/`, which has none. `/healthz`, `/readyz` and `/metrics` have no timeout. A timeout returns status 408 in the envelope with message `Request timed out` (`lib.rs:195-216`).
 - **Rate limiting.** The limit is `GANTRY_API_RATE_LIMIT_RPM` requests per minute (default `600`; `0` disables it), counted per peer IP. It applies to `/api/*` (excluding `/api/v4/ws/*`), `/metrics` and `/readyz`, but not to `/healthz`. When exceeded, the response is 429 `API rate limit exceeded ({limit} req/min); retry after {n}s`, with headers `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, `X-RateLimit-Reset` and `Retry-After`. Successful responses that were rate-limit checked also carry the three `X-RateLimit-*` headers (`lib.rs:89-131, 217-228`).
 - **CSRF check.** It applies to non-GET/HEAD/OPTIONS requests that carry a `gantry_session` cookie, or to any such request in `--no-auth` mode, unless one of these explicit tokens is present:
   - `Authorization: Bearer <token>`
@@ -7781,7 +7782,7 @@ curl -fsS -X POST https://gantry.example/api/v1/service/task \
 These routes sit behind the same server-wide middleware as the rest of the API (`crates/gantry-server/src/lib.rs`):
 
 - **Body limit:** the default is 1 MiB (`DEFAULT_API_BODY_LIMIT_BYTES`, lib.rs:48). `/api/v4/mcp` does not raise it (routes/mod.rs:436).
-- **Request timeout:** 120 s for `/api/*` paths. WebSocket paths (`/api/v4/ws/*`) have no timeout (lib.rs:197-206). A timeout returns HTTP 408 with the standard envelope and the message `"Request timed out"`.
+- **Request timeout:** 145 s for `/api/*` paths. WebSocket paths (`/api/v4/ws/*`) have no timeout (lib.rs:197-206). A timeout returns HTTP 408 with the standard envelope and the message `"Request timed out"`.
 - **Rate limit:** limiting is per peer IP and applies only when `api_rate_limit_rpm > 0`. It covers `/api/*`, except `/api/v4/ws/*`, plus `/metrics` and `/readyz` (lib.rs:92-96). Over the limit you get HTTP 429 with `x-ratelimit-limit`, `x-ratelimit-remaining: 0`, `x-ratelimit-reset` and `retry-after`.
 - **CSRF check:** this applies to mutating methods (anything except GET, HEAD and OPTIONS) that use a `gantry_session` cookie or no-auth mode *and* carry no explicit token. An explicit token means a non-empty `Authorization: Bearer`, an `X-User` + `X-Apikey` pair, or `X-Service-Key` on `/api/v1/service/*`. For those requests, any `Origin` header must equal `http://<Host>` or `https://<Host>`, or appear in `GANTRY_CORS_ORIGINS`. Otherwise you get 403 `"Cross-origin state-changing request rejected by CSRF protection"`, or 403 `"Malformed Origin header rejected by CSRF protection"` (lib.rs:130-191). A missing `Origin` header passes.
 - **Trailing slash:** a trailing slash is trimmed before routing (lib.rs:311-313).
@@ -8253,7 +8254,7 @@ Both endpoints are plain `GET` routes with axum's `WebSocketUpgrade` extractor (
 - **Pings:** the server does not send WebSocket pings. Liveness on `/ws/events` comes from application heartbeat events (below). The submission stream has no heartbeat.
 - **Close frames:** every server-initiated close is `Message::Close(None)`, with **no close code or reason**. Clients see status 1005 (no status received).
 - **Limits:**
-  - No idle timeout; the HTTP 120 s timeout is skipped for `/api/v4/ws/*`.
+  - No idle timeout; the HTTP 145 s timeout is skipped for `/api/v4/ws/*`.
   - Not rate-limited.
   - No explicit maximum message size is configured in `ws.rs`, so axum or tungstenite defaults apply (not set in code).
 - **Lagging clients:** if a client falls behind the broadcast buffer, missed events are **silently dropped**. The buffer holds 512 events for the global channel and 256 per submission (gantry-store/src/events.rs:5-6); see `RecvError::Lagged => continue`.
@@ -8355,7 +8356,7 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
 
 #### `GET /api/v4/openapi.json`
 
-**Auth:** none. The handler takes no auth extractor (openapi.rs:8-10), and the path declares `"security": []` (openapi.rs:594-607). The global rate limit, if configured, and the 120 s timeout still apply.
+**Auth:** none. The handler takes no auth extractor (openapi.rs:8-10), and the path declares `"security": []` (openapi.rs:594-607). The global rate limit, if configured, and the 145 s timeout still apply.
 
 **Purpose:** return the hand-built OpenAPI document (`build_openapi_spec`, openapi.rs:20-75).
 
@@ -8481,7 +8482,7 @@ There are **no default ports**. 1344 (ICAP) and 11344 (ICAPS) appear only as exa
 | ICAP header block limit | 64 KiB (`MAX_HEADER_BLOCK_BYTES`), enforced while streaming. Exceeding it gives `400 Bad Request`. | `icap.rs:26, 1316-1356` |
 | Encapsulated HTTP header limit | 64 KiB per `req-hdr`/`res-hdr` section. | `icap.rs:1491` |
 | Chunk-size / trailer line limit | 4096 bytes per line. At most 16 consecutive empty lines and 64 trailer lines. | `icap.rs:1538-1539, 1594-1630` |
-| Encapsulated body limit | `MAX_BODY_SIZE_BYTES` = 100 MiB (`lib.rs:46`). Exceeding it gives `400 Bad Request`. The policy's `sys.max_input_bytes` (default 100 MiB) is checked again afterwards; see block codes below. | `icap.rs:1640` |
+| Encapsulated body limit | 100 MiB. Exceeding it gives `400 Bad Request`. The policy's `sys.max_input_bytes` (default 100 MiB) is checked again afterwards; see block codes below. | `icap.rs:1640` |
 | Body buffering | The whole body is buffered in memory before CDR, read in 64 KiB slices. | `icap.rs:1579-1664` |
 | Authentication | **None.** ICAP has no client authentication of any kind: no `X-Authenticated-User`, no mTLS. Restrict access at the network layer. | — |
 

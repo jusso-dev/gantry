@@ -1421,7 +1421,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             continue;
         }
 
-        if part.body.len() > largest_input(&policy) {
+        if part.body.len() > largest_input(policy) {
             let fname = names.filename.clone();
             let report = build_icap_disallowed_report(
                 &policy.name,
@@ -1434,7 +1434,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
                     "Multipart part '{}' ({} bytes) exceeds policy limit ({} bytes)",
                     fname,
                     part.body.len(),
-                    largest_input(&policy)
+                    largest_input(policy)
                 ),
             );
             write_disallowed_response(writer, metrics, &report).await?;
