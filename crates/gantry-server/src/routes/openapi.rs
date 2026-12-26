@@ -228,6 +228,52 @@ fn gatekeeper_and_transfer_paths() -> Value {
                 "responses": { "200": { "description": "TransferQuarantineItem" }, "404": { "description": "Not found" } }
             }
         },
+        "/api/v4/drive": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "List imports from USB drives, cards, and discs",
+                "responses": { "200": { "description": "The newest imports, with what became of their files" } }
+            },
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Start an import from a drive",
+                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["label", "reason", "policy"], "properties": { "label": { "type": "string" }, "reason": { "type": "string" }, "policy": { "type": "string" }, "profile": { "type": "string" }, "source_domain": { "type": "string" }, "target_domain": { "type": "string" }, "classification": { "type": "string" }, "target_classification": { "type": "string" } } } } } },
+                "responses": { "200": { "description": "The import" }, "400": { "description": "A text is missing or too long" } }
+            }
+        },
+        "/api/v4/drive/public-key": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "The public key that checks the signed lists on drives",
+                "responses": { "200": { "description": "Key ID and PEM" } }
+            }
+        },
+        "/api/v4/drive/{id}": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "An import with all its files",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "The import and its files" }, "404": { "description": "Not found" } }
+            }
+        },
+        "/api/v4/drive/{id}/files": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Note files that are on the drive, with their transfers, or why there is none",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["files"], "properties": { "files": { "type": "array", "maxItems": 500, "items": { "type": "object", "required": ["path", "size"], "properties": { "path": { "type": "string" }, "size": { "type": "integer" }, "transfer_id": { "type": "string" }, "why": { "type": "string" }, "is_left_out": { "type": "boolean" } } } } } } } } },
+                "responses": { "200": { "description": "The files, and where their copies belong" }, "403": { "description": "Somebody else started the import" } }
+            }
+        },
+        "/api/v4/drive/{id}/list": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Sign the list of the copies on another drive",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["files"], "properties": { "files": { "type": "array", "items": { "type": "object", "required": ["path", "sha256"], "properties": { "path": { "type": "string" }, "sha256": { "type": "string" } } } } } } } } },
+                "responses": { "200": { "description": "The list, its signature, and import.json" }, "403": { "description": "A file was not released" }, "409": { "description": "A copy is not the file that was released" } }
+            }
+        },
         "/api/v4/transfer/quarantine/{id}/content": {
             "get": {
                 "tags": ["Cross-Domain Transfers & Shares"],

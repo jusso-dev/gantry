@@ -140,6 +140,12 @@ impl Datastore {
         Ok(files.collect::<Result<_, _>>()?)
     }
 
+    pub fn count_drive_files(&self, import: &str) -> StoreResult<usize> {
+        let sql = "SELECT COUNT(*) FROM drive_files WHERE import_id = ?1";
+        let files: i64 = self.conn()?.query_row(sql, [import], |row| row.get(0))?;
+        Ok(files.max(0) as usize)
+    }
+
     /// Note a file of an import. One with the same path is replaced, unless it was copied already.
     /// If another file goes to the same place, this one gets a number. Returns where it goes.
     pub fn put_drive_file(&self, import: &str, file: &DriveFile) -> StoreResult<Option<String>> {

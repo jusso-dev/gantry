@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Files from USB drives.** Under **Drives**, the console reads a drive, checks and cleans every file as a transfer, and copies the released ones to another drive. It needs nothing but Chrome or Edge. Files that a reviewer releases later can be copied then, and a check that was interrupted can go on. The drive gets a signed list, so another computer can tell whether anything was changed: with `gantry --check-drive`, or with `openssl` and `sha256sum`. Gantry keeps who brought which drive, when, and why. See [Files from USB drives](docs/DRIVES.md).
 - **A file that is held for its threat score can leave as a cleaned copy.** Such a file, most of all a document with macros, was held before it was cleaned, so it could only be released by an administrator, uncleaned. If the Gatekeeper profile says `Quarantine` for threats, the reviewer now gets the cleaned copy and releases that. Profiles that say `Block`, such as `default`, work as before. The review says which of the two files would leave.
 - **Reviewers see what they approve.** Until now they decided about a transfer from its name, its markings, and the reasons why it was held. **Look at the content** shows the text of the file as it would leave, with markings, sensitive data, and the policy's words highlighted, the text that the file hides, its pictures, and every file of an archive. The browser gets pictures that Gantry drew again, never the file itself. A transfer policy can ask for that before anybody approves, and the decision records whether they read to the end.
 - **Security labels of NATO and its partners are read** (STANAG 4774), in Office files, PDFs, pictures, emails, files next to others, and the Trusted Data Format of ACP-240. Transfer policies say which marking each stands for, and a file with one that nobody mapped is held. See [Security labels](docs/SECURITY_LABELS.md).
@@ -140,6 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Hunt shows the folders of files in archives**, not `notes_list.txt` for `notes/list.txt`.
 - **A transfer hands out a cleaned file under a name that fits.** A document that lost its macros kept the name `plan.docm`, which Word refuses to open. It now leaves as `plan.docx`, by download, in receipts, through connectors, and across a one-way link. Email already did this.
 - **Cleaned files keep their security labels.** Office files and PDFs lost the labels of Microsoft Purview together with their other properties, so the systems behind Gantry no longer knew how to handle them. The labels are written again now, with nothing else.
 - **A busy office is not locked out any more.** Right passwords counted towards the limit of 60 failed sign-ins from one address in five minutes, so the 61st person behind the same address could not sign in.

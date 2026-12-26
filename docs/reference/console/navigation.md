@@ -39,6 +39,7 @@ All routes from `App.tsx:109-158`, in source order.
 | `/clean` | Clean file | signed in | [clean-file.md](clean-file.md) |
 | `/gatekeeper` | Gatekeeper | signed in | [gatekeeper.md](gatekeeper.md) |
 | `/transfers` (optional `?id=<transfer_id>`) | Transfers | signed in | [transfers.md](transfers.md) |
+| `/drives` (optional `?id=<import_id>`) | Drives | signed in | [drives.md](drives.md) |
 | `/submit` | Submit | signed in | [submit.md](submit.md) |
 | `/submissions` | Submissions | signed in | [submissions.md](submissions.md) |
 | `/storage` | Storage | signed in | [storage.md](storage.md) |

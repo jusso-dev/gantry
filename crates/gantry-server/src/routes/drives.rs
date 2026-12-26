@@ -248,7 +248,7 @@ pub async fn note_files(
             "Send up to {MOST_AT_ONCE} files at a time"
         )));
     }
-    let known = state.db().drive_files(&import.id)?.len();
+    let known = state.db().count_drive_files(&import.id)?;
     if known + seen.files.len() > MOST_FILES {
         return Err(ApiError::BadRequest(format!(
             "An import has up to {MOST_FILES} files. Start another one for the rest"

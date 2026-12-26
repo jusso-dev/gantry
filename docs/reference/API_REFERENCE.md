@@ -537,6 +537,12 @@ All of them but `/submit` take one file at a time, and refuse a request that has
 | 187 | POST | `/api/v4/hunt/{id}/stop` | User | Hunt |
 | 188 | POST | `/api/v4/text` | User | Text of a file |
 | 189 | GET | `/api/v4/transfer/quarantine/{id}/content` | User with role `approver`, or effective admin | Transfers and quarantine |
+| 190 | GET | `/api/v4/drive` | User | Drives |
+| 191 | POST | `/api/v4/drive` | User | Drives |
+| 192 | GET | `/api/v4/drive/public-key` | User | Drives |
+| 193 | GET | `/api/v4/drive/{id}` | User | Drives |
+| 194 | POST | `/api/v4/drive/{id}/files` | User | Drives |
+| 195 | POST | `/api/v4/drive/{id}/list` | User | Drives |
 
 ---
 
@@ -6494,6 +6500,43 @@ curl -sS -X POST "https://gantry.example/api/v4/look-back/ask" \
 
 **Audit actions:** `lookback.finding`, `lookback.review`, and `lookback.ask`.
 
+### Drives
+
+Imports from USB drives, cards, and discs. [Files from USB drives](../DRIVES.md) explains the whole way. The console reads the drive and sends each file with `POST /api/v4/transfer/submit`; these endpoints keep the record, and sign the list for the other drive. Everybody sees their own imports, and approvers, auditors, and administrators see all, within their clearance. Any other ID gives `404 "Import '<id>' not found"`.
+
+A `DriveImport` has `id` (`di-` and 16 hex characters), `label`, `reason`, `username`, `policy_name`, `profile_name`, `source_domain`, `target_domain`, `classification`, `target_classification`, `started_at`, `copied_at` (or `null`), and `counts`: `files`, `released`, `held`, `rejected`, `left_out`, `not_checked`, `gone`, and `copied`.
+
+A `DriveFile` has `path`, `size`, `transfer_id` (or `null`), `why`, `copy_to` (where its copy belongs on the other drive), `copied_at`, `copied_sha256`, and `state`: `released`, `held`, `rejected`, `left_out`, `not_checked`, or `gone`. The state is that of the transfer now.
+
+#### `POST /api/v4/drive`
+**Auth:** `CallerAuth`. API keys need ACL `W`.
+**Purpose:** Starts an import. Audit action `drive.start`.
+**Body:** `label` and `reason` (one line of up to 500 characters each) and `policy` are needed. `profile` is `default` if missing, the domains are those of the policy, `classification` is the caller's usual one, and `target_classification` the same as that.
+**Response:** a `DriveImport`.
+**Errors:** `400` for a missing or too long text; `403` for a marking above the caller's clearance; `404` for a policy or profile that does not exist.
+
+#### `GET /api/v4/drive`
+**Auth:** `CallerAuth`. **Response:** the newest 200 imports.
+
+#### `GET /api/v4/drive/{id}`
+**Auth:** `CallerAuth`. **Response:** the `DriveImport` with `files`, sorted by path.
+
+#### `POST /api/v4/drive/{id}/files`
+**Auth:** `CallerAuth`, and only whoever started the import (`403` for others).
+**Purpose:** Notes files that are on the drive. A file with the same path is replaced, unless it was copied already.
+**Body:** `{ "files": [{ "path", "size", "transfer_id"?, "why"?, "is_left_out"? }] }`, up to 500 at a time and 50,000 in an import. A file needs a `transfer_id`, which has to be of the caller and follow the policy of the import, or `why` there is none. `is_left_out` says that this was on purpose.
+**Response:** a `DriveFile` for each.
+
+#### `POST /api/v4/drive/{id}/list`
+**Auth:** as above.
+**Purpose:** Takes the hashes of the copies on the other drive, and signs the list of them. Audit action `drive.list`; without an entry there is no list.
+**Body:** `{ "files": [{ "path", "sha256" }] }`, with the paths on the first drive.
+**Response:** `folder`, and what belongs in it: `sums` (`SHA256SUMS`), `signature_b64` (`SHA256SUMS.sig`, 64 bytes when decoded), and `about` (`import.json`).
+**Errors:** `403 "'<path>' was not released"`; `404` for a file that is not in the import; `409` if the hash is not that of the file that was released.
+
+#### `GET /api/v4/drive/public-key`
+**Auth:** `CallerAuth`. **Response:** `key_id` and `public_key_pem`, for `gantry --check-drive`.
+
 ### Hunt
 
 YARA rules, tried on the files that Gantry still has. [Hunt](console/hunt.md) explains what is searched. Everybody sees their own hunts, and administrators see all. Any other ID gives `404 "Hunt '<id>' not found"`.
@@ -8325,15 +8368,15 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
   - `ApiKeySecret`: header `X-Apikey`
   - `SessionCookie`: cookie `gantry_session`
 - `components.schemas`, 13 entries: `PolicyAction`, `CdrOutcome`, `CdrCatalogueEntry`, `SysPolicyLimits`, `CdrPolicy`, `CdrReportItem`, `ArchiveManifest`, `ArchiveMemberReport`, `CdrAnalysisReport`, `CdrProtectResponse`, `CdrProtectEnvelope`, `IcapStatus`, `McpJsonRpcRequest`
-- `paths`: **106 path keys and 126 operations**, merged from 7 builder functions. There are no duplicate keys.
+- `paths`: **111 path keys and 132 operations**, merged from 7 builder functions. There are no duplicate keys.
   - Paths with `"security": []`: the public share routes, `/auth/sso/providers`, the OIDC authorize and callback routes, `/healthz`, `/readyz`, `/openapi.json` and `/auth/login`.
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 154 `.route(` calls with 154 unique paths and 189 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 159 `.route(` calls with 159 unique paths and 195 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
-- **HTTP-method mismatches on the 105 shared paths:** none. Every method listed in the spec matches the router.
+- **HTTP-method mismatches on the 110 shared paths:** none. Every method listed in the spec matches the router.
 - **Router paths absent from the spec (43), with routes/mod.rs line and methods:**
 
 | # | Line | Method(s) | Path |
