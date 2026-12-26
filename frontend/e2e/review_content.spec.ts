@@ -16,14 +16,14 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   const headers = await signIn(page, ADMIN_USER, ADMIN_PASS);
   const stamp = Date.now();
   const [reviewer, password, policy] = [`reviewer${stamp}`, 'look-before-you-leap-1', `look-first-${stamp}`];
-  const put = async (path: string, data: unknown) => {
-    const sent = await page.request.post(path, { headers, data });
+  const send = async (method: 'post' | 'put', path: string, data: unknown) => {
+    const sent = await page.request[method](path, { headers, data });
     expect(sent.ok(), await sent.text()).toBe(true);
   };
-  await put(`/api/v4/user/${reviewer}`, {
-    uname: reviewer, name: 'Reviewer', password, classification: 'TLP:RED', roles: ['approver'], is_admin: false,
+  await send('post', `/api/v4/user/${reviewer}`, {
+    name: 'Reviewer', password, classification: 'TLP:RED', roles: ['approver'], is_admin: false,
   });
-  await put('/api/v4/transfer/policy', {
+  await send('put', `/api/v4/transfer/policy/${policy}`, {
     name: policy, allow_low_to_high: true, allow_lateral: true, require_human_approval_low_to_high: true,
     max_target_classification: 'TLP:RED', require_look_before_approval: true,
   });
@@ -54,7 +54,7 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   await expect(dialog.getByRole('region', { name: 'Text of the file' })).toContainText(`Minutes ${stamp}`);
   await expect(dialog.locator('mark', { hasText: 'TLP:GREEN' })).toBeVisible();
   await expect(dialog.getByText('This is the cleaned file, as it would leave.')).toBeVisible();
-  await expect(dialog.getByText(/hidden, white, or tiny text/)).toBeVisible();
+  await expect(dialog.getByText('Nobody sees these few words here.')).toBeVisible();
   await dialog.getByRole('button', { name: /^TLP:GREEN/ }).click();
   await expect(dialog.locator('mark[data-current]')).toHaveText('TLP:GREEN');
   await other.keyboard.press('Escape');

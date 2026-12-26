@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use gantry_core::marking_detector::{inspect_file_markings_and_keywords, places_of_markings};
 use gantry_services::dlp::places_in_text;
-use gantry_services::{ai_instructions, safe_text, LeftOut};
+use gantry_services::{ai_instructions, safe_text, HiddenTextAnalyzerService};
 use gantry_store::BlobStore;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -74,9 +74,9 @@ pub struct Content {
     /// Passages that tell an AI what to do.
     pub orders: Vec<String>,
     /// What this file still holds and nobody sees.
-    pub hidden: Vec<LeftOut>,
+    pub hidden: Vec<String>,
     /// What the file that was sent held and nobody saw. Empty if that file is the one that leaves.
-    pub hidden_before: Vec<LeftOut>,
+    pub hidden_before: Vec<String>,
     /// What a person may see and the text does not have.
     pub not_read: Vec<String>,
     /// The file itself, if it is a picture, as an address that a browser shows.
@@ -133,16 +133,20 @@ pub async fn look_inside(
     let hash = sha256.clone();
     let work = move || {
         let markings = engine.markings();
-        let (text, hidden, mut not_read) = match safe_text(&bytes, &name) {
-            Ok(shown) => (shown.text, shown.left_out, shown.not_read),
-            Err(why) => (String::new(), Vec::new(), vec![why]),
+        let (text, mut not_read) = match safe_text(&bytes, &name) {
+            Ok(shown) => (shown.text, shown.not_read),
+            Err(why) => (String::new(), vec![why]),
         };
-        let hidden_before = before.and_then(|before| safe_text(&before, &name).ok());
+        let hidden = hidden_in(&bytes, &name);
+        let hidden_before = before.map(|before| hidden_in(&before, &name));
         let report = inspect_file_markings_and_keywords(
             &bytes, &name, &declared, &target, &policy, markings,
         );
         let purview = report.mip_labels.iter().filter(|label| label.enabled);
-        let purview = purview.map(|label| label.name.clone().unwrap_or(label.guid.clone()));
+        let purview = purview.map(|label| {
+            let name = label.name.as_ref().unwrap_or(&label.guid);
+            format!("Microsoft Purview: {name}")
+        });
         let labels = purview.chain(report.security_labels.iter().map(|l| l.title.clone()));
 
         let mut places: Vec<(Range<usize>, Kind, String)> = Vec::new();
@@ -187,9 +191,7 @@ pub async fn look_inside(
             labels: labels.collect(),
             orders: ai_instructions::passages(&text, MOST_ORDERS),
             hidden,
-            hidden_before: hidden_before
-                .map(|before| before.left_out)
-                .unwrap_or_default(),
+            hidden_before: hidden_before.unwrap_or_default(),
             not_read,
             picture,
         }
@@ -211,6 +213,24 @@ pub async fn look_inside(
             .note_look(&item.id, &caller.user.username, &sha256)?;
     }
     ok(content)
+}
+
+/// The text in a file that nobody sees. There can be a lot of it, and some is enough to decide.
+fn hidden_in(bytes: &[u8], name: &str) -> Vec<String> {
+    const MOST: usize = 50;
+    const LONGEST: usize = 1_000;
+    let mut out: Vec<String> = Vec::new();
+    for text in HiddenTextAnalyzerService::hidden(bytes, name) {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut shown: String = text.chars().take(LONGEST).collect();
+        if shown.len() < text.len() {
+            shown.push('…');
+        }
+        if !shown.is_empty() && !out.contains(&shown) && out.len() < MOST {
+            out.push(shown);
+        }
+    }
+    out
 }
 
 /// A cleaned picture as an address that a browser shows. One that was not cleaned is not shown.

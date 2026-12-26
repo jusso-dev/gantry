@@ -107,9 +107,10 @@ async fn a_reviewer_sees_the_file_that_leaves_and_what_is_in_it() {
     assert_eq!(of("marking"), ["TLP:GREEN"]);
     // Which words the policy looks for is only for administrators.
     assert!(of("word").is_empty());
-    assert!(
-        !content["hidden_before"].as_array().unwrap().is_empty(),
-        "{content}"
+    let hidden = json!(["Nobody sees these few words here."]);
+    assert_eq!(
+        (&content["hidden_before"], &content["hidden"]),
+        (&hidden, &hidden)
     );
     let (_, for_admin) = call(&server, &admin, "get", &path, &Value::Null).await;
     let words = for_admin["found"].as_array().unwrap().iter();
@@ -147,8 +148,8 @@ async fn a_reviewer_is_told_if_the_file_was_not_cleaned() {
         1,
         "{content}"
     );
-    let hidden = content["hidden"].as_array().unwrap();
-    assert!(!hidden.is_empty(), "it is still in there: {content}");
+    let hidden = json!(["Nobody sees these few words here."]);
+    assert_eq!(content["hidden"], hidden, "it is still in there");
     assert_eq!(content["hidden_before"], json!([]));
 }
 

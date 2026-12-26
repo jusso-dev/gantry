@@ -842,9 +842,10 @@ export interface TransferContent {
   found: Array<{ kind: SecondLook; what: string; count: number }>;
   labels: string[];
   orders: string[];
-  hidden: Array<{ what: string; words: number }>;
-  /** What the file that was sent held and nobody saw. */
-  hidden_before: Array<{ what: string; words: number }>;
+  /** Text in this file that nobody sees. */
+  hidden: string[];
+  /** Text in the file that was sent that nobody saw. */
+  hidden_before: string[];
   not_read: string[];
   /** The file itself, if it is a picture. */
   picture: string | null;

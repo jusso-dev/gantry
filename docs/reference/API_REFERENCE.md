@@ -5448,8 +5448,8 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 | `found` | array | What was found in the whole text: `{ kind, what, count }` |
 | `labels` | string[] | [Security labels](../SECURITY_LABELS.md) in the file |
 | `orders` | string[] | Passages that tell an AI what to do |
-| `hidden` | array | What the file still holds and nobody sees: `{ what, words }` |
-| `hidden_before` | array | The same for the file that was sent, if it was cleaned |
+| `hidden` | string[] | Text the file still holds and nobody sees when they open it |
+| `hidden_before` | string[] | The same for the file that was sent, if it was cleaned |
 | `not_read` | string[] | What a person may see and the text does not have, such as text in pictures |
 | `picture` | string, null | The file as a `data:` address, if it is a cleaned picture |
 

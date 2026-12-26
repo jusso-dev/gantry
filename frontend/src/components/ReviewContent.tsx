@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Loader2 } from 'lucide-react';
+import { AlertTriangle, Loader2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { SecondLook, TransferContent } from '../api/types';
 import { bytesToSize } from '../lib/format';
@@ -22,7 +22,7 @@ const LOOKS: Record<SecondLook, { title: string; className: string }> = {
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'The file could not be read');
-const words = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'word' : 'words'}`;
+
 
 /** What is in the file of a transfer, for whoever decides about it. */
 export function ReviewContent({
@@ -100,7 +100,7 @@ export function ReviewContent({
         </div>
       )}
       {content && (
-        <div className="grid lg:grid-cols-[1fr_17rem] text-xs">
+        <div className="-m-5 grid lg:grid-cols-[1fr_18rem] text-xs">
           <div className="min-w-0 lg:border-r border-[var(--color-rule)]">
             {content.picture && (
               <div className="p-4 flex justify-center bg-[var(--color-paper-2)]">
@@ -113,7 +113,7 @@ export function ReviewContent({
               dir="auto"
               tabIndex={0}
               aria-label="Text of the file"
-              className="px-4 py-3 max-h-[60vh] overflow-auto leading-5 whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] [unicode-bidi:plaintext] text-[var(--color-ink)]"
+              className="px-5 py-4 max-h-[60vh] overflow-auto leading-5 whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] [unicode-bidi:plaintext] text-[var(--color-ink)]"
             >
               {content.pieces.length === 0 && (
                 <p className="py-6 text-center text-[var(--color-muted)]">There is no text to show.</p>
@@ -156,12 +156,17 @@ export function ReviewContent({
           </div>
 
           <div className="p-4 space-y-4 border-t lg:border-t-0 border-[var(--color-rule)]">
-            <p className="text-[var(--color-ink-2)]">
-              {content.is_cleaned
-                ? 'This is the cleaned file, as it would leave.'
-                : 'This is the file as it was sent. It was not cleaned.'}{' '}
-              <span className="text-[var(--color-muted)]">{bytesToSize(content.size)}</span>
-            </p>
+            {content.is_cleaned ? (
+              <p className="text-[var(--color-ink-2)]">
+                This is the cleaned file, as it would leave.{' '}
+                <span className="text-[var(--color-muted)]">{bytesToSize(content.size)}</span>
+              </p>
+            ) : (
+              <p className="flex gap-2 p-2.5 rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden />
+                This is the file as it was sent. It was not cleaned.
+              </p>
+            )}
             {(Object.keys(LOOKS) as SecondLook[]).map((kind) => {
               const found = content.found.filter((f) => f.kind === kind);
               return (
@@ -190,12 +195,12 @@ export function ReviewContent({
             <Lines title="Orders for an AI" lines={content.orders} isWarning />
             <Lines
               title="Hidden, and still in the file"
-              lines={content.hidden.map((h) => `${words(h.words)}: ${h.what}`)}
+              lines={content.hidden}
               isWarning
             />
             <Lines
-              title="Hidden in the file that was sent"
-              lines={content.hidden_before.map((h) => `${words(h.words)}: ${h.what}`)}
+              title="Hidden in the file that was sent, and taken out"
+              lines={content.hidden_before.filter((line) => !content.hidden.includes(line))}
             />
             <Lines title="Not in the text" lines={content.not_read} isWarning />
             {content.found.length === 0 && content.next_offset === null && (
