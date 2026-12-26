@@ -334,15 +334,18 @@ impl Shown {
             self.text.push_str(&format!("File {}", at + 1));
             let heading = start..self.text.len();
             self.headings.push((heading, Kind::File, path.to_string()));
-            self.text.push_str(&format!(": {path}\n"));
+            self.text.push_str(&format!(": {path}"));
         }
-        self.not_read.push(match safe_text(file, path) {
-            Ok(shown) => {
-                self.text.push_str(&shown.text);
-                shown.not_read
-            }
-            Err(why) => vec![why],
-        });
+        let (text, not_read) = match safe_text(file, path) {
+            Ok(shown) => (shown.text, shown.not_read),
+            Err(why) => (String::new(), vec![why]),
+        };
+        self.not_read.push(not_read);
+        if self.is_archive {
+            let after = if text.is_empty() { " (no text)" } else { "\n" };
+            self.text.push_str(after);
+        }
+        self.text.push_str(&text);
         let about = self.about(path);
         for line in hidden_in(file, path) {
             match self.hidden.len() {

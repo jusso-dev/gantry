@@ -201,7 +201,9 @@ export function ReviewContent({
               <span>
                 {content.next_offset !== null
                   ? `${content.next_offset.toLocaleString()} of ${content.characters.toLocaleString()} characters. The rest appears as you scroll.`
-                  : isAtEnd && 'You reached the end.'}
+                  : isAtEnd
+                    ? 'You reached the end.'
+                    : 'There is more below.'}
               </span>
               <span className="text-[var(--color-ink-2)] [overflow-wrap:anywhere]">{place}</span>
             </div>

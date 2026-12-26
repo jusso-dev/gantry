@@ -152,7 +152,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Look at the content',
-            body: 'Click `Look at the content` to read the file as it would leave. Markings, sensitive data, and words that the policy names are highlighted, and the list next to the text leads to each. It also says what the file hid before it was cleaned. A policy can ask for this before a file can be approved.',
+            body: 'Click `Look at the content` to read the file as it would leave. Markings, sensitive data, and words that the policy names are highlighted, and the list next to the text leads to each. Above it is the text that the file hides, if there is any. An archive shows each of its files, and pictures follow the text. The rest of a long text appears as you scroll. A policy can ask reviewers to read to the end before they approve a file.',
           },
           {
             title: 'Enter an Audit justification',

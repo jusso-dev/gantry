@@ -220,7 +220,7 @@ async fn a_reviewer_sees_every_file_of_an_archive_and_its_pictures() {
     let text: String = pieces.iter().map(|p| p["text"].as_str().unwrap()).collect();
     for part in [
         "File 1: plans/minutes.html\nMinutes",
-        "File 2: plans/map.png",
+        "File 2: plans/map.png (no text)\n\nFile 3",
         "File 3: older.zip/notes.txt\nHandling: TLP:GREEN. The convoy",
     ] {
         assert!(text.contains(part), "{part:?} is not in {text}");
