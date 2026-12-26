@@ -2791,11 +2791,11 @@ mod tests {
     #[test]
     fn text_is_found_in_data_that_is_no_text() {
         let mut number = 1u32;
-        let mut noise = || {
+        let noise = || {
             number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (number >> 24) as u8
         };
-        let mut noise: Vec<u8> = std::iter::repeat_with(|| noise()).take(100_000).collect();
+        let mut noise: Vec<u8> = std::iter::repeat_with(noise).take(100_000).collect();
         let raw = String::from_utf8_lossy(&noise).into_owned();
         let (kept, is_noise) = without_noise(raw);
         assert!(is_noise && kept.len() < 40_000, "{}", kept.len());

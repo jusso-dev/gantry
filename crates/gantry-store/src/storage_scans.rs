@@ -349,7 +349,7 @@ mod tests {
             ["in/worm.exe", "in/PLAN.docx", "in/huge.iso", "in/clean.txt"]
         );
         let cleared = names(&all[..1], Default::default());
-        assert!(!cleared.contains(&"in/PLAN.docx".to_string()));
+        assert!(!cleared.iter().any(|key| key == "in/PLAN.docx"));
         let with = |word, text| StorageObjectFilter {
             word,
             text,
