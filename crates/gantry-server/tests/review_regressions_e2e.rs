@@ -250,20 +250,23 @@ async fn connector_records_releases_and_delivers_files_approved_later() {
     let base = env.dir.path().join("transfers/drop");
     std::fs::create_dir_all(base.join("in")).unwrap();
     std::fs::write(base.join("in/ok.txt"), "an ordinary note\n").unwrap();
-    let mut big = b"padding ".repeat(1_400_000);
-    big.push(b'\n');
-    std::fs::write(base.join("in/big.txt"), &big).unwrap();
+    let run = "/api/v4/transfer/connectors/drop/run";
+    let (st, first) = env.call("admin", "POST", run, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    assert_eq!(first["released"], 1, "{first}");
 
-    let (st, run) = env
-        .call(
-            "admin",
-            "POST",
-            "/api/v4/transfer/connectors/drop/run",
-            json!({}),
-        )
-        .await;
+    let path = "/api/v4/transfer/policy";
+    let (_, policies) = env.call("admin", "GET", path, Value::Null).await;
+    let mut all = policies["items"].as_array().unwrap().iter();
+    let policy = all.find(|policy| policy["name"] == "one-way-low-to-high");
+    let mut policy = policy.unwrap().clone();
+    policy["require_human_approval_low_to_high"] = json!(true);
+    let path = "/api/v4/transfer/policy/one-way-low-to-high";
+    let (st, r) = env.call("admin", "PUT", path, policy).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    std::fs::write(base.join("in/held.txt"), "a note for a reviewer\n").unwrap();
+    let (st, run) = env.call("admin", "POST", run, json!({})).await;
     assert_eq!(st, StatusCode::OK, "{run}");
-    assert_eq!(run["released"], 1, "{run}");
     assert_eq!(run["quarantined"], 1, "{run}");
     let (_, list) = env
         .call(
@@ -287,7 +290,7 @@ async fn connector_records_releases_and_delivers_files_approved_later() {
             "carol",
             "POST",
             &format!("/api/v4/transfer/quarantine/{held}/review"),
-            json!({ "action": "approve", "justification": "large but fine" }),
+            json!({ "action": "approve", "justification": "read it" }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{r}");
