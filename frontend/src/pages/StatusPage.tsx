@@ -1,16 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
-  Activity,
-  ExternalLink,
-  FileCode2,
-  HeartPulse,
   Loader2,
-  Lock,
   Plus,
   RefreshCw,
-  Send,
-  Shield,
-  Trash2,
 } from 'lucide-react';
 import { systemApi } from '../api/client';
 import type {
@@ -20,11 +13,10 @@ import type {
   AvTestResponse,
   IcapStatus,
   SmtpStatus,
-  MdeSystemStatus,
   SinkStatus,
   SystemStatusResponse,
 } from '../api/types';
-import { bytesToSize, formatRelativeTime, formatUptime } from '../lib/format';
+import { bytesToSize, formatUptime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { AuditLog } from '../components/AuditLog';
@@ -89,43 +81,107 @@ const SINK_TYPE_OPTIONS: Array<{
   },
 ];
 
-function formatSinkKind(kind: string): { label: string; badgeClass: string } {
+function formatSinkKind(kind: string): { label: string } {
   const norm = kind.toLowerCase().replace(/[^a-z]/g, '');
   if (norm.includes('mde')) {
     return {
       label: 'MDE Indicators',
-      badgeClass: 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]',
     };
   }
   if (norm.includes('cef') || norm.includes('syslog')) {
     return {
       label: 'CEF Syslog',
-      badgeClass: 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
     };
   }
   if (norm.includes('splunk')) {
     return {
       label: 'Splunk',
-      badgeClass: 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
     };
   }
   if (norm.includes('sentinel')) {
     return {
       label: 'Sentinel Webhook',
-      badgeClass: 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]',
     };
   }
   if (norm.includes('elastic') || norm.includes('ecs')) {
     return {
       label: 'Elastic ECS',
-      badgeClass:
-        'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
     };
   }
   return {
     label: 'Generic Webhook',
-    badgeClass: 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]',
   };
+}
+
+function Fact({ name, children }: { name: string; children: ReactNode }) {
+  return (
+    <div>
+      <dt>{name}</dt>
+      <dd className="text-[var(--color-ink)] tabular-nums">{children}</dd>
+    </div>
+  );
+}
+
+function EngineTable({
+  engines,
+  canTest,
+  testing,
+  results,
+  onTest,
+}: {
+  engines: AvEngineSummaryItem[];
+  canTest: boolean;
+  testing: string | null;
+  results: Record<string, AvTestResponse>;
+  onTest: (engine: AvEngineSummaryItem) => void;
+}) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[560px] text-xs text-left border-collapse">
+        <tbody className="divide-y divide-[var(--color-rule)]">
+          {engines.map((engine) => {
+            const result = results[engine.id];
+            return (
+              <tr key={engine.id} className="align-top">
+                <td className="px-4 py-3 whitespace-nowrap">
+                  <div className="font-medium text-[var(--color-ink)]">{engine.display_name}</div>
+                  {engine.status === 'unreachable' && (
+                    <div className="text-[var(--verdict-critical)]">
+                      {engine.fail_closed ? 'Does not answer, so files are held' : 'Does not answer'}
+                    </div>
+                  )}
+                </td>
+                <td className="w-full px-4 py-3 text-[var(--color-ink-2)]">
+                  {engine.detail}
+                  {result && (
+                    <div
+                      role="status"
+                      className={result.ok ? 'text-[var(--verdict-safe)]' : 'text-[var(--verdict-critical)]'}
+                    >
+                      {result.ok ? 'Works' : 'Failed'} after {result.latency_ms} ms: {result.message}
+                    </div>
+                  )}
+                </td>
+                <td className="px-4 py-3 text-right">
+                  {canTest && engine.testable && (
+                    <button
+                      type="button"
+                      disabled={testing === engine.id}
+                      onClick={() => onTest(engine)}
+                      aria-label={`Test ${engine.display_name}`}
+                      className="g-btn-secondary h-7 px-2.5 text-[11px]"
+                    >
+                      {testing === engine.id ? 'Testing…' : 'Test'}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 export function StatusPage() {
@@ -137,7 +193,6 @@ export function StatusPage() {
   const [status, setStatus] = useState<SystemStatusResponse | null>(null);
   const [icap, setIcap] = useState<IcapStatus | null>(null);
   const [smtp, setSmtp] = useState<SmtpStatus | null>(null);
-  const [mdeStatus, setMdeStatus] = useState<MdeSystemStatus | null>(null);
   const [avHealth, setAvHealth] = useState<AvHealthResponse | null>(null);
   const [testingEngineId, setTestingEngineId] = useState<string | null>(null);
   const [avTestResults, setAvTestResults] = useState<Record<string, AvTestResponse>>({});
@@ -213,16 +268,6 @@ export function StatusPage() {
     }
   }, []);
 
-  const loadMde = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      const res = await systemApi.mde();
-      setMdeStatus(res);
-    } catch {
-      // MDE status endpoint may be unavailable during early startup
-    }
-  }, [isAdmin]);
-
   const loadAvHealth = useCallback(async () => {
     try {
       const res = await systemApi.avHealth();
@@ -246,7 +291,6 @@ export function StatusPage() {
         }
         void loadAvHealth();
         if (engineId.startsWith('mde_')) {
-          void loadMde();
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : `Failed to test ${label}`);
@@ -254,7 +298,7 @@ export function StatusPage() {
         setTestingEngineId(null);
       }
     },
-    [isAdmin, toast, loadAvHealth, loadMde]
+    [isAdmin, toast, loadAvHealth]
   );
 
   const refreshAll = useCallback(async () => {
@@ -262,10 +306,9 @@ export function StatusPage() {
       load(),
       loadSinks(),
       loadIcap(),
-      loadMde(),
       loadAvHealth(),
     ]);
-  }, [load, loadSinks, loadIcap, loadMde, loadAvHealth]);
+  }, [load, loadSinks, loadIcap, loadAvHealth]);
 
   useEffect(() => {
     void refreshAll();
@@ -462,10 +505,7 @@ export function StatusPage() {
     }
   };
 
-  const mcpUrl = `${window.location.origin}/api/v4/mcp`;
-  const ingestUrl = `${window.location.origin}/api/v4/ingest/`;
-  const openApiUrl = `${window.location.origin}/api/v4/openapi.json`;
-  const collectionEntries = Object.entries(status?.counts ?? {});
+  const engines = avHealth?.engines ?? [];
 
   return (
     <div className="space-y-5">
@@ -499,254 +539,59 @@ export function StatusPage() {
         </p>
       )}
 
-      {/* Horizontal System Telemetry Strip */}
-      <div className="g-surface grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
-        <div className="px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Status
-          </div>
-          <div className="mt-1 flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[var(--verdict-safe)] shrink-0" />
-            <span className="text-lg font-bold text-[var(--verdict-safe)]">
-              {status?.status || 'ONLINE'}
-            </span>
-          </div>
-        </div>
-
-        <div className="px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Version
-          </div>
-          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
-            v{status?.version || '0.1.0'}
-          </div>
-        </div>
-
-        <div className="px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Uptime
-          </div>
-          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
-            {formatUptime(status?.uptime_secs)}
-          </div>
-        </div>
-
-        <div className="px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Queue depth
-          </div>
-          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
-            {status?.queue_depth == null ? '—' : status.queue_depth.toLocaleString()}
-          </div>
-        </div>
-
-        <div className="px-4 py-3">
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Storage size
-          </div>
-          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
-            {status?.storage_bytes == null ? '—' : bytesToSize(status.storage_bytes)}
-          </div>
-        </div>
-
-        <div className="px-4 py-3" title={status?.sandbox_mode || 'Unknown'}>
-          <div className="text-[11px] font-medium text-[var(--color-muted)]">
-            Parser sandbox
-          </div>
-          <div className="mt-1 flex items-center gap-1.5">
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                !status?.sandbox_mode
-                  ? 'bg-[var(--color-rule-strong)]'
-                  : status.sandbox_mode.startsWith('out-of-process')
-                    ? 'bg-[var(--verdict-safe)]'
-                    : 'bg-[var(--verdict-suspicious)]'
-              }`}
-            />
-            <span className="text-sm font-bold text-[var(--color-ink)] truncate">
-              {status?.sandbox_mode?.includes('seccomp-bpf')
-                ? 'SECCOMP-BPF'
-                : status?.sandbox_mode?.startsWith('out-of-process')
-                  ? 'RLIMITS'
-                  : status?.sandbox_mode
-                    ? 'IN-PROCESS'
-                    : '—'}
-            </span>
-          </div>
-          <div className="text-[10px] text-[var(--color-muted)] truncate">
-            {status?.sandbox_mode?.includes('seccomp-bpf')
-              ? 'CDR + 5 parsers isolated'
-              : status?.sandbox_mode?.startsWith('out-of-process')
-                ? 'OS rlimits + cleared env'
-                : status?.sandbox_mode
-                  ? 'Sandbox disabled'
-                  : isAdmin
-                    ? 'Not reported'
-                    : 'Visible to administrators'}
-          </div>
-        </div>
-      </div>
-
-      {/* ICAP Server (RFC 3507) & OpenAPI 3.1 Telemetry Strip */}
-      <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap">
-          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            ICAP server (RFC 3507) &amp; OpenAPI 3.1
-          </h2>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
-                icap?.enabled
-                  ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
-                  : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  icap?.enabled ? 'bg-[var(--color-teal)]' : 'bg-[var(--color-rule-strong)]'
-                }`}
-              />
-              {icap?.enabled ? 'ICAP Active' : 'ICAP Standby'}
-            </span>
-            <a
-              href="/api/v4/openapi.json"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="g-btn-secondary h-7 px-2.5 text-[11px]"
-            >
-              <FileCode2 className="w-3 h-3" strokeWidth={1.75} />
-              OpenAPI 3.1 JSON
-              <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
-            </a>
-            <a
-              href="/metrics"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="g-btn-secondary h-7 px-2.5 text-[11px]"
-              title="Prometheus metrics scrape endpoint"
-            >
-              <Activity className="w-3 h-3" strokeWidth={1.75} />
-              Prometheus /metrics
-              <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
-            </a>
-            <a
-              href="/readyz"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="g-btn-secondary h-7 px-2.5 text-[11px]"
-              title="Kubernetes readiness probe endpoint"
-            >
-              <HeartPulse className="w-3 h-3" strokeWidth={1.75} />
-              Readiness /readyz
-              <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
-            </a>
-          </div>
-        </div>
-
-        {icap?.enabled && (
-          <p
-            role={icap.upload_policy ? undefined : 'alert'}
-            className={`px-4 py-2.5 border-b border-[var(--color-rule)] text-xs ${
-              icap.upload_policy ? 'text-[var(--color-ink-2)]' : 'text-[var(--verdict-critical)]'
-            }`}
-          >
-            {icap.upload_policy
-              ? `Uploads must satisfy the "${icap.upload_policy.policy}" transfer policy for ${icap.upload_policy.target_classification}. ${icap.upload_blocked_count.toLocaleString()} blocked.`
-              : 'Uploads are not checked for protective markings, caveats, dirty words, or DLP, so ICAP will not stop marked files leaving. Set --icap-upload-policy to check them.'}
-          </p>
-        )}
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
-          <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              ICAP bind
-            </div>
-            <div className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate" title={icap?.bind || 'Disabled'}>
-              {icap?.bind || '—'}
-            </div>
-            <div className="text-[10px] text-[var(--color-muted)] mt-0.5 truncate">
-              Policy: {icap?.default_policy || 'default'}
-            </div>
-          </div>
-
-          <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              ICAP requests
-            </div>
-            <div className="mt-1 text-base font-bold tabular-nums text-[var(--color-ink)]">
-              {(icap?.requests_total ?? 0).toLocaleString()}
-            </div>
-            <div className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
-              Errors: {(icap?.errors_count ?? 0).toLocaleString()}
-            </div>
-          </div>
-
-          <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              Clean
-            </div>
-            <div className="mt-1 text-base font-bold tabular-nums text-[var(--verdict-safe)]">
-              {(icap?.clean_count ?? 0).toLocaleString()}
-            </div>
-            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
-              204 / Verified
-            </div>
-          </div>
-
-          <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              Sanitised
-            </div>
-            <div className="mt-1 text-base font-bold tabular-nums text-[var(--color-teal)]">
-              {(icap?.sanitised_count ?? 0).toLocaleString()}
-            </div>
-            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
-              200 / Rebuilt
-            </div>
-          </div>
-
-          <div className="px-4 py-3">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              Disallowed
-            </div>
-            <div
-              className={`mt-1 text-base font-bold tabular-nums ${
-                (icap?.disallowed_count ?? 0) > 0
-                  ? 'text-[var(--verdict-critical)]'
-                  : 'text-[var(--color-ink)]'
-              }`}
-            >
-              {(icap?.disallowed_count ?? 0).toLocaleString()}
-            </div>
-            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
-              {(icap?.scan_incomplete_count ?? 0) > 0
-                ? `${icap?.scan_incomplete_count.toLocaleString()} unscanned: check antivirus`
-                : `${(icap?.malware_blocked_count ?? 0).toLocaleString()} malware`}
-            </div>
-          </div>
-
-          <div className="px-4 py-3">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                OpenAPI spec
+      <dl className="g-surface px-4 py-4 flex flex-wrap gap-x-10 gap-y-3 text-xs [&_dt]:text-[11px] [&_dt]:text-[var(--color-muted)]">
+        <Fact name="Version">{status?.version}</Fact>
+        <Fact name="Running for">{formatUptime(status?.uptime_secs)}</Fact>
+        <Fact name="Storage">{status?.storage_bytes == null ? '' : bytesToSize(status.storage_bytes)}</Fact>
+        {!!status?.queue_depth && <Fact name="Files waiting">{status.queue_depth.toLocaleString()}</Fact>}
+        {status?.sandbox_mode && (
+          <Fact name="Sandbox">
+            {status.sandbox_mode.startsWith('out-of-process') ? (
+              'On'
+            ) : (
+              <span className="text-[var(--verdict-critical)]" title={status.sandbox_mode}>
+                Off: files are opened in the server itself
               </span>
-              <CopyButton value={openApiUrl} />
-            </div>
-            <a
-              href="/api/v4/openapi.json"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-1 block font-mono text-xs font-semibold text-[var(--color-accent)] hover:underline truncate"
+            )}
+          </Fact>
+        )}
+      </dl>
+
+      {icap?.enabled && (
+        <section className="g-surface overflow-hidden" aria-labelledby="web-gateway">
+          <div className="px-4 py-4 space-y-3 text-xs">
+            <h2 id="web-gateway" className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Web gateway (ICAP)
+            </h2>
+            <p
+              role={icap.upload_policy ? undefined : 'alert'}
+              className={icap.upload_policy ? 'text-[var(--color-ink-2)]' : 'text-[var(--verdict-critical)]'}
             >
-              /api/v4/openapi.json
-            </a>
-            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
-              REST v4 &amp; CDR Schema
-            </div>
+              {icap.upload_policy
+                ? `Uploads must satisfy the "${icap.upload_policy.policy}" transfer policy for ${icap.upload_policy.target_classification}. ${icap.upload_blocked_count.toLocaleString()} blocked.`
+                : 'Uploads are not checked for protective markings, caveats, dirty words, or DLP, so ICAP will not stop marked files leaving. Set --icap-upload-policy to check them.'}
+            </p>
+            <dl className="flex flex-wrap gap-x-10 gap-y-3 [&_dt]:text-[11px] [&_dt]:text-[var(--color-muted)]">
+              <Fact name="Address">{icap.bind}</Fact>
+              <Fact name="CDR policy">{icap.default_policy}</Fact>
+              <Fact name="Requests">{icap.requests_total.toLocaleString()}</Fact>
+              <Fact name="Cleaned">{icap.sanitised_count.toLocaleString()}</Fact>
+              <Fact name="Blocked">
+                {icap.disallowed_count.toLocaleString()}
+                {icap.malware_blocked_count > 0 && `, ${icap.malware_blocked_count.toLocaleString()} with malware`}
+              </Fact>
+              {icap.scan_incomplete_count > 0 && (
+                <Fact name="Not scanned">
+                  <span className="text-[var(--verdict-critical)]">
+                    {icap.scan_incomplete_count.toLocaleString()}: check the antivirus engines
+                  </span>
+                </Fact>
+              )}
+              {icap.errors_count > 0 && <Fact name="Errors">{icap.errors_count.toLocaleString()}</Fact>}
+            </dl>
           </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {smtp?.enabled && (
         <section className="g-surface overflow-hidden" aria-labelledby="mail-gateway">
@@ -755,9 +600,8 @@ export function StatusPage() {
               <h2 id="mail-gateway" className="text-[13px] font-semibold text-[var(--color-ink)]">
                 Mail gateway
               </h2>
-              <p className="text-xs text-[var(--color-muted)] mt-0.5">
-                Listens on <span className="font-mono">{smtp.bind}</span> and passes mail on to{' '}
-                <span className="font-mono">{smtp.upstream}</span>. Counts are since the last start.
+              <p className="text-xs text-[var(--color-ink-2)] mt-0.5">
+                Listens on {smtp.bind} and passes mail on to {smtp.upstream}. Counts are since the last start.
               </p>
               <p className="text-xs text-[var(--color-muted)] mt-0.5">
                 {
@@ -795,303 +639,33 @@ export function StatusPage() {
         </section>
       )}
 
-      {/* Unified Antivirus & Threat Intelligence Engine Inventory */}
       <section className="g-surface overflow-hidden" data-testid="av-engines-panel">
-        <div className="g-panel-header flex-wrap gap-2">
-          <div>
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Antivirus &amp; threat intelligence engines
-            </h2>
-          </div>
-          <div className="flex items-center gap-2">
-            {avHealth?.summary && (
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[11px] font-medium tabular-nums text-[var(--color-ink-2)]">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    avHealth.status === 'degraded_fail_closed'
-                      ? 'bg-[var(--verdict-critical)]'
-                      : 'bg-[var(--verdict-safe)]'
-                  }`}
-                />
-                {avHealth.summary.configured_engines} / {avHealth.summary.total_engines} configured
-                {avHealth.summary.degraded_engines > 0
-                  ? ` · ${avHealth.summary.degraded_engines} degraded`
-                  : ''}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[720px] text-xs text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2 font-medium">Engine</th>
-                <th className="px-4 py-2 font-medium">Status</th>
-                <th className="px-4 py-2 font-medium">Configuration &amp; Telemetry</th>
-                <th className="px-4 py-2 font-medium text-right">Live Test</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--color-rule)]">
-              {(avHealth?.engines ?? []).map((eng: AvEngineSummaryItem) => {
-                const probe = avTestResults[eng.id];
-                const badgeMeta =
-                  eng.status === 'healthy'
-                    ? {
-                        label: 'Active & Healthy',
-                        cls: 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]',
-                        dot: 'bg-[var(--verdict-safe)]',
-                      }
-                    : eng.status === 'configured'
-                      ? {
-                          label: 'Configured (Cloud)',
-                          cls: 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]',
-                          dot: 'bg-[var(--color-teal)]',
-                        }
-                      : eng.status === 'unreachable'
-                        ? {
-                            label: 'Unreachable',
-                            cls: 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]',
-                            dot: 'bg-[var(--verdict-critical)]',
-                          }
-                        : {
-                            label: 'Not Configured (No-op)',
-                            cls: 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]',
-                            dot: 'bg-[var(--color-rule-strong)]',
-                          };
-
-                return (
-                  <tr key={eng.id} className="g-row-hover">
-                    <td className="px-4 py-2.5 align-top whitespace-nowrap">
-                      <div className="font-semibold text-[var(--color-ink)]">{eng.display_name}</div>
-                      <div className="text-[10px] text-[var(--color-muted)] font-mono mt-0.5">
-                        {eng.service_name} · {eng.category}
-                      </div>
-                    </td>
-                    <td className="px-4 py-2.5 align-top whitespace-nowrap">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${badgeMeta.cls}`}
-                        >
-                          <span className={`w-1.5 h-1.5 rounded-full ${badgeMeta.dot}`} />
-                          {badgeMeta.label}
-                        </span>
-                        {eng.fail_closed && (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold">
-                            Fail-Closed
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-4 py-2.5 align-top">
-                      <div className="text-[11px] text-[var(--color-ink-2)]">{eng.detail}</div>
-                      {!eng.configured && eng.env_hint && (
-                        <div className="text-[10px] font-mono text-[var(--color-muted)] mt-0.5">
-                          Configure: {eng.env_hint}
-                        </div>
-                      )}
-                      {probe && (
-                        <div
-                          className={`mt-1.5 px-2 py-1 rounded-[var(--radius-xs)] border text-[10px] font-mono ${
-                            probe.ok
-                              ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                              : 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-                          }`}
-                        >
-                          [{probe.ok ? 'PASS' : 'FAIL'} · {probe.latency_ms}ms] {probe.message}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 align-top text-right whitespace-nowrap">
-                      {isAdmin && eng.testable ? (
-                        <button
-                          type="button"
-                          disabled={testingEngineId === eng.id}
-                          onClick={() => void handleTestAvEngine(eng.id, eng.display_name)}
-                          className="g-btn-secondary h-7 px-2.5 text-[11px]"
-                        >
-                          {testingEngineId === eng.id ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Shield className="w-3 h-3" strokeWidth={1.75} />
-                          )}
-                          Test
-                        </button>
-                      ) : (
-                        <span className="text-[10px] text-[var(--color-muted)]">—</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-              {(avHealth?.engines ?? []).length === 0 && (
-                <tr>
-                  <td colSpan={4} className="px-4 py-6 text-center text-[var(--color-muted)]">
-                    Loading AV engine health matrix...
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {/* Microsoft Defender for Endpoint (MDE) 3-Layer Integration Status */}
-      {isAdmin && (
-      <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap">
-          <div>
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Microsoft Defender for Endpoint (MDE)
-            </h2>
-          </div>
-          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)]">
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                mdeStatus?.local.healthy ||
-                mdeStatus?.cloud.configured ||
-                (mdeStatus?.indicator_sinks_enabled ?? 0) > 0
-                  ? 'bg-[var(--verdict-safe)]'
-                  : 'bg-[var(--color-rule-strong)]'
-              }`}
-            />
-            {mdeStatus?.local.healthy ||
-            mdeStatus?.cloud.configured ||
-            (mdeStatus?.indicator_sinks_enabled ?? 0) > 0
-              ? 'Active'
-              : 'Standby (unconfigured)'}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
-          <div className="px-4 py-3 space-y-1">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              Layer 1 · Local AV engine
-            </div>
-            <div className="text-xs font-semibold text-[var(--color-ink)] flex items-center gap-1.5">
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  mdeStatus?.local.healthy
-                    ? 'bg-[var(--verdict-safe)]'
-                    : mdeStatus?.local.configured
-                      ? 'bg-[var(--verdict-critical)]'
-                      : 'bg-[var(--color-rule-strong)]'
-                }`}
-              />
-              {mdeStatus?.local.healthy
-                ? 'Healthy'
-                : mdeStatus?.local.configured
-                  ? 'Degraded'
-                  : 'Not configured'}
-            </div>
-            <div className="text-[11px] text-[var(--color-muted)] font-mono truncate">
-              {mdeStatus?.local.definitions_version
-                ? `Defs ${mdeStatus.local.definitions_version} · Engine ${mdeStatus.local.engine_version ?? '—'}`
-                : mdeStatus?.local.error
-                  ? mdeStatus.local.error
-                  : 'Set GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp'}
-            </div>
-            {isAdmin && (
-              <div className="pt-1">
-                <button
-                  type="button"
-                  disabled={testingEngineId === 'mde_local'}
-                  onClick={() => void handleTestAvEngine('mde_local', 'MDE Local AV')}
-                  className="g-btn-secondary h-6 px-2 text-[10px]"
-                >
-                  {testingEngineId === 'mde_local' ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Shield className="w-3 h-3" strokeWidth={1.75} />
-                  )}
-                  Test Local MDE
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="px-4 py-3 space-y-1">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              Layer 2 · Cloud reputation &amp; fleet
-            </div>
-            <div className="text-xs font-semibold text-[var(--color-ink)] flex items-center gap-1.5">
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  mdeStatus?.cloud.configured
-                    ? 'bg-[var(--verdict-safe)]'
-                    : 'bg-[var(--color-rule-strong)]'
-                }`}
-              />
-              {mdeStatus?.cloud.configured ? 'Configured' : 'Not configured'}
-            </div>
-            <div className="text-[11px] text-[var(--color-muted)] font-mono truncate">
-              {mdeStatus?.cloud.api_url || 'https://au.api.security.microsoft.com'}
-            </div>
-            {isAdmin && (
-              <div className="pt-1">
-                <button
-                  type="button"
-                  disabled={testingEngineId === 'mde_cloud'}
-                  onClick={() => void handleTestAvEngine('mde_cloud', 'MDE Cloud API')}
-                  className="g-btn-secondary h-6 px-2 text-[10px]"
-                >
-                  {testingEngineId === 'mde_cloud' ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Shield className="w-3 h-3" strokeWidth={1.75} />
-                  )}
-                  Test MDE Cloud API
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="px-4 py-3 space-y-1">
-            <div className="text-[11px] font-medium text-[var(--color-muted)]">
-              Layer 3 · Indicator push sinks
-            </div>
-            <div className="text-xs font-semibold text-[var(--color-ink)] tabular-nums">
-              {mdeStatus?.indicator_sinks_enabled ?? 0} active
-              {(mdeStatus?.indicator_sinks_count ?? 0) > (mdeStatus?.indicator_sinks_enabled ?? 0)
-                ? ` / ${mdeStatus?.indicator_sinks_count} total`
-                : ''}
-            </div>
-            <div className="text-[11px] text-[var(--color-muted)]">
-              Auto-blocks detected SHA-256 hashes across tenant endpoints (TLP:RED safe).
-            </div>
-          </div>
-        </div>
-      </section>
-      )}
-
-      {/* Compact Hairline-Divided Collection Inventory Ledger */}
-      <section className="g-surface overflow-hidden">
         <div className="g-panel-header">
-          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            Collection inventory
-          </h2>
-          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-            {collectionEntries.length} collections
-          </span>
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">Antivirus and threat intelligence</h2>
         </div>
-
-        {collectionEntries.length > 0 ? (
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-px bg-[var(--color-rule)]">
-            {collectionEntries.map(([col, count]) => (
-              <div key={col} className="bg-[var(--color-paper-2)] px-3.5 py-2.5">
-                <div className="text-[11px] font-medium text-[var(--color-muted)] truncate">
-                  {col}
-                </div>
-                <div className="text-base font-semibold tabular-nums text-[var(--color-ink)] mt-0.5">
-                  {Number(count).toLocaleString()}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="px-4 py-6 text-center text-xs text-[var(--color-muted)]">
-            No collection metrics reported yet.
-          </div>
+        <EngineTable
+          engines={engines.filter((engine) => engine.configured)}
+          canTest={isAdmin}
+          testing={testingEngineId}
+          results={avTestResults}
+          onTest={(engine) => void handleTestAvEngine(engine.id, engine.display_name)}
+        />
+        {engines.some((engine) => !engine.configured) && (
+          <details className="border-t border-[var(--color-rule)]">
+            <summary className="px-4 py-3 text-xs text-[var(--color-ink-2)] cursor-pointer hover:text-[var(--color-ink)]">
+              Not set up
+            </summary>
+            <dl className="px-4 pb-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-xs">
+              {engines
+                .filter((engine) => !engine.configured)
+                .map((engine) => (
+                  <div key={engine.id}>
+                    <dt className="text-[var(--color-ink)]">{engine.display_name}</dt>
+                    <dd className="font-mono text-[11px] text-[var(--color-muted)] break-words">{engine.env_hint}</dd>
+                  </div>
+                ))}
+            </dl>
+          </details>
         )}
       </section>
 
@@ -1101,36 +675,26 @@ export function StatusPage() {
         <div className="g-panel-header flex-wrap">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              SIEM / Sentinel output sinks
+              Results go to
             </h2>
           </div>
-          {isAdmin ? (
-            <button
-              type="button"
-              onClick={() => setAddOpen(true)}
-              className="g-btn-primary h-8!"
-            >
-              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-              Add sink
-            </button>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[11px] font-medium text-[var(--color-muted)]">
-              <Lock className="w-3 h-3" strokeWidth={1.75} />
-              Read-only · Admin required to manage sinks
-            </span>
-          )}
+          <button type="button" onClick={() => setAddOpen(true)} className="g-btn-secondary h-8!">
+            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Add sink
+          </button>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full min-w-[580px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2 font-medium">Sink</th>
-                <th className="px-4 py-2 font-medium">Type</th>
-                <th className="px-4 py-2 font-medium">Target</th>
-                <th className="px-4 py-2 font-medium text-right">Sends</th>
-                <th className="px-4 py-2 font-medium text-right">Sent / errors</th>
-                <th className="px-4 py-2 font-medium text-right">Actions</th>
+                <th className="px-4 py-2 font-medium">Name</th>
+                <th className="px-4 py-2 font-medium">Address</th>
+                <th className="px-4 py-2 font-medium">What is sent</th>
+                <th className="px-4 py-2 font-medium text-right">Sent</th>
+                <th className="px-4 py-2">
+                  <span className="sr-only">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -1140,70 +704,29 @@ export function StatusPage() {
                 const isDeleting = deletingId === sink.id;
                 return (
                   <tr key={sink.id} className="g-row-hover">
-                    <td className="px-4 py-2.5 align-middle">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                            sink.enabled
-                              ? 'bg-[var(--verdict-safe)]'
-                              : 'bg-[var(--color-rule-strong)]'
-                          }`}
-                          title={sink.enabled ? 'Enabled' : 'Disabled'}
-                        />
-                        <span className="font-semibold text-[var(--color-ink)]">
-                          {sink.name}
-                        </span>
-                      </div>
+                    <td className="px-4 py-2.5 align-top">
+                      <div className="font-medium text-[var(--color-ink)]">{sink.name}</div>
+                      <div className="text-[var(--color-muted)]">{kindInfo.label}</div>
+                      {!sink.enabled && <div className="text-[var(--verdict-suspicious)]">Paused</div>}
                       {sink.last_error && (
-                        <div
-                          className="text-[10px] text-[var(--verdict-critical)] truncate max-w-xs mt-0.5"
-                          title={sink.last_error}
-                        >
-                          Last error: {sink.last_error}
-                        </div>
+                        <div className="text-[var(--verdict-critical)] max-w-xs break-words">{sink.last_error}</div>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 align-middle whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${kindInfo.badgeClass}`}
-                      >
-                        {kindInfo.label}
-                      </span>
-                    </td>
-                    <td
-                      className="px-4 py-2.5 align-middle font-mono text-[11px] text-[var(--color-ink-2)] max-w-xs truncate"
-                      title={sink.target}
-                    >
+                    <td className="px-4 py-2.5 align-top text-[var(--color-ink-2)] max-w-xs truncate" title={sink.target}>
                       {sink.target}
                     </td>
-                    <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
-                      Scans ≥ {sink.min_score}
-                      {sink.audit_events && <div>Audit log</div>}
+                    <td className="px-4 py-2.5 align-top text-[var(--color-ink-2)] tabular-nums">
+                      {sink.min_score > 0 ? `Results from a score of ${sink.min_score}` : 'All results'}
+                      {sink.audit_events && ', audit log'}
                     </td>
-                    <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5 tabular-nums">
-                        <span className="text-[var(--verdict-safe)] font-semibold">
-                          {sink.sent_count.toLocaleString()}
-                        </span>
-                        <span className="text-[var(--color-rule-strong)]">/</span>
-                        <span
-                          className={
-                            sink.error_count > 0
-                              ? 'text-[var(--verdict-critical)] font-semibold'
-                              : 'text-[var(--color-muted)]'
-                          }
-                        >
-                          {sink.error_count.toLocaleString()}
-                        </span>
-                      </div>
-                      {sink.last_sent && (
-                        <div className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
-                          {formatRelativeTime(sink.last_sent)}
-                        </div>
+                    <td className="px-4 py-2.5 align-top text-right whitespace-nowrap tabular-nums text-[var(--color-ink)]">
+                      {sink.sent_count.toLocaleString()}
+                      {sink.error_count > 0 && (
+                        <div className="text-[var(--verdict-critical)]">{sink.error_count.toLocaleString()} failed</div>
                       )}
                       {(sink.waiting_count ?? 0) > 0 && (
                         <div
-                          className="text-[10px] tabular-nums text-[var(--verdict-suspicious)] mt-0.5"
+                          className="text-[var(--verdict-suspicious)]"
                           title="These events could not be delivered. Gantry keeps sending them again until they arrive."
                         >
                           {sink.waiting_count?.toLocaleString()} waiting
@@ -1211,48 +734,32 @@ export function StatusPage() {
                       )}
                       {(sink.withheld_count ?? 0) > 0 && (
                         <div
-                          className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5"
+                          className="text-[var(--color-muted)]"
                           title="These events have a marking that may not leave Gantry, so they were not sent."
                         >
-                          {sink.withheld_count?.toLocaleString()} withheld (marking)
+                          {sink.withheld_count?.toLocaleString()} kept back for their marking
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
-                      {isAdmin ? (
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={isTesting || isDeleting}
-                            onClick={() => void handleTestSink(sink)}
-                            className="g-btn-secondary h-7! px-2.5! text-[11px]!"
-                            title="Send synthetic test event to this sink"
-                          >
-                            {isTesting ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Send className="w-3 h-3" strokeWidth={1.75} />
-                            )}
-                            Test
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isDeleting || isTesting}
-                            onClick={() => setSinkToDelete(sink)}
-                            className="g-btn-danger h-7! px-2.5! text-[11px]!"
-                            title="Delete sink"
-                          >
-                            {isDeleting ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-3 h-3" strokeWidth={1.75} />
-                            )}
-                            Delete
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-[11px] text-[var(--color-muted)]">Read-only</span>
-                      )}
+                    <td className="px-4 py-2.5 align-top text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isDeleting || isTesting}
+                          onClick={() => setSinkToDelete(sink)}
+                          className="g-btn-ghost h-7! px-2! text-[11px]!"
+                        >
+                          {isDeleting ? 'Deleting…' : 'Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTesting || isDeleting}
+                          onClick={() => void handleTestSink(sink)}
+                          className="g-btn-secondary h-7! px-2.5! text-[11px]!"
+                        >
+                          {isTesting ? 'Testing…' : 'Test'}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -1260,19 +767,8 @@ export function StatusPage() {
 
               {!sinksLoading && sinks.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center">
-                    <div className="text-xs text-[var(--color-muted)] space-y-1">
-                      <p className="font-medium text-[var(--color-ink-2)]">
-                        No SIEM output sinks configured yet.
-                      </p>
-                      <p>
-                        Click <span className="font-semibold text-[var(--color-ink)]">Add sink</span> above or configure via{' '}
-                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_SYSLOG_ADDR</code>,{' '}
-                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_SENTINEL_WEBHOOK_URL</code>,{' '}
-                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_ELASTIC_URL</code>, or{' '}
-                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_WEBHOOK_URL</code>.
-                      </p>
-                    </div>
+                  <td colSpan={5} className="px-4 py-8 text-center text-[var(--color-muted)]">
+                    Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic.
                   </td>
                 </tr>
               )}
@@ -1282,106 +778,25 @@ export function StatusPage() {
       </section>
       )}
 
-      {/* Fast-Path Ingress (/api/v4/ingest/) & MCP (/api/v4/mcp) Technical Reference Panel */}
-      <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap">
-          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            Fast-path ingress &amp; MCP endpoints
-          </h2>
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] text-[10px] font-semibold">
-            <Shield className="w-3 h-3" strokeWidth={1.75} />
-            TLP:RED Outbound Guard Active
-          </span>
-        </div>
-
-        <div className="divide-y divide-[var(--color-rule)]">
-          <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)]">
-            {/* Ingest Endpoint */}
-            <div className="p-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Synchronous scan ingress
-                </span>
-                <CopyButton value={ingestUrl} label="Copy URL" />
-              </div>
-              <div className="font-mono text-xs text-[var(--color-ink)] truncate">
-                POST {ingestUrl}
-              </div>
-              <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed">
-                Strelka-inspired synchronous endpoint for email gateways, ICAP proxies, and Zeek/Suricata pipelines. Returns flat JSON verdicts with configurable persistence (
-                <code className="font-mono text-[var(--color-ink)]">persist=malicious|always|never</code>).
-              </p>
+      <section className="g-surface px-4 py-4 space-y-3 text-xs">
+        <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">Addresses for programs</h2>
+        <dl className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3">
+          {[
+            ['Scan a file and wait for the verdict', '/api/v4/ingest/'],
+            ['Tools for an AI assistant (MCP)', '/api/v4/mcp'],
+            ['Description of the API (OpenAPI)', '/api/v4/openapi.json'],
+            ['Metrics (Prometheus)', '/metrics'],
+            ['Whether the server is ready', '/readyz'],
+          ].map(([what, path]) => (
+            <div key={path}>
+              <dt className="text-[11px] text-[var(--color-muted)]">{what}</dt>
+              <dd className="flex items-center gap-1.5 min-w-0 font-mono text-[var(--color-ink)]">
+                <span className="truncate">{window.location.origin + path}</span>
+                <CopyButton value={window.location.origin + path} />
+              </dd>
             </div>
-
-            {/* MCP Endpoint */}
-            <div className="p-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Model Context Protocol (MCP)
-                </span>
-                <CopyButton value={mcpUrl} label="Copy URL" />
-              </div>
-              <div className="font-mono text-xs text-[var(--color-ink)] truncate">
-                POST {mcpUrl}
-              </div>
-              <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed">
-                JSON-RPC 2.0 server (<code className="font-mono text-[var(--color-ink)]">initialize</code>,{' '}
-                <code className="font-mono text-[var(--color-ink)]">tools/list</code>,{' '}
-                <code className="font-mono text-[var(--color-ink)]">tools/call</code>) for AI-assisted sample submission, search, alert triage, badlist/safelist management, and signature lookups.
-              </p>
-            </div>
-          </div>
-
-          {/* External Engines Technical Reference Ledger */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--color-rule)]">
-            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
-              <div className="text-xs font-semibold text-[var(--color-ink)]">
-                ClamAV (<code className="font-mono">clamd</code> INSTREAM)
-              </div>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Pure-Rust TCP <code className="font-mono text-[var(--color-ink-2)]">zINSTREAM</code> scanner (zero C deps). Configure via{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CLAMD_ADDR</code> or{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">ClamAV</code> service config{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">addr</code>.
-              </p>
-            </div>
-
-            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
-              <div className="text-xs font-semibold text-[var(--color-ink)]">
-                OPSWAT MetaDefender Cloud v4
-              </div>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Multi-engine AV hash lookup (<code className="font-mono text-[var(--color-ink-2)]">/v4/hash/&#123;sha256&#125;</code>). Set{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_METADEFENDER_API_KEY</code> or{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">MetaDefender</code> service{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">api_key</code>.
-              </p>
-            </div>
-
-            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
-              <div className="text-xs font-semibold text-[var(--color-ink)]">
-                VirusTotal v3
-              </div>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Hash reputation & engine breakdown (<code className="font-mono text-[var(--color-ink-2)]">/api/v3/files/&#123;sha256&#125;</code>). Set{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_VT_API_KEY</code> or{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">VirusTotal</code> service{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">api_key</code>.
-              </p>
-            </div>
-
-            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
-              <div className="text-xs font-semibold text-[var(--color-ink)]">
-                CAPEv2 Sandbox
-              </div>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Dynamic detonation & process trees via{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_URL</code> /{' '}
-                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_TOKEN</code>.
-              </p>
-            </div>
-          </div>
-        </div>
+          ))}
+        </dl>
       </section>
 
       {/* Service Health Ledger */}

@@ -31,7 +31,7 @@ test('a policy paints over QR codes', async ({ page }) => {
   await page.goto('/clean?policy=strict');
   await expect(page.locator('#cdr-policy-select')).toHaveValue('strict');
   await page.locator('input[type="file"]').setInputFiles(code);
-  await page.getByRole('button', { name: /Clean & rebuild/i }).click();
+  await page.getByRole('button', { name: 'Clean file' }).click();
   await expect(page.getByText(/mfa-renew\.example\.net/).first()).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole('button', { name: /Download clean file/i })).toBeVisible();
 });

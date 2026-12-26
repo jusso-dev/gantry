@@ -29,7 +29,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, inWords, truncateHash } from '../lib/format';
-import { holdReason } from '../lib/holdReasons';
+import { holdReasons } from '../lib/holdReasons';
 import { CheckField, Field } from '../components/Field';
 import { ReviewContent } from '../components/ReviewContent';
 import type { SeenContent } from '../components/ReviewContent';
@@ -1251,15 +1251,15 @@ function QuarantineQueueTab({
                 }`}
               >
                 <span>{btn.label}</span>
-                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                  {counts[btn.id]}
-                </span>
+                {counts[btn.id] > 0 && (
+                  <span className="text-[11px] tabular-nums text-[var(--color-muted)]">{counts[btn.id]}</span>
+                )}
               </button>
             );
           })}
         </div>
 
-        <div className="flex items-center gap-2 flex-1 sm:flex-initial min-w-[220px]">
+        <div className="flex items-center gap-2 flex-1 sm:flex-initial min-w-[300px]">
           <input
             type="text"
             value={searchTerm}
@@ -1354,7 +1354,7 @@ function QuarantineQueueTab({
                         </div>
                         {item.status === 'pending_review' && (
                           <div className="text-[var(--color-muted)]">
-                            {item.reasons.map(holdReason).join(', ')}
+                            {holdReasons(item.reasons)}
                             {item.expires_at && `. Expires ${formatRelativeTime(item.expires_at)}`}
                           </div>
                         )}
@@ -1488,7 +1488,7 @@ function QuarantineQueueTab({
                     <ul className="list-disc pl-4 space-y-1 text-[var(--color-ink-2)]">
                       {(selectedItem.reason_details.length > 0
                         ? selectedItem.reason_details
-                        : selectedItem.reasons.map(holdReason)
+                        : [holdReasons(selectedItem.reasons)]
                       ).map((detail, idx) => (
                         <li key={idx}>{detail}</li>
                       ))}
@@ -1508,7 +1508,7 @@ function QuarantineQueueTab({
                     </p>
                   )}
 
-                  {hasApproverRole && (
+                  {hasApproverRole && !isSelfSubmitter && (
                     <p className="text-xs text-[var(--color-ink-2)] [overflow-wrap:anywhere]">
                       {selectedItem.is_cleaned ? (
                         <>
@@ -1924,7 +1924,7 @@ function DirectionalTransferTab({
               <button
                 type="button"
                 onClick={() => setEditing('new')}
-                className="g-btn-primary h-8 px-2.5 text-xs"
+                className="g-btn-secondary h-8 px-2.5 text-xs"
               >
                 <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
                 New policy
@@ -2394,7 +2394,7 @@ function DirectionalTransferTab({
                 <div className="pt-3 border-t border-[var(--color-rule)] space-y-1">
                   <h3 className="text-xs font-semibold text-[var(--color-ink)]">Why it is held</h3>
                   <p className="text-xs text-[var(--color-ink-2)]">
-                    {outcome.reasons.map(holdReason).join(', ')}
+                    {holdReasons(outcome.reasons)}
                   </p>
                 </div>
               )}

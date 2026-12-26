@@ -23,7 +23,7 @@ test('a model that runs commands comes out as safetensors', async ({ page }) => 
     .locator('input[type=file]')
     .first()
     .setInputFiles({ name: 'weights.pkl', mimeType: 'application/octet-stream', buffer: infected() });
-  await page.getByRole('button', { name: /Clean & rebuild/i }).click();
+  await page.getByRole('button', { name: 'Clean file' }).click();
   await expect(page.getByText('The file runs code when it is opened: posix.system').first()).toBeVisible();
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: /^Download/ }).first().click();

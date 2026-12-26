@@ -104,7 +104,7 @@ test('a stray click or key does not lose what was typed', async ({ page }) => {
 });
 
 test('the page stays where it is behind a dialog', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 500 });
+  await page.setViewportSize({ width: 1280, height: 320 });
   await signIn(page, ADMIN_USER, ADMIN_PASS);
   await expect(page).not.toHaveURL(/\/login$/);
   await page.goto('/status');
@@ -115,7 +115,7 @@ test('the page stays where it is behind a dialog', async ({ page }) => {
   expect(before.scroll).toBeGreaterThan(0);
   await opener.click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await page.mouse.move(10, 250);
+  await page.mouse.move(10, 200);
   await page.mouse.wheel(0, 600);
   expect(await page.evaluate(() => window.scrollY)).toBe(before.scroll);
   expect(await nav.boundingBox()).toEqual(before.nav);

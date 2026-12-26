@@ -1869,7 +1869,7 @@ function ProactiveDlpTab({
             </div>
           )}
 
-          <div className="flex items-center justify-end">
+          <div>
             <button
               type="button"
               onClick={() => void handleScan()}

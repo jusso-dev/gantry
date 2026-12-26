@@ -33,7 +33,7 @@ test('cleaning takes orders for an AI out, or blocks the file', async ({ page })
   await page.goto('/clean?policy=default');
   await expect(page.locator('#cdr-policy-select')).toHaveValue('default');
   await page.locator('input[type="file"]').setInputFiles(application);
-  await page.getByRole('button', { name: /Clean & rebuild/i }).click();
+  await page.getByRole('button', { name: 'Clean file' }).click();
   await expect(page.getByText(/Took out hidden instructions for an AI/).first()).toBeVisible({ timeout: 20_000 });
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: /Download clean file/i }).click();
@@ -44,7 +44,7 @@ test('cleaning takes orders for an AI out, or blocks the file', async ({ page })
   await page.goto('/clean?policy=strict');
   await expect(page.locator('#cdr-policy-select')).toHaveValue('strict');
   await page.locator('input[type="file"]').setInputFiles(application);
-  await page.getByRole('button', { name: /Clean & rebuild/i }).click();
+  await page.getByRole('button', { name: 'Clean file' }).click();
   await expect(page.getByText(/Rejected hidden instructions for an AI/).first()).toBeVisible({ timeout: 20_000 });
 
   await page.goto('/manage/policies');

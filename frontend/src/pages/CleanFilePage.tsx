@@ -1,12 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  Ban,
-  CheckCircle2,
-  Code2,
   Download,
-  FileCode,
-  KeyRound,
   Loader2,
   ShieldCheck,
   SlidersHorizontal,
@@ -23,7 +18,7 @@ import type {
   CdrProtectResponse,
   CdrReportItem,
 } from '../api/types';
-import { bytesToSize, downloadJsonFile, truncateHash } from '../lib/format';
+import { bytesToSize, downloadJsonFile } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import { CopyButton } from '../components/CopyButton';
 import { SecretInput } from '../components/SecretInput';
@@ -90,30 +85,22 @@ function getOutcomeMeta(outcome: CdrOutcome) {
   switch (outcome) {
     case 'sanitised':
       return {
-        label: 'Sanitised',
-        headline: 'Active content removed and file rebuilt',
-        dotColor: 'var(--color-teal)',
+        label: 'Cleaned',
         textColor: 'text-[var(--color-teal)]',
       };
     case 'clean':
       return {
-        label: 'Clean',
-        headline: 'File verified structurally clean',
-        dotColor: 'var(--verdict-safe)',
+        label: 'Nothing to take out',
         textColor: 'text-[var(--verdict-safe)]',
       };
     case 'disallowed':
       return {
-        label: 'Disallowed',
-        headline: 'File blocked by active CDR policy',
-        dotColor: 'var(--verdict-critical)',
+        label: 'Blocked by the policy',
         textColor: 'text-[var(--verdict-critical)]',
       };
     default:
       return {
-        label: 'Unsupported',
-        headline: 'Format not supported for structural reconstruction',
-        dotColor: 'var(--verdict-suspicious)',
+        label: 'Gantry cannot clean this kind of file',
         textColor: 'text-[var(--verdict-suspicious)]',
       };
   }
@@ -135,90 +122,50 @@ function getSeverityMeta(severity?: string): { dotColor: string; textColor: stri
 
 function ReportItemsTable({
   title,
-  subtitle,
   items,
-  emptyText,
 }: {
   title: string;
-  subtitle: string;
   items: CdrReportItem[];
-  emptyText: string;
 }) {
+  if (items.length === 0) return null;
   return (
     <section className="g-surface overflow-hidden">
       <div className="g-panel-header">
-        <div className="min-w-0">
-          <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            {title}
-          </h3>
-          <p className="text-xs text-[var(--color-muted)]">{subtitle}</p>
-        </div>
-        <span className="text-xs tabular-nums text-[var(--color-muted)] shrink-0">
-          {items.length}
-        </span>
+        <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">{title}</h3>
       </div>
 
-      {items.length > 0 ? (
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                <th className="px-4 py-2 font-medium whitespace-nowrap">ID</th>
+                <th className="px-4 py-2 font-medium">What</th>
+                <th className="px-4 py-2 font-medium">Where</th>
+                <th className="px-4 py-2 font-medium whitespace-nowrap">Risk</th>
                 <th className="px-4 py-2 font-medium whitespace-nowrap">Code</th>
-                <th className="px-4 py-2 font-medium whitespace-nowrap">Severity</th>
-                <th className="px-4 py-2 font-medium">Location</th>
-                <th className="px-4 py-2 font-medium">Description</th>
-                <th className="px-4 py-2 font-medium text-right whitespace-nowrap">Count</th>
-                <th className="px-4 py-2 font-medium text-right whitespace-nowrap">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
               {items.map((item, idx) => {
                 const severity = item.severity || item.risk_level || 'info';
                 const sevMeta = getSeverityMeta(severity);
-                const action = item.action || item.action_taken;
-                const count = item.instance_count ?? item.count;
+                const count = item.instance_count ?? item.count ?? 1;
                 return (
-                  <tr key={`${item.item_id ?? ''}-${item.code}-${item.location}-${idx}`} className="g-row-hover">
-                    <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
-                      {item.item_id !== undefined && item.item_id > 0 ? `#${item.item_id}` : '—'}
-                    </td>
-                    <td className="px-4 py-2.5 text-[11px] font-medium text-[var(--color-ink)] whitespace-nowrap">
-                      {item.code || '—'}
-                    </td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium capitalize ${sevMeta.textColor}`}>
-                        <span
-                          className="w-1.5 h-1.5 rounded-full shrink-0"
-                          style={{ backgroundColor: sevMeta.dotColor }}
-                        />
-                        {severity}
-                      </span>
-                    </td>
-                    <td
-                      className="px-4 py-2.5 text-[11px] text-[var(--color-ink-2)] max-w-[220px] truncate"
-                      title={item.location}
-                    >
-                      {item.location || '—'}
-                    </td>
-                    <td className="px-4 py-2.5 text-[var(--color-ink-2)] leading-relaxed">
+                  <tr key={`${item.item_id ?? ''}-${item.code}-${item.location}-${idx}`} className="align-top">
+                    <td className="px-4 py-2.5 text-[var(--color-ink)]">
                       {item.description}
+                      {count > 1 && <span className="text-[var(--color-muted)]"> ({count} times)</span>}
                     </td>
-                    <td className="px-4 py-2.5 text-right text-[11px] tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
-                      {count !== undefined ? `×${count}` : '×1'}
+                    <td className="px-4 py-2.5 text-[var(--color-ink-2)] max-w-[260px] truncate" title={item.location}>
+                      {item.location}
                     </td>
-                    <td className="px-4 py-2.5 text-right text-[11px] text-[var(--color-muted)] whitespace-nowrap">
-                      {action ? formatSnakeLabel(action) : '—'}
-                    </td>
+                    <td className={`px-4 py-2.5 whitespace-nowrap ${sevMeta.textColor}`}>{formatSnakeLabel(severity)}</td>
+                    <td className="px-4 py-2.5 text-[var(--color-muted)] whitespace-nowrap">{item.code}</td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
         </div>
-      ) : (
-        <div className="px-4 py-5 text-xs text-[var(--color-muted)]">{emptyText}</div>
-      )}
     </section>
   );
 }
@@ -348,7 +295,7 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
       <div className="g-panel-header">
         <div className="min-w-0">
           <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            Archive members
+            Files in the archive
           </h3>
         </div>
         <span className="text-xs tabular-nums text-[var(--color-muted)] shrink-0">
@@ -360,11 +307,11 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
         <table className="w-full text-xs text-left border-collapse">
           <thead>
             <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-              <th className="px-4 py-2 font-medium">Member path</th>
-              <th className="px-4 py-2 font-medium">Engine / type</th>
-              <th className="px-4 py-2 font-medium">Outcome</th>
-              <th className="px-4 py-2 font-medium text-right">Size (orig → clean)</th>
-              <th className="px-4 py-2 font-medium text-right">Sanitised / issues</th>
+              <th className="px-4 py-2 font-medium">Name</th>
+              <th className="px-4 py-2 font-medium">Type</th>
+              <th className="px-4 py-2 font-medium">Result</th>
+              <th className="px-4 py-2 font-medium text-right">Size</th>
+              <th className="px-4 py-2 font-medium text-right">Findings</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--color-rule)]">
@@ -382,28 +329,16 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
                     {m.path}
                   </td>
                   <td className="px-4 py-2.5 text-[11px] text-[var(--color-muted)] whitespace-nowrap">
-                    {m.engine || m.file_type || m.mime || '—'}
+                    {m.file_type || m.mime}
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
-                    <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${meta.textColor}`}>
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: meta.dotColor }}
-                      />
-                      {meta.label}
-                    </span>
+                    <span className={meta.textColor}>{meta.label}</span>
                   </td>
                   <td className="px-4 py-2.5 text-right text-[11px] tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                     {bytesToSize(m.original_size)} → {bytesToSize(m.sanitized_size)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-[11px] tabular-nums whitespace-nowrap">
-                    <span className={sanCount > 0 ? 'text-[var(--color-teal)] font-medium' : 'text-[var(--color-muted)]'}>
-                      {sanCount}
-                    </span>
-                    <span className="text-[var(--color-rule-strong)] mx-1">/</span>
-                    <span className={issCount > 0 ? 'text-[var(--verdict-critical)] font-medium' : 'text-[var(--color-muted)]'}>
-                      {issCount}
-                    </span>
+                    {sanCount + issCount}
                   </td>
                 </tr>
               );
@@ -427,8 +362,6 @@ export function CleanFilePage() {
   const [filePassword, setFilePassword] = useState('');
 
   const [processing, setProcessing] = useState(false);
-  const [activeStage, setActiveStage] = useState<number>(-1);
-  const [clientElapsedMs, setClientElapsedMs] = useState<number | null>(null);
   const [response, setResponse] = useState<CdrProtectResponse | null>(null);
   const [activeTab, setActiveTab] = useState<ReportTab>('summary');
 
@@ -463,8 +396,6 @@ export function CleanFilePage() {
     if (!file) return;
     setSelectedFile(file);
     setResponse(null);
-    setActiveStage(-1);
-    setClientElapsedMs(null);
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -483,18 +414,10 @@ export function CleanFilePage() {
     setProcessing(true);
     setResponse(null);
     setActiveTab('summary');
-    setActiveStage(0);
-
-    const startedAt = performance.now();
-    const t1 = window.setTimeout(() => setActiveStage((s) => (s < 1 ? 1 : s)), 120);
-    const t2 = window.setTimeout(() => setActiveStage((s) => (s < 2 ? 2 : s)), 280);
 
     try {
       const res = await cdrApi.protectFile(selectedFile, selectedPolicy, filePassword);
-      const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
-      setClientElapsedMs(elapsed);
       setResponse(res);
-      setActiveStage(4);
 
       const outcome = res.report?.outcome;
       const origName = res.report?.filename || res.report?.original_filename || selectedFile.name;
@@ -503,18 +426,15 @@ export function CleanFilePage() {
           `Rebuilt "${res.report.sanitized_filename}". Taken out: ${res.report.sanitisation_items?.length ?? 0}`
         );
       } else if (outcome === 'clean') {
-        toast.success(`Verified "${origName}" clean — ready for delivery`);
+        toast.success(`Nothing to take out of "${origName}"`);
       } else if (outcome === 'disallowed') {
-        toast.error(`File disallowed by "${selectedPolicy}" CDR policy`);
+        toast.error(`The policy "${selectedPolicy}" does not allow this file`);
       } else {
-        toast.info('Format is not supported by structural CDR');
+        toast.info('Gantry cannot clean this kind of file');
       }
     } catch (err) {
-      setActiveStage(-1);
-      toast.error(err instanceof Error ? err.message : 'CDR rebuild request failed');
+      toast.error(err instanceof Error ? err.message : 'The file could not be cleaned');
     } finally {
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
       setProcessing(false);
     }
   };
@@ -524,58 +444,18 @@ export function CleanFilePage() {
   const allowedItems = report?.allowed_items ?? [];
   const remedyItems = report?.remedy_items ?? [];
   const issueItems = report?.issue_items ?? [];
-  const contentItems = report?.content_items ?? [];
   const archiveMembers = report?.archive_members ?? [];
   const archiveManifest = report?.archive_manifest ?? null;
 
-  const elapsedMs = report?.processing_time_ms ?? report?.elapsed_ms ?? clientElapsedMs;
-  const sizeDelta = report ? report.sanitized_size - report.original_size : 0;
   const reportFilename = report?.filename || report?.original_filename || 'cdr';
 
-  const pipelineStages = [
-    { key: 'inspect', label: 'Inspect', detail: 'Parse structure & format' },
-    { key: 'sanitise', label: 'Sanitise', detail: 'Apply policy rules' },
-    { key: 'rebuild', label: 'Rebuild', detail: 'Reconstruct clean output' },
-    { key: 'deliver', label: 'Deliver', detail: 'Emit file & audit ledger' },
-  ];
-
-  const getStageState = (idx: number): 'idle' | 'active' | 'done' | 'blocked' => {
-    if (processing) {
-      if (idx < activeStage) return 'done';
-      if (idx === activeStage) return 'active';
-      return 'idle';
-    }
-    if (!report) return 'idle';
-    if (report.outcome === 'disallowed') {
-      if (idx === 0) return 'done';
-      if (idx === 1) return 'blocked';
-      return 'idle';
-    }
-    if (report.outcome === 'unsupported') {
-      if (idx === 0) return 'done';
-      return 'idle';
-    }
-    return 'done';
-  };
-
+  const isRebuilt = report?.outcome === 'sanitised' || report?.outcome === 'clean';
   const outcomeMeta = report ? getOutcomeMeta(report.outcome) : null;
-
-  const resultCodeDisplay =
-    report?.result_code !== undefined
-      ? report.result_label
-        ? `${report.result_code} · ${report.result_label}`
-        : String(report.result_code)
-      : report?.result_label || outcomeMeta?.label || '—';
-
-  const complexityDisplay =
-    typeof report?.complexity_level === 'number' && Number.isFinite(report.complexity_level)
-      ? report.complexity_level.toFixed(2)
-      : '—';
 
   return (
     <div className="space-y-5">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Clean file
@@ -584,60 +464,13 @@ export function CleanFilePage() {
 
         <Link to="/manage/policies" className="g-btn-secondary shrink-0">
           <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
-          Manage policies
+          Policies
         </Link>
       </div>
 
       {/* File Sanitization Workbench */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap">
-          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            File sanitization
-          </h2>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <label
-              htmlFor="cdr-policy-select"
-              className="text-xs font-medium text-[var(--color-muted)]"
-            >
-              Policy
-            </label>
-            <select
-              id="cdr-policy-select"
-              value={selectedPolicy}
-              onChange={(e) => {
-                setSelectedPolicy(e.target.value);
-                // The report on the page is about the other policy.
-                setResponse(null);
-              }}
-              className="g-input h-8 w-auto min-w-[160px] text-xs font-medium"
-            >
-              {policyNames.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
         <div className="p-4 lg:p-5 space-y-4">
-          {selectedPolicyObj?.description && (
-            <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--color-rule)] text-xs">
-              <span className="text-[var(--color-ink-2)] truncate">
-                <span className="font-medium text-[var(--color-ink)]">{selectedPolicyObj.name}</span>
-                {' — '}
-                {selectedPolicyObj.description}
-              </span>
-              <Link
-                to={`/manage/policies?policy=${encodeURIComponent(selectedPolicyObj.name)}`}
-                className="text-xs font-medium text-[var(--color-link)] hover:underline whitespace-nowrap shrink-0"
-              >
-                Inspect rules
-              </Link>
-            </div>
-          )}
-
           {/* Drop Zone */}
           <div
             onDragOver={(e) => {
@@ -677,18 +510,11 @@ export function CleanFilePage() {
                   {selectedFile.name}
                 </div>
                 <div className="text-xs tabular-nums text-[var(--color-muted)]">
-                  {bytesToSize(selectedFile.size)} · {selectedFile.type || 'application/octet-stream'}
+                  {bytesToSize(selectedFile.size)}
                 </div>
               </div>
             ) : (
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-[var(--color-ink)]">
-                  Drop a file here, or click to browse
-                </p>
-                <p className="text-xs text-[var(--color-muted)]">
-                  PDF, Office, Visio, OLE2, EPUB, HTML/SVG, email, images, and ZIP/7z/TAR archives.
-                </p>
-              </div>
+              <p className="text-sm font-medium text-[var(--color-ink)]">Drop a file here, or click to choose one</p>
             )}
           </div>
 
@@ -704,57 +530,59 @@ export function CleanFilePage() {
                   item.description?.toLowerCase().includes('encrypted')
               );
             return (
-              <div
-                className={`rounded-[var(--radius-sm)] border p-3 ${
-                  encryptedBlocked
-                    ? 'border-[var(--color-focus)] bg-[var(--color-paper-2)]'
-                    : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)]'
-                }`}
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 justify-between">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <KeyRound className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
-                    <label
-                      htmlFor="cdr-file-password"
-                      className="text-xs font-medium text-[var(--color-ink)] whitespace-nowrap"
-                    >
-                      File password (optional)
-                    </label>
-                    <span className="text-xs text-[var(--color-muted)] truncate">
-                      {encryptedBlocked
-                        ? 'File is encrypted — enter password and re-run to decrypt & disarm in memory.'
-                        : 'Used only in memory to unlock password-protected PDF, ZIP, or 7z files; never stored.'}
-                    </span>
-                  </div>
-                  <div className="sm:w-64 shrink-0">
-                    <SecretInput
-                      id="cdr-file-password"
-                      name="file password"
-                      value={filePassword}
-                      onChange={(e) => setFilePassword(e.target.value)}
-                      placeholder="Enter document or archive password"
-                      className="h-8 text-xs w-full"
-                    />
-                  </div>
+              <div className="flex flex-wrap items-start gap-4">
+                <div className="w-56">
+                  <label
+                    htmlFor="cdr-policy-select"
+                    className="block mb-1 text-xs font-medium text-[var(--color-ink-2)]"
+                  >
+                    Policy
+                  </label>
+                  <select
+                    id="cdr-policy-select"
+                    value={selectedPolicy}
+                    onChange={(e) => {
+                      setSelectedPolicy(e.target.value);
+                      // The report on the page is about the other policy.
+                      setResponse(null);
+                    }}
+                    title={selectedPolicyObj?.description || undefined}
+                    className="g-input text-xs"
+                  >
+                    {policyNames.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="w-64">
+                  <label
+                    htmlFor="cdr-file-password"
+                    className="block mb-1 text-xs font-medium text-[var(--color-ink-2)]"
+                  >
+                    File password (optional)
+                  </label>
+                  <SecretInput
+                    id="cdr-file-password"
+                    name="file password"
+                    value={filePassword}
+                    onChange={(e) => setFilePassword(e.target.value)}
+                    className="text-xs w-full"
+                  />
+                  {encryptedBlocked && (
+                    <p role="alert" className="mt-1 text-[11px] text-[var(--verdict-critical)]">
+                      The file is locked. Enter its password and try again.
+                    </p>
+                  )}
                 </div>
               </div>
             );
           })()}
 
           {/* Action Row */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-xs text-[var(--color-muted)]">
-              {selectedFile ? (
-                <span>
-                  Ready to apply <span className="font-medium text-[var(--color-ink)]">{selectedPolicy}</span> policy to{' '}
-                  <span className="font-medium text-[var(--color-ink)]">{selectedFile.name}</span>.
-                </span>
-              ) : (
-                <span>Select a file to rebuild with the active policy.</span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
+          <div>
+            <div className="flex items-center gap-2 flex-row-reverse justify-end">
               {selectedFile && (
                 <button
                   type="button"
@@ -762,8 +590,6 @@ export function CleanFilePage() {
                   onClick={() => {
                     setSelectedFile(null);
                     setResponse(null);
-                    setActiveStage(-1);
-                    setClientElapsedMs(null);
                     if (fileInputRef.current) fileInputRef.current.value = '';
                   }}
                   className="g-btn-secondary"
@@ -783,61 +609,12 @@ export function CleanFilePage() {
                 ) : (
                   <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
                 )}
-                {processing ? 'Rebuilding…' : 'Clean & rebuild'}
+                {processing ? 'Cleaning…' : 'Clean file'}
               </button>
             </div>
           </div>
         </div>
 
-        {/* 4-Stage CDR Pipeline Indicator */}
-        <div className="border-t border-[var(--color-rule)]">
-          <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)]">
-            {pipelineStages.map((stage, idx) => {
-              const state = getStageState(idx);
-              return (
-                <div key={stage.key} className="px-4 py-3 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className={`w-5 h-5 rounded-full border text-[11px] font-medium flex items-center justify-center shrink-0 tabular-nums ${
-                        state === 'done'
-                          ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
-                          : state === 'active'
-                            ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
-                            : state === 'blocked'
-                              ? 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-                              : 'border-[var(--color-rule)] text-[var(--color-muted)]'
-                      }`}
-                    >
-                      {state === 'done' ? (
-                        <CheckCircle2 className="w-3 h-3" strokeWidth={2} />
-                      ) : state === 'active' ? (
-                        <Loader2 className="w-3 h-3 animate-spin" strokeWidth={2} />
-                      ) : state === 'blocked' ? (
-                        <Ban className="w-3 h-3" strokeWidth={2} />
-                      ) : (
-                        idx + 1
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-[var(--color-ink)]">
-                        {stage.label}
-                      </div>
-                      <div className="text-[11px] text-[var(--color-muted)] truncate">
-                        {stage.detail}
-                      </div>
-                    </div>
-                  </div>
-
-                  {idx === pipelineStages.length - 1 && elapsedMs !== null && (
-                    <span className="text-xs font-medium tabular-nums text-[var(--color-teal)] shrink-0">
-                      {elapsedMs} ms
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
       </section>
 
       {/* Reconstruction Outcome Report */}
@@ -847,25 +624,7 @@ export function CleanFilePage() {
           <section className="g-surface overflow-hidden">
             <div className="px-4 lg:px-5 py-4 flex flex-wrap items-center justify-between gap-4">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${outcomeMeta.textColor}`}>
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: outcomeMeta.dotColor }}
-                    />
-                    {outcomeMeta.label}
-                  </span>
-                  <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                    {outcomeMeta.headline}
-                  </h2>
-                </div>
-                <p className="text-xs text-[var(--color-muted)] mt-1">
-                  Policy <span className="font-medium text-[var(--color-ink-2)]">{report.policy_name}</span> · Engine{' '}
-                  <span className="font-medium text-[var(--color-ink-2)]">{report.engine}</span> ·{' '}
-                  <span className="tabular-nums">
-                    {sanitisationItems.length} sanitised, {allowedItems.length} allowed, {remedyItems.length} remedies, {issueItems.length} issues
-                  </span>
-                </p>
+                <h2 className={`text-[13px] font-semibold ${outcomeMeta.textColor}`}>{outcomeMeta.label}</h2>
               </div>
 
               {/* Download Actions */}
@@ -887,198 +646,42 @@ export function CleanFilePage() {
                       Download clean file
                     </button>
                   )}
-                {report.outcome === 'disallowed' && (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] text-xs font-medium">
-                    <Ban className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    Blocked — download disabled
-                  </span>
-                )}
-                {report.outcome === 'unsupported' && (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-xs font-medium">
-                    Unsupported — not rebuilt
-                  </span>
-                )}
-                {response?.xml_report && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadTextFile(
-                        `${reportFilename}.analysis-report.xml`,
-                        response.xml_report,
-                        'application/xml'
-                      )
-                    }
-                    className="g-btn-secondary"
-                  >
-                    <FileCode className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    XML report
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadJsonFile(`${reportFilename}.analysis-report.json`, report)
-                  }
-                  className="g-btn-secondary"
-                >
-                  <Code2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  JSON report
-                </button>
               </div>
             </div>
 
-            {/* Row 1: Original → Reconstructed Telemetry Diff Strip */}
-            <div className="border-t border-[var(--color-rule)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
-              <div className="px-4 py-3">
-                <div className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Size (original → rebuilt)
-                </div>
-                <div className="mt-1 text-sm font-semibold tabular-nums text-[var(--color-ink)]">
-                  {bytesToSize(report.original_size)} → {bytesToSize(report.sanitized_size)}
-                </div>
-                <div className="text-[11px] tabular-nums text-[var(--color-muted)] mt-0.5">
-                  Delta: {sizeDelta > 0 ? `+${bytesToSize(sizeDelta)}` : sizeDelta < 0 ? `-${bytesToSize(Math.abs(sizeDelta))}` : '0 B'}
-                </div>
+            <dl className="border-t border-[var(--color-rule)] px-4 lg:px-5 py-4 grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-3 text-xs [&_dt]:text-[11px] [&_dt]:text-[var(--color-muted)] [&_dd]:text-[var(--color-ink)]">
+              <div>
+                <dt>Name</dt>
+                <dd className="break-all">{isRebuilt ? report.sanitized_filename : reportFilename}</dd>
               </div>
-
-              <div className="px-4 py-3">
-                <div className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Rebuilt output &amp; MIME
-                </div>
-                <div
-                  className={`mt-1 text-xs font-medium truncate ${
-                    report.outcome === 'disallowed'
-                      ? 'text-[var(--verdict-critical)]'
-                      : report.outcome === 'unsupported'
-                        ? 'text-[var(--verdict-suspicious)]'
-                        : 'text-[var(--color-ink)]'
-                  }`}
-                  title={
-                    report.outcome === 'disallowed'
-                      ? 'Blocked by CDR policy'
-                      : report.outcome === 'unsupported'
-                        ? 'Not rebuilt (unsupported format)'
-                        : report.sanitized_filename
-                  }
-                >
-                  {report.outcome === 'disallowed'
-                    ? 'None (blocked by policy)'
-                    : report.outcome === 'unsupported'
-                      ? 'Not rebuilt (unsupported)'
-                      : report.sanitized_filename || '—'}
-                </div>
-                <div className="text-[11px] text-[var(--color-muted)] truncate mt-0.5" title={report.mime}>
-                  {report.mime || 'application/octet-stream'}
-                </div>
+              <div>
+                <dt>Size</dt>
+                <dd className="tabular-nums">
+                  {bytesToSize(report.original_size)}
+                  {isRebuilt && ` → ${bytesToSize(report.sanitized_size)}`}
+                </dd>
               </div>
-
-              <div className="px-4 py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                    Original SHA-256
+              <div>
+                <dt>SHA-256 before</dt>
+                <dd className="flex items-center gap-1.5 min-w-0">
+                  <span className="font-mono truncate" title={report.original_sha256}>
+                    {report.original_sha256}
                   </span>
-                  {report.original_sha256 && <CopyButton value={report.original_sha256} />}
-                </div>
-                <div className="mt-1 font-mono text-xs tabular-nums text-[var(--color-ink-2)] truncate" title={report.original_sha256}>
-                  {truncateHash(report.original_sha256, 22)}
-                </div>
-                <div className="text-[11px] tabular-nums text-[var(--color-muted)] mt-0.5">
-                  Elapsed: {elapsedMs ?? 0} ms
-                </div>
+                  <CopyButton value={report.original_sha256} />
+                </dd>
               </div>
-
-              <div className="px-4 py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                    Rebuilt SHA-256
-                  </span>
-                  {(report.outcome === 'sanitised' || report.outcome === 'clean') &&
-                    report.sanitized_sha256 && <CopyButton value={report.sanitized_sha256} />}
-                </div>
-                <div
-                  className={`mt-1 font-mono text-xs tabular-nums truncate ${
-                    report.outcome === 'disallowed'
-                      ? 'text-[var(--verdict-critical)]'
-                      : report.outcome === 'unsupported'
-                        ? 'text-[var(--verdict-suspicious)]'
-                        : 'text-[var(--color-teal)]'
-                  }`}
-                  title={
-                    report.outcome === 'sanitised' || report.outcome === 'clean'
-                      ? report.sanitized_sha256 || ''
-                      : ''
-                  }
-                >
-                  {report.outcome === 'disallowed'
-                    ? 'None (blocked)'
-                    : report.outcome === 'unsupported'
-                      ? 'Not rebuilt (unsupported)'
-                      : report.sanitized_sha256
-                        ? truncateHash(report.sanitized_sha256, 22)
-                        : 'None (blocked)'}
-                </div>
-                <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
-                  {report.outcome === 'disallowed'
-                    ? 'No output emitted (disallowed)'
-                    : report.outcome === 'unsupported'
-                      ? 'Not rebuilt (unsupported)'
-                      : report.sanitized_sha256 && report.sanitized_sha256 !== report.original_sha256
-                        ? 'Digest changed (reconstructed)'
-                        : report.outcome === 'clean' && report.sanitized_sha256
-                          ? 'Digest identical (clean)'
-                          : 'No output emitted'}
-                </div>
-              </div>
-            </div>
-
-            {/* Row 2: Reconstruction Metadata Strip */}
-            <div className="border-t border-[var(--color-rule)] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
-              <div className="px-4 py-2.5">
-                <div className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Result code
-                </div>
-                <div className="mt-0.5 text-xs font-medium tabular-nums text-[var(--color-ink)]">
-                  {resultCodeDisplay}
-                </div>
-              </div>
-
-              <div className="px-4 py-2.5">
-                <div className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Complexity
-                </div>
-                <div className="mt-0.5 text-xs font-medium tabular-nums text-[var(--color-ink)]">
-                  {complexityDisplay}
-                </div>
-              </div>
-
-              <div className="px-4 py-2.5">
-                <div className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Applied policy
-                </div>
-                <div className="mt-0.5 text-xs font-medium text-[var(--color-ink)] truncate">
-                  {report.policy_name}
-                  {report.applied_policy_source && (
-                    <span className="ml-1.5 font-normal text-[var(--color-muted)]">
-                      ({formatSnakeLabel(report.applied_policy_source)})
+              {isRebuilt && report.sanitized_sha256 && (
+                <div>
+                  <dt>SHA-256 after</dt>
+                  <dd className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-mono truncate" title={report.sanitized_sha256}>
+                      {report.sanitized_sha256}
                     </span>
-                  )}
+                    <CopyButton value={report.sanitized_sha256} />
+                  </dd>
                 </div>
-              </div>
-
-              <div className="px-4 py-2.5">
-                <div className="text-[11px] font-medium text-[var(--color-muted)]">
-                  Detection method
-                </div>
-                <div className="mt-0.5 text-xs font-medium text-[var(--color-ink)] truncate">
-                  {formatSnakeLabel(report.file_type_detection_method)}
-                  {report.file_type && (
-                    <span className="ml-1.5 font-normal text-[var(--color-muted)]">
-                      ({report.file_type})
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
+              )}
+            </dl>
           </section>
 
           {/* Underline Report Tabs */}
@@ -1087,18 +690,11 @@ export function CleanFilePage() {
               [
                 {
                   id: 'summary',
-                  label: 'Summary',
-                  count:
-                    sanitisationItems.length +
-                    allowedItems.length +
-                    remedyItems.length +
-                    issueItems.length +
-                    contentItems.length +
-                    archiveMembers.length,
+                  label: 'What changed',
                 },
                 { id: 'xml', label: 'XML report' },
                 { id: 'json', label: 'JSON report' },
-              ] as Array<{ id: ReportTab; label: string; count?: number }>
+              ] as Array<{ id: ReportTab; label: string }>
             ).map((tab) => {
               const active = activeTab === tab.id;
               return (
@@ -1111,9 +707,6 @@ export function CleanFilePage() {
                   className="g-tab"
                 >
                   <span>{tab.label}</span>
-                  {tab.count !== undefined && (
-                    <span className="g-tab-count">{tab.count}</span>
-                  )}
                 </button>
               );
             })}
@@ -1127,38 +720,23 @@ export function CleanFilePage() {
               {archiveMembers.length > 0 && <ArchiveMembersTable members={archiveMembers} />}
 
               <ReportItemsTable
-                title="Sanitisation items"
-                subtitle="Active threats, macros, scripts, or external references removed."
+                title="Taken out"
                 items={sanitisationItems}
-                emptyText="No active threat elements required sanitisation."
               />
 
               <ReportItemsTable
-                title="Allowed items"
-                subtitle="Constructs explicitly permitted by the active policy."
+                title="Left in, because the policy allows it"
                 items={allowedItems}
-                emptyText="No policy-allowed constructs recorded."
               />
 
               <ReportItemsTable
-                title="Remedy items"
-                subtitle="Structural repairs, metadata stripping, or format normalizations."
+                title="Repaired"
                 items={remedyItems}
-                emptyText="No structural remedies were required."
               />
 
               <ReportItemsTable
-                title="Issue items"
-                subtitle="Policy violations, malformed structures, or blocked elements."
+                title="Why it is blocked"
                 items={issueItems}
-                emptyText="No policy violations or structural issues recorded."
-              />
-
-              <ReportItemsTable
-                title="Content items"
-                subtitle="Structural content elements inspected inside the file."
-                items={contentItems}
-                emptyText="No additional structural content items reported."
               />
             </div>
           )}
@@ -1168,10 +746,23 @@ export function CleanFilePage() {
             <section className="g-surface overflow-hidden">
               <div className="g-panel-header">
                 <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                  XML analysis report
+                  XML report
                 </h3>
                 <div className="flex items-center gap-2">
                   <CopyButton value={response?.xml_report || ''} label="Copy XML" />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadTextFile(
+                        `${reportFilename}.analysis-report.xml`,
+                        response?.xml_report ?? '',
+                        'application/xml'
+                      )
+                    }
+                    className="g-btn-secondary h-8"
+                  >
+                    Download
+                  </button>
                 </div>
               </div>
               <pre className="p-4 bg-[var(--color-paper-inset)] text-[11px] font-mono text-[var(--color-ink)] overflow-x-auto leading-relaxed max-h-[560px]">
@@ -1185,10 +776,17 @@ export function CleanFilePage() {
             <section className="g-surface overflow-hidden">
               <div className="g-panel-header">
                 <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                  JSON analysis report
+                  JSON report
                 </h3>
                 <div className="flex items-center gap-2">
                   <CopyButton value={JSON.stringify(report, null, 2)} label="Copy JSON" />
+                  <button
+                    type="button"
+                    onClick={() => downloadJsonFile(`${reportFilename}.analysis-report.json`, report)}
+                    className="g-btn-secondary h-8"
+                  >
+                    Download
+                  </button>
                 </div>
               </div>
               <pre className="p-4 bg-[var(--color-paper-inset)] text-[11px] font-mono text-[var(--color-ink)] overflow-x-auto leading-relaxed max-h-[560px]">

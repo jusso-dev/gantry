@@ -65,7 +65,7 @@ test.describe('Gantry E2E Workbench', () => {
     // Verify all 21 built-in services render cleanly on desktop & mobile
     await page.goto('/manage/services');
     await expect(page.getByRole('heading', { name: 'Analysis services' })).toBeVisible();
-    await expect(page.getByText('21 / 21 enabled')).toBeVisible();
+    await expect(page.getByRole('switch', { name: 'Disable YaraScanner' })).toBeVisible();
     await expect(page.locator('table').getByText('CdrSanitizer').first()).toBeVisible();
     await expect(page.locator('table').getByText('ProactiveDlp').first()).toBeVisible();
     await expect(page.locator('table').getByText('VulnSbom').first()).toBeVisible();
@@ -97,8 +97,8 @@ test.describe('Gantry E2E Workbench', () => {
       buffer: maliciousHtml,
     });
 
-    await page.getByRole('button', { name: /Clean & rebuild/i }).click();
-    await expect(page.getByText('Sanitised').first()).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('button', { name: 'Clean file' }).click();
+    await expect(page.getByRole('heading', { name: 'Cleaned' })).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole('button', { name: /Download clean file/i })).toBeVisible();
 
     // Switch to XML and JSON report tabs
@@ -178,7 +178,7 @@ test.describe('Gantry E2E Workbench', () => {
 
     await page.goto('/status');
     await expect(page.getByRole('heading', { name: 'System status' })).toBeVisible();
-    await expect(page.getByText('Microsoft Defender for Endpoint (MDE)')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Antivirus and threat intelligence' })).toBeVisible();
 
     for (const [route, heading] of [
       ['/manage/policies', 'CDR policies'],

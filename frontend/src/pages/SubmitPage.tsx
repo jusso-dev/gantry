@@ -188,9 +188,7 @@ export function SubmitPage() {
         </h1>
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        {/* Left: Intake & Parameters */}
-        <div className="xl:col-span-8 min-w-0 space-y-5">
+      <div className="max-w-3xl min-w-0 space-y-5">
           {/* Tabbed Intake Surface */}
           <section className="g-surface overflow-hidden">
             <div className="g-tabs px-4 pt-1" role="tablist" aria-label="Submission input type">
@@ -246,10 +244,7 @@ export function SubmitPage() {
                         <Upload className="w-4 h-4 mt-0.5 shrink-0 text-[var(--color-muted)]" />
                         <div className="min-w-0">
                           <p className="text-sm font-medium text-[var(--color-ink)]">
-                            Drop files here for analysis
-                          </p>
-                          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-                            Binaries, documents, archives, scripts, or multi-file batches.
+                            Drop files here
                           </p>
                         </div>
                       </div>
@@ -306,21 +301,19 @@ export function SubmitPage() {
                 </div>
               ) : (
                 <div className="space-y-3.5">
-                  <Field label="URL, SHA-256 hash, or raw snippet">
+                  <Field label="URL, SHA-256, or text">
                     <textarea
                       rows={5}
                       value={payloadText}
                       onChange={(e) => setPayloadText(e.target.value)}
-                      placeholder="Paste https://example.invalid/payload, a 64-char SHA256 hash, or a suspicious PowerShell / JS / YARA snippet…"
                       className="g-textarea font-mono"
                     />
                   </Field>
-                  <Field label="Artifact filename (optional)">
+                  <Field label="Name (optional)">
                     <input
                       type="text"
                       value={payloadName}
                       onChange={(e) => setPayloadName(e.target.value)}
-                      placeholder="e.g. stage1.ps1 or invoice.url"
                       className="g-input"
                     />
                   </Field>
@@ -331,20 +324,13 @@ export function SubmitPage() {
 
           {/* Submission Parameters */}
           <section className="g-surface overflow-hidden">
-            <div className="g-panel-header">
-              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Submission parameters
-              </h2>
-            </div>
-
             <div className="p-4 space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <Field label="Description" className="md:col-span-2">
+                <Field label="Description (optional)" className="md:col-span-2">
                   <input
                     type="text"
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
-                    placeholder="Optional case number, ticket ID, or triage context"
                     className="g-input"
                   />
                 </Field>
@@ -355,7 +341,7 @@ export function SubmitPage() {
                       htmlFor="submit-file-password"
                       className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5"
                     >
-                      File / archive password (optional)
+                      File password (optional)
                     </label>
                     <div className="flex items-center gap-2">
                       <input
@@ -364,7 +350,6 @@ export function SubmitPage() {
                         value={filePassword}
                         onChange={(e) => setFilePassword(e.target.value)}
                         autoComplete="off"
-                        placeholder="Password for encrypted PDF, ZIP, or 7z files (used in memory only, never saved)"
                         className="g-input flex-1"
                       />
                       <button
@@ -392,7 +377,7 @@ export function SubmitPage() {
                   </select>
                 </Field>
 
-                <Field label="TTL (days)">
+                <Field label="Days to keep it">
                   <input
                     type="number"
                     min={1}
@@ -403,7 +388,15 @@ export function SubmitPage() {
                   />
                 </Field>
 
-                <Field label="Max extraction depth">
+              </div>
+
+              <details>
+                <summary className="text-xs text-[var(--color-ink-2)] cursor-pointer hover:text-[var(--color-ink)]">
+                  More options
+                </summary>
+                <div className="mt-4 space-y-5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <Field label="Archives in archives to open">
                   <input
                     type="number"
                     min={0}
@@ -413,9 +406,8 @@ export function SubmitPage() {
                     className="g-input tabular-nums"
                   />
                 </Field>
-              </div>
-
-              <div className="flex flex-wrap gap-5 pt-3 border-t border-[var(--color-rule)]">
+                  </div>
+              <div className="flex flex-wrap gap-5">
                 <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -423,7 +415,7 @@ export function SubmitPage() {
                     onChange={(e) => setDeepScan(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Deep scan
+                  Scan files on the safelist too
                 </label>
                 <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
                   <input
@@ -432,7 +424,7 @@ export function SubmitPage() {
                     onChange={(e) => setIgnoreCache(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Ignore cache
+                  Scan again, even if the result is known
                 </label>
                 <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
                   <input
@@ -441,27 +433,12 @@ export function SubmitPage() {
                     onChange={(e) => setGenerateAlert(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Generate alert
+                  Raise an alert if it is malicious
                 </label>
               </div>
-            </div>
-          </section>
-        </div>
-
-        {/* Right: Grouped Service Selection Tree + Submit CTA */}
-        <div className="xl:col-span-4 min-w-0 space-y-4">
-          <section className="g-surface overflow-hidden">
-            <div className="g-panel-header">
-              <div className="flex items-center gap-2">
-                <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                  Service selection
-                </h2>
-                <span className="text-xs tabular-nums text-[var(--color-muted)]">
-                  {selectedServices.size}/{services.length}
-                </span>
-              </div>
-              {services.length > 0 && (
-                <div className="flex items-center gap-1">
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-xs font-medium text-[var(--color-ink-2)]">Services</h2>
                   <button
                     type="button"
                     onClick={selectAllServices}
@@ -476,16 +453,12 @@ export function SubmitPage() {
                   >
                     None
                   </button>
-                </div>
-              )}
-            </div>
-
-            <div className="divide-y divide-[var(--color-rule)] max-h-[460px] overflow-y-auto">
+                    </div>
+                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-4">
               {groupedServices.map(([category, catServices]) => {
                 const allSelected = catServices.every((s) => selectedServices.has(s.name));
-                const selectedInCat = catServices.filter((s) => selectedServices.has(s.name)).length;
                 return (
-                  <div key={category} className="px-4 py-3 space-y-2">
+                  <div key={category} className="space-y-1.5">
                     <button
                       type="button"
                       onClick={() => toggleCategory(catServices)}
@@ -502,12 +475,9 @@ export function SubmitPage() {
                         )}
                         <span>{category}</span>
                       </span>
-                      <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                        {selectedInCat}/{catServices.length}
-                      </span>
                     </button>
 
-                    <div className="pl-5 border-l border-[var(--color-rule)] ml-1.5 space-y-1">
+                    <div className="space-y-0.5">
                       {catServices.map((svc) => {
                         const checked = selectedServices.has(svc.name);
                         return (
@@ -524,9 +494,6 @@ export function SubmitPage() {
                               />
                               <span className="truncate">{svc.name}</span>
                             </span>
-                            <span className="text-[11px] text-[var(--color-muted)] shrink-0">
-                              {svc.stage}
-                            </span>
                           </label>
                         );
                       })}
@@ -535,19 +502,23 @@ export function SubmitPage() {
                 );
               })}
               {groupedServices.length === 0 && (
-                <p className="px-4 py-6 text-xs text-[var(--color-muted)]">
+                <p className="text-xs text-[var(--color-muted)]">
                   {servicesFailed
                     ? 'The list of services could not be loaded. You can submit anyway: every service that is on will run.'
-                    : 'Loading pipeline services…'}
+                    : 'Loading services…'}
                 </p>
               )}
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
           </section>
 
           <button
             type="submit"
             disabled={submitting}
-            className="g-btn-primary w-full h-10 text-sm"
+            className="g-btn-primary"
           >
             {submitting ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -556,7 +527,6 @@ export function SubmitPage() {
             )}
             <span>{submitting ? 'Starting analysis…' : 'Start analysis'}</span>
           </button>
-        </div>
       </div>
     </form>
   );

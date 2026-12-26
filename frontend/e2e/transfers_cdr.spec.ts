@@ -119,8 +119,8 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
       mimeType: 'image/svg+xml',
       buffer: dirtySvg,
     });
-    await page.getByRole('button', { name: /Clean & rebuild/i }).click();
-    await expect(page.getByText('Sanitised').first()).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('button', { name: 'Clean file' }).click();
+    await expect(page.getByRole('heading', { name: 'Cleaned' })).toBeVisible({ timeout: 20_000 });
 
     // Trigger clean download and inspect sanitized bytes directly
     const downloadPromise = page.waitForEvent('download');
@@ -139,7 +139,7 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
     expect(cleanSvgText).not.toContain('ui_svg_xss');
     expect(cleanSvgText).not.toContain('ui_svg_ev');
 
-    // 2. XXE XML payload -> Disallowed (fail-closed)
+    // 2. XXE XML payload -> blocked (fail-closed)
     const xxeXml = Buffer.from(
       '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><doc>&xxe;</doc>'
     );
@@ -148,8 +148,8 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
       mimeType: 'application/xml',
       buffer: xxeXml,
     });
-    await page.getByRole('button', { name: /Clean & rebuild/i }).click();
-    await expect(page.getByText(/Disallowed/i).first()).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('button', { name: 'Clean file' }).click();
+    await expect(page.getByRole('heading', { name: 'Blocked by the policy' })).toBeVisible({ timeout: 20_000 });
 
     expect(pageErrors).toEqual([]);
   });
@@ -268,25 +268,21 @@ test.describe('High-Assurance CDR & Cross-Domain Transfer UI E2E', () => {
 
     await signInAs(page, ADMIN_USER, ADMIN_PASS);
 
-    // 1. /status displays unified AV & Threat Intelligence engines panel with explicit Active vs Not Configured states
+    // 1. Engines that work are listed, and the others with how to set them up.
     await page.goto('/status');
-    const avPanel = page.getByTestId('av-engines-panel');
-    await expect(avPanel).toBeVisible({ timeout: 15_000 });
-    await expect(avPanel.getByText('Built-in YARA Scanner')).toBeVisible();
-    await expect(avPanel.getByText('Active & Healthy').first()).toBeVisible();
-    await expect(avPanel.getByText('Microsoft Defender Cloud API (Entra ID)')).toBeVisible();
-    await expect(avPanel.getByText('Not Configured (No-op)').first()).toBeVisible();
+    const engines = page.getByTestId('av-engines-panel');
+    const yara = engines.getByRole('row', { name: /Built-in YARA Scanner/ });
+    await expect(yara).toBeVisible({ timeout: 15_000 });
+    await engines.getByText('Not set up').click();
+    await expect(engines.getByText('Microsoft Defender Cloud API (Entra ID)')).toBeVisible();
+    await expect(engines.getByText(/GANTRY_CLAMD_ADDR/)).toBeVisible();
+    await yara.getByRole('button', { name: 'Test Built-in YARA Scanner' }).click();
+    await expect(yara.getByText(/Works after \d+ ms/)).toBeVisible({ timeout: 15_000 });
 
-    // Trigger live Test button on Built-in YARA Scanner row and verify inline [PASS] telemetry
-    const yaraRow = avPanel.locator('tr', { hasText: 'Built-in YARA Scanner' });
-    await yaraRow.getByRole('button', { name: 'Test' }).click();
-    await expect(yaraRow.getByText(/\[PASS · \d+ms\]/)).toBeVisible({ timeout: 15_000 });
-
-    // 2. /manage/services displays Configured AV & Threat Engines summary banner and per-service configuration pills
+    // 2. The list of services says which of them have no engine yet.
     await page.goto('/manage/services');
-    await expect(page.getByTestId('services-av-summary')).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator('table').getByText('Configured · Active').first()).toBeVisible();
-    await expect(page.locator('table').getByText('Not Configured (No-op)').first()).toBeVisible();
+    await expect(page.getByRole('row', { name: /ClamAV/ }).getByText('Not set up')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('row', { name: /^YaraScanner/ }).getByText('Not set up')).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });
