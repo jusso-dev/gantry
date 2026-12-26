@@ -506,7 +506,7 @@ export function CleanFilePage() {
       const origName = res.report?.filename || res.report?.original_filename || selectedFile.name;
       if (outcome === 'sanitised') {
         toast.success(
-          `Rebuilt "${res.report.sanitized_filename}" safely (${res.report.sanitisation_items?.length ?? 0} threat elements removed)`
+          `Rebuilt "${res.report.sanitized_filename}". Taken out: ${res.report.sanitisation_items?.length ?? 0}`
         );
       } else if (outcome === 'clean') {
         toast.success(`Verified "${origName}" clean — ready for delivery`);

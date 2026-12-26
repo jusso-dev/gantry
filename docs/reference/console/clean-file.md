@@ -182,7 +182,7 @@ Elapsed time is the server's `processing_time_ms` / `elapsed_ms`, falling back t
 2. Choose a `Policy` (for example `default`). Optionally click `Inspect rules` to review it.
 3. Drop a file on the drop zone or click to browse. The action row reads `Ready to apply <policy> policy to <file>.`
 4. Click `Clean & rebuild`. The button shows `Rebuilding…` and the pipeline animates.
-5. Green toast: `Rebuilt "<sanitized filename>" safely (<n> threat elements removed)`, where `<n>` is the number of sanitisation items.
+5. Green toast: `Rebuilt "<sanitized filename>". Taken out: <n>`, where `<n>` is the number of sanitisation items.
 6. The report shows `Sanitised · Active content removed and file rebuilt`. `Rebuilt SHA-256` normally reads `Digest changed (reconstructed)`.
 7. Click `Download clean file`. Review `Sanitisation items` on the `Summary` tab, and optionally download or copy the XML or JSON report.
 

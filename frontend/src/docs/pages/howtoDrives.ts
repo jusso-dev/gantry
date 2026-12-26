@@ -46,11 +46,13 @@ export const PAGES: DocPage[] = [
             { cells: ['Not checked', 'It could not be read or sent, it is too large, or somebody stopped.'] },
           ],
         },
-        callout: {
-          tone: 'info',
-          title: 'If the check was interrupted',
-          body: 'Put the drive back in, open the import, and click `Go on with this drive`. Only the files that are left are checked. Gantry also signs you out after some time without a click or a key.',
-        },
+      },
+      {
+        id: 'interrupted',
+        heading: 'If the check was interrupted',
+        paragraphs: [
+          'Put the drive back in, open the import, and click `Go on with this drive`. Only the files that are left are checked. Gantry also signs you out after some time without a click or a key.',
+        ],
       },
       {
         id: 'copy',

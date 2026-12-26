@@ -103,7 +103,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Sanitised`',
-                'Active content was removed and the file was rebuilt. Toast: `Rebuilt "<name>" safely (<n> threat elements removed)`.',
+                'Active content was removed and the file was rebuilt. Toast: `Rebuilt "<name>". Taken out: <n>`.',
                 'Download the clean file. Review `Sanitisation items` on the `Summary` tab to see what was removed.',
               ],
             },
@@ -634,7 +634,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Sanitised result',
-            body: 'Green toast `Rebuilt "<sanitized filename>" safely (<n> threat elements removed)`. Click `Download clean file`.',
+            body: 'Green toast `Rebuilt "<sanitized filename>". Taken out: <n>`. Click `Download clean file`.',
           },
           {
             title: 'Clean result',

@@ -28,8 +28,8 @@ fn tag(data: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn clean_mp3(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>>, String> {
-    /// Frames in a row that make sure that this is sound.
-    const SURE: usize = 3;
+    /// Frames in a row that make sure that this is sound. They take a tenth of a second.
+    const SURE: usize = 4;
     let mut out = Vec::with_capacity(file.len());
     let (mut at, mut kind, mut frames) = (0, None, 0);
     let is_sound = |at: usize, kind: Option<(u8, u8, u8)>| {
@@ -77,7 +77,7 @@ pub(super) fn clean_mp3(file: &[u8], found: &mut Found) -> Result<Option<Vec<u8>
         }
     }
     match frames {
-        0 => Err("There is no sound in it".to_string()),
+        0..SURE => Err("There is no sound in it".to_string()),
         _ => Ok(Some(out)),
     }
 }

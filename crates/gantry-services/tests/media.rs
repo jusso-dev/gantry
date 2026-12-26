@@ -254,6 +254,18 @@ fn recordings_that_open_other_files_or_are_encrypted_are_refused() {
 }
 
 #[test]
+fn a_few_frames_are_not_a_recording() {
+    // Found by the fuzzer: what was left of them was no longer known as sound.
+    let song = fixture("song.mp3");
+    let sound = clean(&song, "song.mp3").1.unwrap();
+    let frame = sound.len() / 25;
+    let tag = &song[..song.windows(2).position(|two| two == &sound[..2]).unwrap()];
+    let short = [tag, &sound[..frame * 2]].concat();
+    let (report, out) = clean(&short, "song.mp3");
+    assert_eq!((report.outcome, out), (CdrOutcome::Disallowed, None));
+}
+
+#[test]
 fn a_recording_with_the_name_of_a_page_is_refused() {
     let mut page = fixture("song.mp3");
     page.extend(b"<script>alert(1)</script>");
