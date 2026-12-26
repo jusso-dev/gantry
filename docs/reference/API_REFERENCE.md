@@ -4762,6 +4762,8 @@ There are 43 switches. Preset values:
 | `model.pickles` | sanitise | disallow | sanitise |
 | `model.chat_templates` | sanitise | disallow | sanitise |
 | `model.metadata` | allow | sanitise | allow |
+| `media.metadata` | sanitise | sanitise | sanitise |
+| `media.other_tracks` | sanitise | sanitise | sanitise |
 | `archive.recursive_cdr` (bool) | true | true | true |
 | `archive.max_depth` (u32) | 3 | 3 | 3 |
 | `archive.max_files` (usize) | 64 | 64 | 64 |
@@ -4914,6 +4916,13 @@ Reserved ranges: 1001–1029 PDF; 2001–2029 OOXML; 3001–3019 HTML/SVG; 4001�
 | 7103 | MODEL-METADATA | model.metadata | low |
 | 7104 | MODEL-MALFORMED | model.structure | high |
 | 7105 | MODEL-REBUILT | model.structure | low |
+| 7201 | MEDIA-METADATA | media.metadata | low |
+| 7202 | MEDIA-TRACKS | media.other_tracks | low |
+| 7203 | MEDIA-HIDDEN | media.structure | medium |
+| 7204 | MEDIA-MALFORMED | media.structure | high |
+| 7205 | MEDIA-REBUILT | media.structure | low |
+| 7206 | MEDIA-EXTERNAL | media.structure | high |
+| 7207 | MEDIA-CUT | media.structure | low |
 | 9001 | SYS-TOOLARGE | sys.limits | high |
 | 9002 | SYS-ZEROBYTES | sys.limits | medium |
 | 9003 | SYS-STREAMBOMB | sys.limits | high |

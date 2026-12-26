@@ -201,6 +201,8 @@ export const PAGES: DocPage[] = [
             { cells: ['`Models That Can Run Code` (AI Models)', '`model.pickles`', 'High', 's / d / s'] },
             { cells: ['`Manipulated Chat Templates` (AI Models)', '`model.chat_templates`', 'High', 's / d / s'] },
             { cells: ['`Notes in Models` (AI Models)', '`model.metadata`', 'Low', 'a / s / a'] },
+            { cells: ['`Notes on Recordings` (Video, Sound & Phone Pictures)', '`media.metadata`', 'Medium', 's / s / s'] },
+            { cells: ['`Other Tracks` (Video, Sound & Phone Pictures)', '`media.other_tracks`', 'Medium', 's / s / s'] },
           ],
         },
       },

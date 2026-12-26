@@ -2303,10 +2303,10 @@ impl GantryService for CdrSanitizerService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, ODF, PDF, RTF, Email, CSV, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, and recursive ZIP archives.",
+            "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, ODF, PDF, RTF, Email, CSV, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, video, sound, HEIC and AVIF pictures, AI models, and recursive ZIP archives.",
             "Sanitization",
             ServiceStage::Post,
-            "document/office/.*|document/odt/.*|document/pdf|document/rtf|document/email|text/csv|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip|archive/apk|archive/jar|model/.*",
+            "document/office/.*|document/odt/.*|document/pdf|document/rtf|document/email|text/csv|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|image/heif|image/avif|video/mp4|video/quicktime|audio/mp4|audio/mpeg|audio/wav|archive/zip|archive/apk|archive/jar|model/.*",
             Some("empty|metadata/.*"),
             60,
             false,

@@ -19,8 +19,10 @@ const ENGINE: &str = "media-cdr";
 const METADATA: &str = "media.metadata";
 const TRACKS: &str = "media.other_tracks";
 const STRUCTURE: &str = "media.structure";
-/// Less than this is left by editing, and not worth a line in the report.
+/// Less than this is left by editing, and not worth a line in the report. More than the second number
+/// is something that somebody put there.
 const FEW_BYTES: usize = 64;
+const MANY_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 struct Rules {
@@ -41,6 +43,9 @@ struct Found {
     hidden: usize,
     /// Bytes that no index names.
     unused: usize,
+    /// Seconds that are not played, and whether a part of a picture is not shown. They stay.
+    cut: u64,
+    is_cropped: bool,
     cannot: Option<String>,
 }
 
@@ -250,7 +255,7 @@ impl Found {
                     "Notes about the recording: {}",
                     list(&mut self.notes.iter())
                 ),
-                "medium",
+                "low",
             );
         }
         if !self.tracks.is_empty() {
@@ -264,7 +269,7 @@ impl Found {
                     "Not only pictures and sound: {}",
                     list(&mut self.tracks.iter())
                 ),
-                "medium",
+                "low",
             );
         }
         let hidden = self.hidden + self.unused;
@@ -276,8 +281,37 @@ impl Found {
                 STRUCTURE,
                 name,
                 format!("{hidden} bytes that no player shows"),
-                "medium",
+                if self.unused >= MANY_BYTES {
+                    "medium"
+                } else {
+                    "low"
+                },
             );
+        }
+        let mut stays = |what: String| {
+            collector.apply(
+                PolicyAction::Allow,
+                7207,
+                "MEDIA-CUT",
+                STRUCTURE,
+                name,
+                what,
+                "low",
+            )
+        };
+        if self.cut > 0 {
+            stays(format!(
+                "{} of the recording {} cut away, and still in the file",
+                if self.cut == 1 {
+                    "A second".to_string()
+                } else {
+                    format!("{} seconds", self.cut)
+                },
+                if self.cut == 1 { "is" } else { "are" }
+            ));
+        }
+        if self.is_cropped {
+            stays("A part of the picture was cropped away, and is still in the file".to_string());
         }
         if !self.outside.is_empty() {
             collector.apply(

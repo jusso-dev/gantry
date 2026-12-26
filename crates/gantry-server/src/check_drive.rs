@@ -15,11 +15,16 @@ pub fn check(folder: &Path, key: &Path) -> anyhow::Result<i32> {
     let report = compare(folder, &key)?;
     for import in &report.imports {
         println!(
-            "Import {} \"{}\", {}, {} files, {}",
+            "Import {} \"{}\", {}, {} {}, {}",
             import.import,
             import.label.escape_debug(),
             import.classification.escape_debug(),
             import.files.len(),
+            if import.files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
             import.made_at.format("%Y-%m-%d %H:%M UTC")
         );
     }

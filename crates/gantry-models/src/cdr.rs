@@ -492,14 +492,14 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         id: 7201,
         code: "MEDIA-METADATA",
         category: "media.metadata",
-        risk_level: "medium",
+        risk_level: "low",
         description: "Notes in a recording or picture on its place, time, device, or author",
     },
     CdrCatalogueEntry {
         id: 7202,
         code: "MEDIA-TRACKS",
         category: "media.other_tracks",
-        risk_level: "medium",
+        risk_level: "low",
         description: "Subtitles, places, time codes, or other pictures in a recording or picture",
     },
     CdrCatalogueEntry {
@@ -529,6 +529,13 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         category: "media.structure",
         risk_level: "high",
         description: "Recording that opens another file",
+    },
+    CdrCatalogueEntry {
+        id: 7207,
+        code: "MEDIA-CUT",
+        category: "media.structure",
+        risk_level: "low",
+        description: "Part of a recording or picture that is cut away, and still in the file",
     },
     // Engine / System (9001..=9019)
     CdrCatalogueEntry {

@@ -687,6 +687,7 @@ Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantr
 - **QR codes** stay, and `IMG-QRCODE` lists what they say. `strict` paints over them.
 - **Hidden instructions for an AI** are taken out (`TEXT-AI-ORDERS`, `CDR-1`), and so are messages spelled with invisible characters. Other hidden text stays, because white letters are often meant to be read on a dark background, and nothing in the text says so. If the orders cannot be taken out, the file is blocked. `strict` blocks it in any case.
 - **AI models:** pickles are converted to safetensors. `MODEL-PICKLE` scores as `CDR-1` if the pickle has code that is not known to be harmless, and is only listed otherwise. Chat templates that run code or work against the user are taken out (`MODEL-TEMPLATE`, `CDR-1`).
+- **Video, sound, and pictures of phones:** notes, other tracks, and what encoders write between the pictures are taken out and do not score. 4 KB or more that no index names do (`MEDIA-HIDDEN`, `CDR-1`). See [Video, sound, and pictures of phones](../RECORDINGS.md).
 - **Images:** metadata (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`) and saving the picture again (`IMG-REENCODE`) are listed but do not score.
 - **Web pages, drawings, and email:** style sheets (`HTML-LINK`, `HTML-STYLE` for `<style>`), the standard document type of SVG (`SVG-DOCTYPE`), and mail headers that show the route of a message (`EML-HEADER`) do not score. Scripts, event handlers, frames, and forwarding to another page do. In an email, what is found in the body or an attachment scores under its own code.
 - **Text formats:** comments, and writing XML, JSON, and text in a uniform way (`XML-COMMENT`, `XML-CANON`, `JSON-CANON`, `TXT-REBUILT`) do not score.
@@ -773,6 +774,13 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 7103 | `MODEL-METADATA` | model.metadata | low | Notes on who made an AI model, and how | None |
 | 7104 | `MODEL-MALFORMED` | model.structure | high | AI model that is damaged, or has something in it that nothing describes | CDR-1 (fallback) |
 | 7105 | `MODEL-REBUILT` | model.structure | low | AI model written again, or converted to safetensors | None |
+| 7201 | `MEDIA-METADATA` | media.metadata | low | Notes in a recording or picture on its place, time, device, or author | None |
+| 7202 | `MEDIA-TRACKS` | media.other_tracks | low | Subtitles, places, time codes, or other pictures in a recording or picture | None |
+| 7203 | `MEDIA-HIDDEN` | media.structure | medium | Data in a recording or picture that no player shows | CDR-1 (fallback) from 4 KB that no index names; none below |
+| 7204 | `MEDIA-MALFORMED` | media.structure | high | Recording or picture that is damaged, or of a kind that cannot be cleaned | CDR-1 (fallback) |
+| 7205 | `MEDIA-REBUILT` | media.structure | low | Recording or picture written again with nothing but its pictures and sound | None |
+| 7206 | `MEDIA-EXTERNAL` | media.structure | high | Recording that opens another file | CDR-1 (fallback) |
+| 7207 | `MEDIA-CUT` | media.structure | low | Part of a recording or picture that is cut away, and still in the file | None |
 | 9001 | `SYS-TOOLARGE` | sys.limits | high | Input file exceeds maximum permitted byte size | CDR-1 (fallback) |
 | 9002 | `SYS-ZEROBYTES` | sys.limits | medium | Input file is zero bytes | CDR-1 (fallback) |
 | 9003 | `SYS-STREAMBOMB` | sys.limits | high | Decompression stream bomb or expansion ratio limit exceeded | CDR-1 (fallback) |

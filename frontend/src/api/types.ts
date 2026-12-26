@@ -692,6 +692,11 @@ export interface TextPolicy {
   security_labels: PolicyAction;
 }
 
+export interface MediaPolicy {
+  metadata: PolicyAction;
+  other_tracks: PolicyAction;
+}
+
 export interface ModelPolicy {
   pickles: PolicyAction;
   chat_templates: PolicyAction;
@@ -737,6 +742,7 @@ export interface CdrPolicy {
   image?: ImagePolicy;
   text: TextPolicy;
   model: ModelPolicy;
+  media: MediaPolicy;
   archive: ArchivePolicy;
   sys: CdrSysPolicy;
   updated_at?: string;

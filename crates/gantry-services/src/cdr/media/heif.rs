@@ -122,6 +122,13 @@ pub(super) fn clean(
         ));
     }
 
+    let is_cropped = |(n, _): &(usize, bool)| {
+        n.checked_sub(1)
+            .and_then(|n| properties.get(n))
+            .is_some_and(|part| part.kind == *b"clap")
+    };
+    found.is_cropped = items[&shown].properties.iter().any(is_cropped);
+
     // Properties are numbered by their order, so what is left gets new numbers.
     let mut numbers: BTreeMap<usize, usize> = BTreeMap::new();
     let mut written = Vec::new();
@@ -188,7 +195,12 @@ pub(super) fn clean(
         }
     }
     let all: usize = media.iter().map(|(start, end)| end - start).sum();
-    found.unused += all.saturating_sub(used);
+    let others = items
+        .iter()
+        .filter(|(id, item)| !kept.contains(id) && !item.is_in_index);
+    let others = others.flat_map(|(_, item)| item.pieces.iter().map(|(_, size)| *size as usize));
+    let others = others.fold(0, usize::saturating_add);
+    found.unused += all.saturating_sub(used).saturating_sub(others);
 
     let usual = if items[&shown].kind == *b"av01" {
         b"avif"

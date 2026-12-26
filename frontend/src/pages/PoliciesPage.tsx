@@ -19,6 +19,7 @@ import type {
   CdrSysPolicy,
   HtmlSvgPolicy,
   ImagePolicy,
+  MediaPolicy,
   ModelPolicy,
   TextPolicy,
   OoxmlPolicy,
@@ -281,6 +282,21 @@ const MODEL_RULES: Array<RuleDefinition<keyof ModelPolicy>> = [
     label: 'Notes in Models',
     description: 'Who made the model, from what, and how it was trained.',
     risk: 'Low',
+  },
+];
+
+const MEDIA_RULES: Array<RuleDefinition<keyof MediaPolicy>> = [
+  {
+    key: 'metadata',
+    label: 'Notes on Recordings',
+    description: 'Where and when something was recorded, with which device, by whom, and its title.',
+    risk: 'Medium',
+  },
+  {
+    key: 'other_tracks',
+    label: 'Other Tracks',
+    description: 'Subtitles, chapters, places for each moment, and time codes. Nobody checks what they say, and many players do not show them.',
+    risk: 'Medium',
   },
 ];
 
@@ -791,6 +807,7 @@ export function PoliciesPage() {
       ...IMAGE_RULES.map((r) => draft.images[r.key]),
       ...TEXT_RULES.map((r) => draft.text[r.key]),
       ...MODEL_RULES.map((r) => draft.model[r.key]),
+      ...MEDIA_RULES.map((r) => draft.media[r.key]),
       draft.archive.executables,
       draft.archive.unsafe_entry_paths ?? 'sanitise',
     ];
@@ -1119,7 +1136,19 @@ export function PoliciesPage() {
               }
             />
 
-            {/* Category 7: Archives (ZIP) */}
+            {/* Category 7: Video, sound, and pictures of phones */}
+            <PolicyMatrixSection
+              title="Video, Sound & Phone Pictures"
+              subtitle="MP4, MOV, M4A, 3GP, MP3, WAV, HEIC, and AVIF files."
+              rules={MEDIA_RULES}
+              values={draft.media}
+              disabled={!isAdmin}
+              onRuleChange={(key, action) =>
+                updateDraft((p) => ({ ...p, media: { ...p.media, [key]: action } }))
+              }
+            />
+
+            {/* Category 8: Archives (ZIP) */}
             <section className="g-surface overflow-hidden">
               <div className="g-panel-header">
                 <div>

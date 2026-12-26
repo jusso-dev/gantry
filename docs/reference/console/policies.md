@@ -209,6 +209,17 @@ Subtitle: "PyTorch, safetensors, GGUF, ONNX, NumPy, and Keras files."
 
 `Sanitise` converts models that can run code to safetensors, and blocks those that cannot be converted. It takes bad templates out of GGUF models, and notes on who made a model out of all kinds. See [AI models](../../AI_MODELS.md).
 
+#### `Video, Sound & Phone Pictures`
+
+Subtitle: "MP4, MOV, M4A, 3GP, MP3, WAV, HEIC, and AVIF files."
+
+| Label | Key | Risk | Server default D / S / P |
+| --- | --- | --- | --- |
+| `Notes on Recordings` | `media.metadata` | Medium | s / s / s |
+| `Other Tracks` | `media.other_tracks` | Medium | s / s / s |
+
+The files are written again with nothing but their pictures and sound, which stay as they are. See [Video, sound, and pictures of phones](../../RECORDINGS.md).
+
 ### `Archives (ZIP)`
 
 Subtitle: "Recursive unpacking limits, Zip Slip containment, manifest generation, and nested member rules." The header reads `10 controls`.

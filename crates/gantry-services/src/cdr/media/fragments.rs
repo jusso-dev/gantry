@@ -246,7 +246,7 @@ fn with_duration(body: &[u8], places: [usize; 2], duration: u64) -> Result<Vec<u
 }
 
 /// How long something is shown, and from where on, for each entry of the list of edits.
-fn edits(trak: &[Part]) -> Result<Vec<(u64, i64)>, String> {
+pub(super) fn edits(trak: &[Part]) -> Result<Vec<(u64, i64)>, String> {
     let Some(edts) = one(trak, b"edts")? else {
         return Ok(Vec::new());
     };

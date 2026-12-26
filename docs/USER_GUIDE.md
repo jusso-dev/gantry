@@ -101,7 +101,7 @@ Go to **System → Account** (`/account`), or click your name in the top-right c
    - `permissive` — Lighter touch when you need to preserve more document features while still disarming obvious executable payloads.
    - *(Optional)* Click **Inspect rules** (or **Manage policies** in the header) to see exactly what each policy removes, allows, or blocks.
 3. Drag and drop your file onto the drop zone, or click it to browse.
-   - **Supported formats:** PDF, Office documents (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`, `.dotm`, `.xltm`, `.ppsm`), HTML (`.html`, `.htm`), SVG, images (`.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.webp`), and ZIP archives (`.zip`).
+   - **Supported formats:** PDF, Office documents (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`, `.dotm`, `.xltm`, `.ppsm`), HTML (`.html`, `.htm`), SVG, images (`.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.webp`, `.heic`, `.avif`), video and sound (`.mp4`, `.mov`, `.m4a`, `.3gp`, `.mp3`, `.wav`), and ZIP archives (`.zip`).
 4. Click **Clean & rebuild**.
 5. Watch the 4-stage pipeline strip run across the bottom of the card: **Inspect → Sanitise → Rebuild → Deliver**.
 

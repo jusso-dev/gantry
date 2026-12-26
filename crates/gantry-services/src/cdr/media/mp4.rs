@@ -168,6 +168,10 @@ pub(super) fn clean(
 
     found.look_for_notes(&top, &moov);
     let mut tracks = Vec::new();
+    // The data of tracks that are left out for what they are.
+    let mut left_out: Vec<(usize, usize)> = Vec::new();
+    let clock = needed(&moov, b"mvhd")?.body;
+    let clock = clock_of(clock).ok_or("The recording has no clock")?;
     for trak in moov.iter().filter(|part| part.kind == *b"trak") {
         if tracks.len() == MOST_TRACKS {
             return Err("There are too many tracks".to_string());
@@ -182,6 +186,7 @@ pub(super) fn clean(
         if !matches!(&handler, b"vide" | b"soun") {
             found.tracks.push(what_track(handler));
             if !rules.keeps_tracks {
+                left_out.extend(places_of(&mdia).unwrap_or_default());
                 continue;
             }
         }
@@ -197,6 +202,7 @@ pub(super) fn clean(
         };
         let sizes = Sizes::read(&stbl)?;
         let chunks = chunks(&stbl, sizes.samples(), entries.len())?;
+        found.cut = found.cut.max(cut_away(&trak, &mdia, clock)?);
         tracks.push(Track {
             handler,
             trak,
@@ -222,7 +228,7 @@ pub(super) fn clean(
         .filter(|part| part.kind == *b"mdat")
         .map(|part| (part.at, part.at + part.body.len()))
         .collect();
-    let (body, places) = copy_samples(file, &media, &mut tracks, found, is_late)?;
+    let (body, places) = copy_samples(file, &media, &mut tracks, left_out, found, is_late)?;
 
     // The index has the same size wherever the samples are, so it can be written before it is known.
     let index = |start: usize| -> Result<Vec<u8>, String> {
@@ -345,6 +351,7 @@ fn copy_samples(
     file: &[u8],
     media: &[(usize, usize)],
     tracks: &mut [Track],
+    mut used: Vec<(usize, usize)>,
     found: &mut Found,
     is_late: &dyn Fn() -> bool,
 ) -> Result<(Vec<u8>, Vec<Vec<u32>>), String> {
@@ -361,7 +368,7 @@ fn copy_samples(
     order.sort_unstable();
     let mut places: Vec<Vec<u32>> = tracks.iter().map(|t| vec![0; t.chunks.len()]).collect();
     let mut body = Vec::new();
-    let (mut done, mut used) = (0usize, 0usize);
+    let mut done = 0usize;
     for (n, (at, t, c)) in order.into_iter().enumerate() {
         if n % 1024 == 0 && is_late() {
             return Err("Cleaning the recording took too long".to_string());
@@ -397,7 +404,7 @@ fn copy_samples(
             return Err("Two parts of the recording are in the same place".to_string());
         }
         done = to;
-        used += size;
+        used.push((from, to));
         let Some(units) = entry.units else {
             body.extend(&file[from..to]);
             continue;
@@ -418,9 +425,66 @@ fn copy_samples(
             at = end;
         }
     }
-    let all: usize = media.iter().map(|(start, end)| end - start).sum();
-    found.unused += all - used;
+    // What is between them. Some cameras leave room, which is empty.
+    used.sort_unstable();
+    for (start, end) in media {
+        let mut at = *start;
+        for (from, to) in used.iter().chain([&(*end, *end)]) {
+            let gap = file.get(at..*from.min(end)).unwrap_or_default();
+            if gap.iter().any(|b| *b != 0) {
+                found.unused += gap.len();
+            }
+            at = at.max(*to);
+        }
+    }
     Ok((body, places))
+}
+
+/// Where the samples of a track are that is left out.
+fn places_of(mdia: &[Part]) -> Result<Vec<(usize, usize)>, String> {
+    let minf = parts_of(needed(mdia, b"minf")?)?;
+    let stbl = parts_of(needed(&minf, b"stbl")?)?;
+    let sizes = Sizes::read(&stbl)?;
+    let chunks = chunks(&stbl, sizes.samples(), usize::MAX)?;
+    let size = |chunk: &Chunk| match &sizes {
+        Sizes::Same { size, .. } => chunk.samples.saturating_mul(*size as usize),
+        Sizes::Each(all) => {
+            let sizes = &all[chunk.first..chunk.first + chunk.samples];
+            sizes.iter().map(|size| *size as usize).sum()
+        }
+    };
+    let place = |chunk: &Chunk| {
+        (
+            chunk.at as usize,
+            (chunk.at as usize).saturating_add(size(chunk)),
+        )
+    };
+    Ok(chunks.iter().map(place).collect())
+}
+
+/// Ticks in a second, and how many of them something takes.
+fn clock_of(header: &[u8]) -> Option<(u64, u64)> {
+    let (ticks, duration) = match header.first()? {
+        1 => (be32(header, 20)?, be64(header, 24)?),
+        _ => (be32(header, 12)?, be32(header, 16)?.into()),
+    };
+    (ticks > 0).then_some((ticks.into(), duration))
+}
+
+/// How many seconds of a track are not played, because somebody cut them away with an editor that only
+/// notes that.
+fn cut_away(trak: &[Part], mdia: &[Part], clock: (u64, u64)) -> Result<u64, String> {
+    let edits = fragments::edits(trak)?;
+    let own = clock_of(needed(mdia, b"mdhd")?.body);
+    let Some((ticks, duration)) = own.filter(|_| !edits.is_empty()) else {
+        return Ok(0);
+    };
+    let played = edits.iter().filter(|(_, from)| *from >= 0);
+    let played: u64 = played
+        .map(|(duration, _)| duration / clock.0)
+        .fold(0, u64::saturating_add);
+    // Less than that is rounding, and what a decoder needs to start.
+    Ok((duration / ticks).saturating_sub(played).saturating_sub(1))
 }
 
 /// The entries that say how samples are stored, with only what a decoder needs. `None` if they are
