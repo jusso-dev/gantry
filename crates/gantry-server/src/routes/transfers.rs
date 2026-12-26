@@ -389,7 +389,7 @@ fn gatekeeper_summary_json(
 }
 
 /// Hash of the sanitised artifact, or `None` when only original bytes exist.
-fn sanitized_artifact_sha(item: &TransferQuarantineItem) -> Option<&str> {
+pub(crate) fn sanitized_artifact_sha(item: &TransferQuarantineItem) -> Option<&str> {
     let is_raw = item
         .gatekeeper_summary
         .get(RAW_PLAINTEXT_MARKER)

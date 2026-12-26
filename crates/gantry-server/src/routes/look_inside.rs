@@ -18,7 +18,7 @@ use crate::auth::CallerAuth;
 use crate::error::{ApiError, ApiResult};
 use crate::policies::{directional_policy, dlp_policy};
 use crate::response::{ok, ApiJson};
-use crate::routes::transfers::{caller_can_approve, can_see_transfer};
+use crate::routes::transfers::{caller_can_approve, can_see_transfer, sanitized_artifact_sha};
 use crate::state::AppState;
 
 /// Characters in one answer. The console asks for the next ones when somebody has read this far, so that
@@ -107,7 +107,8 @@ pub async fn look_inside(
         let why = "Only reviewers may look at the content of a transfer".to_string();
         return Err(ApiError::Forbidden(why));
     }
-    let is_cleaned = item.clean_sha256.is_some();
+    // The other copy of a file with a password may only be unlocked.
+    let is_cleaned = sanitized_artifact_sha(&item).is_some();
     let sha256 = item
         .clean_sha256
         .clone()
@@ -183,7 +184,12 @@ pub async fn look_inside(
         let picture = picture_address(&bytes, is_cleaned, &mut not_read);
         let (pieces, found, characters) = in_pieces(&text, places, part.offset, PAGE);
         let end = part.offset.saturating_add(PAGE);
-        let mut orders = ai_instructions::passages(&text, MOST_ORDERS + 1);
+        let all_text = [text.as_str()]
+            .into_iter()
+            .chain(hidden.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut orders = ai_instructions::passages(&all_text, MOST_ORDERS + 1);
         if orders.len() > MOST_ORDERS {
             orders[MOST_ORDERS] = "… and more".to_string();
         }

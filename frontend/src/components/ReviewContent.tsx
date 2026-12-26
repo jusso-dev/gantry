@@ -73,6 +73,7 @@ export function ReviewContent({
         );
         setContent(before ? { ...next, pieces: [...before.pieces, ...next.pieces] } : next);
         setError(null);
+        setPlace('');
       } catch (err) {
         setError(messageOf(err));
       } finally {
