@@ -47,7 +47,7 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   await expect(other.getByText('The policy asks for this before you approve.')).toBeVisible();
   const approve = other.getByRole('button', { name: 'Approve & release' });
   await approve.click();
-  await other.getByRole('button', { name: /approve|release|confirm/i }).last().click();
+  await other.getByRole('dialog').getByRole('button', { name: 'Approve and release' }).click();
   await expect(other.getByText('asks reviewers to look at the content')).toBeVisible();
 
   await other.getByRole('button', { name: 'Look at the content' }).click();
