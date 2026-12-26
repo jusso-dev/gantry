@@ -46,6 +46,6 @@ test('a number can be typed, and is corrected when the field is left', async ({ 
 
 test('the policy being edited is the one that is tried out', async ({ page }) => {
   await page.goto('/manage/policies?policy=strict');
-  await page.getByRole('link', { name: 'Test in Clean File' }).click();
+  await page.getByRole('link', { name: 'Try it' }).click();
   await expect(page.locator('#cdr-policy-select')).toHaveValue('strict');
 });

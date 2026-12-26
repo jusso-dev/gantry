@@ -133,7 +133,6 @@ function ProcessTreeNode({ node, depth = 0 }: { node: ProcessNodeData; depth?: n
   const sigSum = node.signatures
     ? Object.values(node.signatures).reduce((a, b) => a + b, 0)
     : 0;
-  const vToken = VERDICT_TOKENS[scoreToVerdict(sigSum)];
   const hasChildren = Boolean(node.children && node.children.length > 0);
   const pid = node.process_pid ?? node.pid ?? '?';
   const pname = node.process_name ?? node.name ?? 'unknown';
@@ -142,11 +141,7 @@ function ProcessTreeNode({ node, depth = 0 }: { node: ProcessNodeData; depth?: n
   return (
     <div className="space-y-1.5">
       <div
-        className="rounded-[4px] border border-l-2 px-3 py-2 text-xs bg-[var(--color-paper-inset)]"
-        style={{
-          borderColor: 'var(--color-rule)',
-          borderLeftColor: sigSum >= 100 ? vToken.fg : 'var(--color-rule-strong)',
-        }}
+        className="rounded-[4px] px-3 py-2 text-xs bg-[var(--color-paper-inset)]"
       >
         <div className="flex items-center gap-2 flex-wrap">
           {hasChildren ? (
@@ -570,29 +565,15 @@ export function ResultSectionRenderer({
     tagEntries.some((t) => isHighlighted(t.key));
 
   const isNested = depth > 0;
-  const accentColor = sectionHighlighted
-    ? 'var(--color-accent)'
-    : score !== 0
-      ? vToken.fg
-      : undefined;
 
   return (
     <div
       className={
         isNested
           ? 'border-l border-[var(--color-rule-strong)] pl-3 mt-2'
-          : 'border-l-2 bg-[var(--color-paper-2)]'
+          : 'bg-[var(--color-paper-2)]'
       }
-      style={
-        isNested
-          ? sectionHighlighted
-            ? { borderLeftColor: 'var(--color-accent)' }
-            : undefined
-          : {
-              borderLeftColor: accentColor ?? 'transparent',
-              backgroundColor: sectionHighlighted ? 'var(--color-accent-soft)' : undefined,
-            }
-      }
+      style={{ backgroundColor: sectionHighlighted ? 'var(--color-accent-soft)' : undefined }}
     >
       <button
         type="button"
@@ -612,9 +593,6 @@ export function ResultSectionRenderer({
             {section.title_text}
           </span>
         </div>
-        <span className="text-[10px] font-medium text-[var(--color-muted)] shrink-0">
-          {section.body_format}
-        </span>
       </button>
 
       {!collapsed && (

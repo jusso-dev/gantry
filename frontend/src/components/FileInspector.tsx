@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Archive,
   ArrowRight,
   Binary,
   CheckCircle2,
@@ -13,7 +12,6 @@ import {
   Info,
   Layers,
   Loader2,
-  Package,
   Search,
   ShieldBan,
   ShieldCheck,
@@ -31,7 +29,6 @@ import { bytesToSize, formatRelativeTime, getFileTypeLabel } from '../lib/format
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { CopyButton } from './CopyButton';
-import { EntropyBar } from './Charts';
 import { Modal } from './Modal';
 import { ResultSectionRenderer } from './ResultSectionRenderer';
 import { SafeText } from './SafeText';
@@ -385,10 +382,10 @@ export function FileInspector({
   );
 
   const hashRows = [
-    { label: 'SHA256', value: sha256, copy: true },
-    ...(fileInfo?.sha1 ? [{ label: 'SHA1', value: fileInfo.sha1, copy: true }] : []),
+    { label: 'SHA-256', value: sha256, copy: true },
+    ...(fileInfo?.sha1 ? [{ label: 'SHA-1', value: fileInfo.sha1, copy: true }] : []),
     ...(fileInfo?.md5 ? [{ label: 'MD5', value: fileInfo.md5, copy: true }] : []),
-    ...(fileInfo?.ssdeep ? [{ label: 'SSDEEP', value: fileInfo.ssdeep, copy: true }] : []),
+    ...(fileInfo?.ssdeep ? [{ label: 'ssdeep', value: fileInfo.ssdeep, copy: true }] : []),
   ];
 
   return (
@@ -402,49 +399,36 @@ export function FileInspector({
                 {fileName || sha256}
               </h3>
               <VerdictBadge score={totalScore} compact />
-              <span className="px-2 py-0.5 rounded-[3px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[11px] font-medium text-[var(--color-ink-2)]">
-                {fileType}
-              </span>
             </div>
-            {fileInfo?.magic && (
-              <p className="text-xs text-[var(--color-muted)] mt-1">{fileInfo.magic}</p>
-            )}
+            <p className="text-xs text-[var(--color-muted)] mt-1" title={fileType}>
+              {fileInfo?.magic || fileType}
+              {fileInfo && `, ${bytesToSize(fileInfo.size)}`}
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            <a
-              href={fileApi.downloadUrl(sha256, 'raw', fileName)}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Raw
-            </a>
-            <a
-              href={fileApi.downloadUrl(sha256, 'zip', fileName ? `${fileName}.zip` : undefined)}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-              title="Download password-protected ZIP (password: infected)"
-            >
-              <Archive className="w-3.5 h-3.5" />
-              ZIP
-            </a>
-            <a
-              href={fileApi.downloadUrl(sha256, 'cart', fileName ? `${fileName}.cart` : undefined)}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-              title="Download CaRT neutered malware container"
-            >
-              <Package className="w-3.5 h-3.5" />
-              CaRT
-            </a>
             <button
               type="button"
               onClick={() => void handleOpenCdr()}
-              className="g-btn-secondary h-8 px-2.5 text-xs font-semibold"
-              style={{ borderColor: 'var(--color-accent)' }}
-              title="Preview Content Disarm & Reconstruction (CDR) report and download clean copy"
+              className="g-btn-secondary h-8 px-2.5 text-xs"
             >
-              <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--color-accent)' }} />
-              CDR Disarm
+              Clean file
             </button>
+            <details className="relative">
+              <summary className="g-btn-secondary h-8 px-2.5 text-xs list-none cursor-pointer">
+                <Download className="w-3.5 h-3.5" />
+                Download
+              </summary>
+              <div className="absolute right-0 z-10 mt-1 w-60 g-surface py-1 text-xs shadow-sm [&>a]:block [&>a]:px-3.5 [&>a]:py-2 hover:[&>a]:bg-[var(--color-paper-3)]" style={{ position: 'absolute' }}>
+                <a href={fileApi.downloadUrl(sha256, 'zip', fileName ? `${fileName}.zip` : undefined)}>
+                  ZIP with the password “infected”
+                </a>
+                <a href={fileApi.downloadUrl(sha256, 'cart', fileName ? `${fileName}.cart` : undefined)}>
+                  CaRT, which cannot be run
+                </a>
+                <a href={fileApi.downloadUrl(sha256, 'raw', fileName)}>As it is</a>
+              </div>
+            </details>
             {isAdmin && (
               <>
                 <button
@@ -452,22 +436,14 @@ export function FileInspector({
                   onClick={() => setListModal('badlist')}
                   className="g-btn-secondary h-8 px-2.5 text-xs"
                 >
-                  <ShieldBan
-                    className="w-3.5 h-3.5"
-                    style={{ color: 'var(--verdict-malicious)' }}
-                  />
-                  Badlist
+                  Add to badlist
                 </button>
                 <button
                   type="button"
                   onClick={() => setListModal('safelist')}
                   className="g-btn-secondary h-8 px-2.5 text-xs"
                 >
-                  <ShieldCheck
-                    className="w-3.5 h-3.5"
-                    style={{ color: 'var(--verdict-safe)' }}
-                  />
-                  Safelist
+                  Add to safelist
                 </button>
               </>
             )}
@@ -487,22 +463,6 @@ export function FileInspector({
               {row.copy && <CopyButton value={row.value} />}
             </div>
           ))}
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="text-[10px] font-semibold text-[var(--color-muted)] w-14 shrink-0">
-              Size
-            </span>
-            <span className="text-[11px] font-medium tabular-nums text-[var(--color-ink)] flex-1">
-              {fileInfo ? `${bytesToSize(fileInfo.size)} (${fileInfo.size.toLocaleString()} B)` : '—'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="text-[10px] font-semibold text-[var(--color-muted)] w-14 shrink-0">
-              Entropy
-            </span>
-            <div className="flex-1 min-w-0">
-              <EntropyBar entropy={fileInfo?.entropy} />
-            </div>
-          </div>
         </div>
       </section>
 
@@ -742,8 +702,7 @@ export function FileInspector({
             errors.map((err, idx) => (
               <div
                 key={err.key || idx}
-                className="g-surface overflow-hidden border-l-2"
-                style={{ borderLeftColor: 'var(--verdict-critical)' }}
+                className="g-surface overflow-hidden"
               >
                 <div className="px-4 py-2.5 border-b border-[var(--color-rule)] flex items-center justify-between gap-2 text-xs">
                   <span
@@ -850,11 +809,7 @@ export function FileInspector({
           </div>
         ) : cdrError ? (
           <div
-            className="rounded-[4px] border border-l-2 bg-[var(--color-paper-inset)] p-4 space-y-2.5 text-xs"
-            style={{
-              borderColor: 'var(--color-rule)',
-              borderLeftColor: 'var(--verdict-critical)',
-            }}
+            className="rounded-[4px] bg-[var(--color-paper-inset)] p-4 space-y-2.5 text-xs"
           >
             <div
               className="flex items-center gap-2 font-semibold"
@@ -876,15 +831,7 @@ export function FileInspector({
           <div className="space-y-4">
             {/* Calm Editorial Reconstruction Summary Banner */}
             <div
-              className="rounded-[4px] border border-l-2 bg-[var(--color-paper-inset)] px-4 py-3 text-xs flex items-start gap-3"
-              style={{
-                borderColor: 'var(--color-rule)',
-                borderLeftColor: cdrDisallowed
-                  ? 'var(--verdict-critical)'
-                  : cdrUnsupported
-                    ? 'var(--verdict-suspicious)'
-                    : 'var(--verdict-safe)',
-              }}
+              className="rounded-[4px] bg-[var(--color-paper-inset)] px-4 py-3 text-xs flex items-start gap-3"
             >
               {cdrDisallowed ? (
                 <ShieldBan

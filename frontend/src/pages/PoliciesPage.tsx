@@ -1,10 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  BookOpen,
-  FileCheck2,
   Loader2,
-  Lock,
   Plus,
   RotateCcw,
   Save,
@@ -468,14 +465,12 @@ function BooleanToggleButton({
 
 function PolicyMatrixSection<T extends object>({
   title,
-  subtitle,
   rules,
   values,
   onRuleChange,
   disabled = false,
 }: {
   title: string;
-  subtitle: string;
   rules: Array<RuleDefinition<Extract<keyof T, string>>>;
   values: T;
   onRuleChange: (key: Extract<keyof T, string>, action: PolicyAction) => void;
@@ -484,15 +479,7 @@ function PolicyMatrixSection<T extends object>({
   return (
     <section className="g-surface overflow-hidden">
       <div className="g-panel-header">
-        <div className="min-w-0">
-          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-            {title}
-          </h2>
-          <p className="text-[11px] text-[var(--color-muted)]">{subtitle}</p>
-        </div>
-        <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)] whitespace-nowrap">
-          {rules.length === 1 ? '1 control' : `${rules.length} controls`}
-        </span>
+        <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">{title}</h2>
       </div>
 
       <div className="divide-y divide-[var(--color-rule)]">
@@ -504,10 +491,7 @@ function PolicyMatrixSection<T extends object>({
               className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover"
             >
               <div className="min-w-0 space-y-0.5 pr-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold text-[var(--color-ink)]">{rule.label}</span>
-                  <RiskBadge risk={rule.risk} />
-                </div>
+                <span className="text-xs font-medium text-[var(--color-ink)]">{rule.label}</span>
                 <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
                   {rule.description}
                 </p>
@@ -517,7 +501,7 @@ function PolicyMatrixSection<T extends object>({
                 value={current}
                 disabled={disabled}
                 onChange={(next) => onRuleChange(rule.key, next)}
-                ariaLabel={`${title} — ${rule.label}`}
+                ariaLabel={`${title}: ${rule.label}`}
               />
             </div>
           );
@@ -798,26 +782,6 @@ export function PoliciesPage() {
   };
 
   // Summary counts for active draft across all PolicyAction controls
-  const policyStats = useMemo(() => {
-    if (!draft) return { allow: 0, sanitise: 0, disallow: 0 };
-    const actions: Array<PolicyAction | undefined> = [
-      ...PDF_RULES.map((r) => draft.pdf[r.key]),
-      ...OOXML_RULES.map((r) => draft.ooxml[r.key]),
-      ...HTML_SVG_RULES.map((r) => draft.html_svg[r.key]),
-      ...IMAGE_RULES.map((r) => draft.images[r.key]),
-      ...TEXT_RULES.map((r) => draft.text[r.key]),
-      ...MODEL_RULES.map((r) => draft.model[r.key]),
-      ...MEDIA_RULES.map((r) => draft.media[r.key]),
-      draft.archive.executables,
-      draft.archive.unsafe_entry_paths ?? 'sanitise',
-    ];
-    return {
-      allow: actions.filter((a) => a === 'allow').length,
-      sanitise: actions.filter((a) => a === 'sanitise').length,
-      disallow: actions.filter((a) => a === 'disallow').length,
-    };
-  }, [draft]);
-
 
   const updateSys = (patch: Partial<CdrSysPolicy>) => {
     updateDraft((p) => ({
@@ -841,17 +805,11 @@ export function PoliciesPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void openCatalogue()}
-            className="g-btn-secondary"
-          >
-            <BookOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
-            Item ID Catalogue
+          <button type="button" onClick={() => void openCatalogue()} className="g-btn-ghost">
+            All codes
           </button>
           <Link to={`/clean?policy=${encodeURIComponent(selectedName)}`} className="g-btn-secondary">
-            <FileCheck2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-            Test in Clean File
+            Try it
           </Link>
           {isAdmin && (
             <button
@@ -860,38 +818,23 @@ export function PoliciesPage() {
                 setCloneSource(selectedName || 'default');
                 setNewOpen(true);
               }}
-              className="g-btn-primary"
+              className="g-btn-secondary"
             >
               <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-              New Policy
+              New policy
             </button>
           )}
         </div>
       </div>
 
       {!isAdmin && (
-        <div className="g-surface-inset px-4 py-2.5 flex items-center gap-2 text-xs text-[var(--color-ink-2)]">
-          <Lock className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
-          <span>
-            Read-only view — administrator privileges are required to create, modify, reset, or
-            delete CDR policies.
-          </span>
-        </div>
+        <p className="text-xs text-[var(--color-muted)]">Only administrators can change policies.</p>
       )}
 
       {/* Policy Selector + Editor Split */}
       <div className="grid grid-cols-1 xl:grid-cols-[260px_1fr] gap-5 items-start">
         {/* Left Policy Rail */}
         <aside className="g-surface overflow-hidden">
-          <div className="g-panel-header">
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Saved policies
-            </h2>
-            <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
-              {policies.length}
-            </span>
-          </div>
-
           {loading ? (
             <div className="p-6 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin text-[var(--color-accent)]" />
@@ -908,37 +851,18 @@ export function PoliciesPage() {
             <div className="divide-y divide-[var(--color-rule)]">
               {policies.map((pol) => {
                 const active = pol.name === selectedName;
-                const builtin = Boolean(pol.builtin || BUILTIN_NAMES.has(pol.name));
                 return (
                   <button
                     key={pol.name}
                     type="button"
                     onClick={() => void handleSelectPolicy(pol)}
-                    className={`w-full text-left px-3.5 py-3 transition-colors duration-[var(--dur-short)] cursor-pointer relative ${
-                      active
-                        ? "bg-[var(--color-accent-soft)] before:content-[''] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-[3px] before:bg-[var(--color-accent)]"
-                        : 'hover:bg-[var(--color-paper-3)]'
+                    aria-current={active}
+                    title={pol.description || undefined}
+                    className={`w-full text-left px-4 py-3 text-xs text-[var(--color-ink)] break-words transition-colors duration-[var(--dur-short)] cursor-pointer ${
+                      active ? 'bg-[var(--color-paper-3)]' : 'hover:bg-[var(--color-paper-inset)]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-[var(--color-ink)] truncate">
-                        {pol.name}
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[9px] font-semibold shrink-0 ${
-                          builtin
-                            ? 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-                            : 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
-                        }`}
-                      >
-                        {builtin ? 'Built-in' : 'Custom'}
-                      </span>
-                    </div>
-                    {pol.description && (
-                      <p className="text-[11px] text-[var(--color-muted)] mt-1 line-clamp-2 leading-snug">
-                        {pol.description}
-                      </p>
-                    )}
+                    {pol.name}
                   </button>
                 );
               })}
@@ -957,17 +881,7 @@ export function PoliciesPage() {
                     <h2 className="text-base font-bold text-[var(--color-ink)]">
                       {draft.name}
                     </h2>
-                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold text-[var(--color-ink-2)]">
-                      {isBuiltin ? 'Built-in Policy' : 'Custom Policy'}
-                    </span>
-                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-muted)]">
-                      Schema v{draft.schema_version ?? 1}
-                    </span>
-                    {dirty && (
-                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold text-[var(--verdict-suspicious)]">
-                        Unsaved Changes
-                      </span>
-                    )}
+                    {dirty && <span className="text-xs text-[var(--verdict-suspicious)]">Not saved yet</span>}
                   </div>
 
                   <input
@@ -978,7 +892,6 @@ export function PoliciesPage() {
                       updateDraft((p) => ({ ...p, description: e.target.value }))
                     }
                     aria-label="Policy description"
-                    placeholder="Policy description…"
                     className="g-input h-8 text-xs max-w-2xl"
                   />
                 </div>
@@ -997,7 +910,7 @@ export function PoliciesPage() {
                         ) : (
                           <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
                         )}
-                        Reset to Defaults
+                        Reset
                       </button>
                     ) : (
                       <button
@@ -1026,45 +939,17 @@ export function PoliciesPage() {
                       ) : (
                         <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
                       )}
-                      {saving ? 'Saving…' : 'Save Policy'}
+                      {saving ? 'Saving…' : 'Save policy'}
                     </button>
                   </div>
                 )}
               </div>
 
-              {/* Policy Action Distribution Strip */}
-              <div className="border-t border-[var(--color-rule)] grid grid-cols-3 divide-x divide-[var(--color-rule)]">
-                <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                    Sanitise rules
-                  </span>
-                  <span className="text-sm font-bold tabular-nums text-[var(--color-accent)]">
-                    {policyStats.sanitise}
-                  </span>
-                </div>
-                <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                    Disallow rules
-                  </span>
-                  <span className="text-sm font-bold tabular-nums text-[var(--verdict-critical)]">
-                    {policyStats.disallow}
-                  </span>
-                </div>
-                <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
-                    Allow rules
-                  </span>
-                  <span className="text-sm font-bold tabular-nums text-[var(--verdict-safe)]">
-                    {policyStats.allow}
-                  </span>
-                </div>
-              </div>
             </section>
 
             {/* Category 1: PDF Documents */}
             <PolicyMatrixSection
               title="PDF documents"
-              subtitle="Structural controls for Adobe PDF streams, scripting, forms, links, signatures, and attachments."
               rules={PDF_RULES}
               values={draft.pdf}
               disabled={!isAdmin}
@@ -1076,7 +961,6 @@ export function PoliciesPage() {
             {/* Category 2: Microsoft Office (OOXML) */}
             <PolicyMatrixSection
               title="Microsoft Office (OOXML)"
-              subtitle="Reconstruction controls for Word (.docx/.docm), Excel (.xlsx/.xlsm), and PowerPoint (.pptx/.pptm)."
               rules={OOXML_RULES}
               values={draft.ooxml}
               disabled={!isAdmin}
@@ -1088,7 +972,6 @@ export function PoliciesPage() {
             {/* Category 3: HTML & SVG */}
             <PolicyMatrixSection
               title="HTML & SVG"
-              subtitle="DOM & vector markup sanitisation for web documents, email bodies, and scalable vector graphics."
               rules={HTML_SVG_RULES}
               values={draft.html_svg}
               disabled={!isAdmin}
@@ -1100,7 +983,6 @@ export function PoliciesPage() {
             {/* Category 4: Images */}
             <PolicyMatrixSection
               title="Images (JPEG / PNG / GIF / BMP / WebP)"
-              subtitle="Binary segment reconstruction stripping metadata chunks and appended polyglot payloads."
               rules={IMAGE_RULES}
               values={draft.images}
               disabled={!isAdmin}
@@ -1112,7 +994,6 @@ export function PoliciesPage() {
             {/* Category 5: Text */}
             <PolicyMatrixSection
               title="Text & Labels"
-              subtitle="Text that nobody sees, and labels that say how a file has to be handled."
               rules={TEXT_RULES}
               values={draft.text}
               disabled={!isAdmin}
@@ -1124,7 +1005,6 @@ export function PoliciesPage() {
             {/* Category 6: AI models */}
             <PolicyMatrixSection
               title="AI Models"
-              subtitle="PyTorch, safetensors, GGUF, ONNX, NumPy, and Keras files."
               rules={MODEL_RULES}
               values={draft.model}
               disabled={!isAdmin}
@@ -1136,7 +1016,6 @@ export function PoliciesPage() {
             {/* Category 7: Video, sound, and pictures of phones */}
             <PolicyMatrixSection
               title="Video, Sound & Phone Pictures"
-              subtitle="MP4, MOV, M4A, 3GP, MP3, WAV, HEIC, and AVIF files."
               rules={MEDIA_RULES}
               values={draft.media}
               disabled={!isAdmin}
@@ -1553,7 +1432,6 @@ export function PoliciesPage() {
         open={newOpen}
         onClose={() => setNewOpen(false)}
         title="Create Custom CDR Policy"
-        subtitle="Clone an existing baseline policy and tailor per-format Allow / Sanitise / Disallow rules"
         footer={
           <>
             <button type="button" onClick={() => setNewOpen(false)} className="g-btn-secondary">
@@ -1630,7 +1508,6 @@ export function PoliciesPage() {
         onClose={() => setCatalogueOpen(false)}
         hasUnsaved="never"
         title="CDR Item ID Catalogue"
-        subtitle="Permanent numeric item identifiers emitted in XML/JSON CDR reports for SIEM correlation and alerting"
         maxWidth="max-w-4xl"
         footer={
           <div className="w-full flex items-center justify-between gap-3">

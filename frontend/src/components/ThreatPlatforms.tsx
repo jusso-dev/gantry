@@ -213,9 +213,9 @@ export function ThreatPlatforms() {
                       ? 'Off'
                       : (INTERVALS.find(([m]) => m === p.sync_interval_minutes)?.[1] ??
                         `Every ${p.sync_interval_minutes} minutes`)}
-                    {' · '}
+                    {'. '}
                     {p.last_sync_at ? `Last synced ${formatRelativeTime(p.last_sync_at)}` : 'Never synced'}
-                    {p.is_catching_up && ' · More to fetch'}
+                    {p.is_catching_up && '. More to fetch'}
                   </div>
                   {p.last_sync_error && (
                     <div className="text-[11px] text-[var(--verdict-critical)] break-words">

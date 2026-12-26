@@ -125,7 +125,7 @@ test.describe('Gantry E2E Workbench', () => {
 
     await expect(page).toHaveURL(/\/submission\//, { timeout: 20_000 });
     await expect(page.getByText('Detection summary')).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByText('File tree')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Files', exact: true })).toBeVisible();
 
     // Verify alert was generated and renders in /alerts
     await page.goto('/alerts');
@@ -168,7 +168,7 @@ test.describe('Gantry E2E Workbench', () => {
     await expect(page.getByText(/External shares|Create share/i).first()).toBeVisible();
 
     await page.getByRole('tab', { name: /Folders & identity/i }).click();
-    await expect(page.getByText(/Two-factor authentication \(TOTP\)/i)).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Two-factor authentication' })).toBeVisible();
     await expect(page.getByText(/Watched folders/i).first()).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Single sign-on' })).toBeVisible();
   });
@@ -183,7 +183,7 @@ test.describe('Gantry E2E Workbench', () => {
     for (const [route, heading] of [
       ['/manage/policies', 'CDR policies'],
       ['/search', 'Search'],
-      ['/account', 'Account & API keys'],
+      ['/account', 'Account'],
       ['/admin/users', 'Users'],
       ['/manage/signatures', 'YARA signatures'],
       ['/manage/heuristics', 'Detection heuristics'],

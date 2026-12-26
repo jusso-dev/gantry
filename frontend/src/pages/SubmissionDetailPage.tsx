@@ -7,10 +7,7 @@ import {
   Download,
   File as FileIcon,
   FileCode,
-  FileJson,
   Loader2,
-  RotateCcw,
-  Trash2,
   X,
 } from 'lucide-react';
 import { submissionApi } from '../api/client';
@@ -29,6 +26,7 @@ import {
   formatTimestamp,
   getFileTypeLabel,
   normalizeTreeNodeNames,
+  submissionName,
 } from '../lib/format';
 import { scoreToVerdict } from '../lib/verdict';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -117,10 +115,8 @@ function FileTreeRow({
             : highlighted
               ? 'var(--color-accent-soft)'
               : undefined,
-          borderLeftColor:
-            isSelected || highlighted ? 'var(--color-accent)' : 'transparent',
         }}
-        className="flex items-center gap-1.5 pr-3 py-2 border-l-2 cursor-pointer text-xs g-row-hover"
+        className="flex items-center gap-1.5 pr-3 py-2 cursor-pointer text-xs g-row-hover"
       >
         {children.length > 0 ? (
           <button
@@ -160,20 +156,15 @@ function FileTreeRow({
             {displayName}
           </div>
           <div className="text-[10px] text-[var(--color-muted)] truncate tabular-nums">
-            {typeLabel} · {bytesToSize(node.size)}
+            {typeLabel}, {bytesToSize(node.size)}
           </div>
         </div>
 
-        <span
-          className="text-[11px] font-semibold tabular-nums px-1.5 py-0.5 rounded-[3px] border shrink-0 text-right min-w-[2.5rem]"
-          style={{
-            color: vStyle.fg,
-            backgroundColor: vStyle.bg,
-            borderColor: vStyle.rule,
-          }}
-        >
-          {node.score}
-        </span>
+        {!!node.score && (
+          <span className="text-[11px] font-medium tabular-nums shrink-0" style={{ color: vStyle.fg }}>
+            {node.score}
+          </span>
+        )}
       </div>
 
       {expanded && children.length > 0 && (
@@ -415,7 +406,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
         {summary.tags.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
             <div className="sm:w-32 shrink-0 text-[11px] font-medium text-[var(--color-muted)] sm:pt-1">
-              Extracted IOCs
+              Indicators
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
               {visibleTags.map((t) => {
@@ -476,7 +467,6 @@ export function SubmissionDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [selectedSha, setSelectedSha] = useState<string | null>(routeSha ?? null);
   const [selectedName, setSelectedName] = useState<string | undefined>(undefined);
-  const [liveEventsCount, setLiveEventsCount] = useState(0);
 
   const loadFull = useCallback(async () => {
     if (!sid) return;
@@ -511,7 +501,6 @@ export function SubmissionDetailPage() {
 
   const onWsEvent = useCallback(
     (evt: SubmissionWsEvent) => {
-      setLiveEventsCount((c) => c + 1);
       if (evt.type === 'completed') {
         toast.success(`Analysis completed for ${evt.sid}`);
       }
@@ -520,7 +509,7 @@ export function SubmissionDetailPage() {
     [loadFull, toast]
   );
 
-  const { status: wsStatus } = useWebSocket<SubmissionWsEvent>(wsPath, onWsEvent);
+  useWebSocket<SubmissionWsEvent>(wsPath, onWsEvent);
 
   // Fallback polling every 3s while submitted in case WS frames are missed
   useEffect(() => {
@@ -628,7 +617,6 @@ export function SubmissionDetailPage() {
           file_type: full.files?.[f.sha256]?.file_type,
         }));
 
-  const fileCount = Object.keys(full.files ?? {}).length || sub.file_count;
 
   return (
     <HighlightProvider highlightMap={summary.highlightMap}>
@@ -658,52 +646,21 @@ export function SubmissionDetailPage() {
               </div>
 
               <div className="min-w-0 flex-1 space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-snug">
-                    {sub.params?.description || sub.files?.[0]?.name || sub.sid}
+                <div className="flex flex-wrap items-center gap-3">
+                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-snug break-all">
+                    {submissionName(sub)}
                   </h1>
                   <ClassificationBadge classification={sub.classification} />
                   <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
-                  {sub.state === 'submitted' && (
-                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[11px] font-medium tabular-nums text-[var(--color-ink-2)]">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full animate-pulse"
-                        style={{ backgroundColor: 'var(--color-accent)' }}
-                      />
-                      WS {wsStatus} ({liveEventsCount})
-                    </span>
-                  )}
                 </div>
-
-                {/* Compact Metadata Row */}
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] tabular-nums text-[var(--color-muted)]">
-                  <span className="inline-flex items-center gap-1">
-                    <span>SID</span>
-                    <span className="font-mono text-[var(--color-ink)]">{sub.sid}</span>
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs tabular-nums text-[var(--color-muted)]">
+                  <span>
+                    {formatTimestamp(sub.times?.submitted)}
+                    {sub.params?.submitter && ` by ${sub.params.submitter}`}
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-mono">
+                    {sub.sid}
                     <CopyButton value={sub.sid} />
-                  </span>
-                  {sub.params?.submitter && (
-                    <span>
-                      Submitter{' '}
-                      <span className="text-[var(--color-ink-2)]">{sub.params.submitter}</span>
-                    </span>
-                  )}
-                  <span>
-                    Submitted{' '}
-                    <span className="text-[var(--color-ink-2)]">
-                      {formatTimestamp(sub.times?.submitted)}
-                    </span>
-                  </span>
-                  {sub.times?.completed && (
-                    <span>
-                      Completed{' '}
-                      <span className="text-[var(--color-ink-2)]">
-                        {formatTimestamp(sub.times.completed)}
-                      </span>
-                    </span>
-                  )}
-                  <span>
-                    Files <span className="text-[var(--color-ink-2)]">{sub.file_count}</span>
                   </span>
                 </div>
               </div>
@@ -716,41 +673,34 @@ export function SubmissionDetailPage() {
                 onClick={() => void handleResubmit()}
                 className="g-btn-secondary h-8 px-2.5 text-xs"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Resubmit
+                Scan again
               </button>
-              <button
-                type="button"
-                onClick={() => downloadJsonFile(`gantry-submission-${sub.sid}.json`, full)}
-                className="g-btn-secondary h-8 px-2.5 text-xs"
-              >
-                <FileJson className="w-3.5 h-3.5" />
-                JSON
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleExportOntology()}
-                className="g-btn-secondary h-8 px-2.5 text-xs"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Ontology
-              </button>
-              <a
-                href={`/api/v4/intel/stix/submission/${encodeURIComponent(sub.sid)}`}
-                download={`gantry-${sub.sid}.stix.json`}
-                className="g-btn-secondary h-8 px-2.5 text-xs"
-                title="For threat intelligence platforms (STIX 2.1)"
-              >
-                <Download className="w-3.5 h-3.5" />
-                STIX
-              </a>
+              <details className="relative">
+                <summary className="g-btn-secondary h-8 px-2.5 text-xs list-none cursor-pointer">
+                  <Download className="w-3.5 h-3.5" />
+                  Export
+                </summary>
+                <div className="absolute right-0 z-10 mt-1 w-56 g-surface py-1 text-xs shadow-sm [&>*]:block [&>*]:w-full [&>*]:px-3.5 [&>*]:py-2 [&>*]:text-left [&>*]:cursor-pointer hover:[&>*]:bg-[var(--color-paper-3)]" style={{ position: 'absolute' }}>
+                  <button type="button" onClick={() => downloadJsonFile(`gantry-submission-${sub.sid}.json`, full)}>
+                    All results (JSON)
+                  </button>
+                  <a
+                    href={`/api/v4/intel/stix/submission/${encodeURIComponent(sub.sid)}`}
+                    download={`gantry-${sub.sid}.stix.json`}
+                  >
+                    Threat intelligence (STIX 2.1)
+                  </a>
+                  <button type="button" onClick={() => void handleExportOntology()}>
+                    Ontology
+                  </button>
+                </div>
+              </details>
               {(isAdmin || sub.params?.submitter === user?.username) && (
                 <button
                   type="button"
                   onClick={() => setDeleteOpen(true)}
-                  className="g-btn-danger h-8 px-2.5 text-xs"
+                  className="g-btn-ghost h-8 px-2.5 text-xs"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
                   Delete
                 </button>
               )}
@@ -775,11 +725,8 @@ export function SubmissionDetailPage() {
           <aside className="lg:col-span-4 min-w-0 g-surface overflow-hidden lg:sticky lg:top-16">
             <div className="g-panel-header">
               <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                File tree
+                Files
               </h2>
-              <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                {fileCount} {fileCount === 1 ? 'file' : 'files'}
-              </span>
             </div>
             <div className="divide-y divide-[var(--color-rule)] max-h-[72vh] overflow-y-auto py-1">
               {treeNodes.map((node, idx) => (
@@ -815,7 +762,7 @@ export function SubmissionDetailPage() {
               />
             ) : (
               <div className="g-surface p-12 text-center text-xs text-[var(--color-muted)]">
-                Select a file in the File Tree to inspect analysis results, hex bytes, and strings.
+                Select a file.
               </div>
             )}
           </div>
@@ -825,7 +772,7 @@ export function SubmissionDetailPage() {
           open={deleteOpen}
           onClose={() => setDeleteOpen(false)}
           onConfirm={handleDelete}
-          title="Delete Submission"
+          title="Delete submission"
           confirmLabel={deleting ? 'Deleting…' : 'Delete submission'}
           busy={deleting}
           message={

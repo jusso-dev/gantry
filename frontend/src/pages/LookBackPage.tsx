@@ -140,13 +140,12 @@ export function LookBackPage() {
           }}
         />
       )}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Look back
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-1">
-            Files that went out through Gantry, and became known as malicious later.{' '}
             {overview && <Watching record={overview.record} />}
           </p>
         </div>

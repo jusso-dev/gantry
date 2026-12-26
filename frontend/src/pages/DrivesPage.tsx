@@ -353,8 +353,8 @@ function Import({
             className="text-[11px] text-[var(--color-muted)] [overflow-wrap:anywhere]"
             title={formatTimestamp(drive.started_at)}
           >
-            {drive.source_domain} → {drive.target_domain} · {drive.classification} → {drive.target_classification} ·{' '}
-            {drive.username}, {formatRelativeTime(drive.started_at)} · {drive.id}
+            {drive.source_domain} → {drive.target_domain}, {drive.classification} → {drive.target_classification}. Started by{' '}
+            {drive.username} {formatRelativeTime(drive.started_at)}
           </p>
           <p className="text-[11px] text-[var(--color-muted)] [overflow-wrap:anywhere]">{drive.reason}</p>
         </div>

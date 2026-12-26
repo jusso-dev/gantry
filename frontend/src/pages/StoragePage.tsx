@@ -70,10 +70,10 @@ function progressOf(store: StorageOverview): string {
   if (store.is_running && run) return `Scanning: ${files(run.seen)} so far`;
   if (run?.is_stopped) return `Paused after ${files(run.seen)}. Nothing is scanned until somebody resumes it.`;
   const when = intervalLabel(store.interval_minutes);
-  if (!run?.finished_at) return `${when} · Not scanned yet`;
-  if (run.error) return `${when} · Last tried ${formatRelativeTime(run.finished_at)}`;
+  if (!run?.finished_at) return `${when}. Not scanned yet`;
+  if (run.error) return `${when}. Last tried ${formatRelativeTime(run.finished_at)}`;
   const looked = `Last scanned ${formatRelativeTime(run.finished_at)}`;
-  return `${when} · ${looked} · ${files(run.seen)}, ${count(run.scanned)} new or changed`;
+  return `${when}. ${looked}: ${files(run.seen)}, ${count(run.scanned)} new or changed`;
 }
 
 /** Whether there is anything to say about the files of a store. */
@@ -195,7 +195,7 @@ export function StoragePage() {
           }}
         />
       )}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Storage
@@ -292,10 +292,8 @@ function StoreRow({
   const small = 'h-7 px-2.5 text-[11px]';
   return (
     <li
-      className={`px-4 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-l-2 ${
-        isShown
-          ? 'border-l-[var(--color-accent)] bg-[var(--color-paper-inset)]'
-          : 'border-l-transparent'
+      className={`px-4 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 ${
+        isShown ? 'bg-[var(--color-paper-inset)]' : ''
       }`}
     >
       <div className="min-w-0 flex-1 basis-80 space-y-1">

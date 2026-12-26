@@ -164,7 +164,7 @@ export function AccountPage() {
       {confirmDialog}
       <div>
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
-          Account & API keys
+          Account
         </h1>
       </div>
 
@@ -174,7 +174,7 @@ export function AccountPage() {
         <section>
           <div className="g-panel-header">
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Operator profile
+              Profile
             </h2>
           </div>
           <dl className="divide-y divide-[var(--color-rule)] text-xs">
@@ -183,7 +183,7 @@ export function AccountPage() {
               <dd className="font-semibold text-[var(--color-ink)]">{user?.username}</dd>
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
-              <dt className="text-[var(--color-muted)]">Display Name</dt>
+              <dt className="text-[var(--color-muted)]">Name</dt>
               <dd className="text-[var(--color-ink)]">{user?.name || user?.username}</dd>
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
@@ -221,13 +221,10 @@ export function AccountPage() {
         <section className="flex flex-col">
           <div className="g-panel-header">
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Console theme
+              Theme
             </h2>
           </div>
           <div className="p-4 flex-1 flex flex-col justify-between gap-4">
-            <p className="text-xs text-[var(--color-muted)] leading-relaxed">
-              Switch between the light stone and dark graphite themes.
-            </p>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -239,7 +236,7 @@ export function AccountPage() {
                 }`}
               >
                 <Moon className="w-3.5 h-3.5" strokeWidth={1.75} />
-                Dark Console
+                Dark
               </button>
               <button
                 type="button"
@@ -251,7 +248,7 @@ export function AccountPage() {
                 }`}
               >
                 <Sun className="w-3.5 h-3.5" strokeWidth={1.75} />
-                Light Mode
+                Light
               </button>
             </div>
           </div>
@@ -283,7 +280,7 @@ export function AccountPage() {
                 htmlFor="account-current-password"
                 className="block text-xs font-medium text-[var(--color-ink-2)] mb-1"
               >
-                Current Password
+                Current password
               </label>
               <input
                 id="account-current-password"
@@ -292,7 +289,7 @@ export function AccountPage() {
                 disabled={Boolean(user?.no_auth) || changingPassword}
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Enter current password"
+                
                 className="g-input text-xs"
               />
             </div>
@@ -302,7 +299,7 @@ export function AccountPage() {
                 htmlFor="account-new-password"
                 className="block text-xs font-medium text-[var(--color-ink-2)] mb-1"
               >
-                New Password
+                New password
               </label>
               <input
                 id="account-new-password"
@@ -320,7 +317,7 @@ export function AccountPage() {
                 htmlFor="account-confirm-password"
                 className="block text-xs font-medium text-[var(--color-ink-2)] mb-1"
               >
-                Confirm New Password
+                New password again
               </label>
               <input
                 id="account-confirm-password"
@@ -329,7 +326,7 @@ export function AccountPage() {
                 disabled={Boolean(user?.no_auth) || changingPassword}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter new password"
+                
                 className="g-input text-xs"
               />
             </div>
@@ -371,12 +368,12 @@ export function AccountPage() {
           </p>
 
           <form onSubmit={handleCreateKey} className="space-y-3.5">
-            <Field label="Key Name" className="max-w-sm">
+            <Field label="Name" className="max-w-sm">
               <input
                 type="text"
                 value={keyName}
                 onChange={(e) => setKeyName(e.target.value)}
-                placeholder="e.g. mcp_agent_key"
+                
                 className="g-input text-xs"
               />
             </Field>

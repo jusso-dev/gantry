@@ -383,7 +383,7 @@ export function Layout() {
                     </p>
                     <p className="text-[11px] text-[var(--color-muted)] truncate">
                       @{user?.username}
-                      {user?.no_auth ? ' · local lab' : ''}
+                      {user?.no_auth ? ' (no sign-in)' : ''}
                     </p>
                   </div>
                   <Link

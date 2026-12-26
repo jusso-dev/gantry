@@ -39,10 +39,10 @@ test('a verdict filter finds what is not on the first page', async ({ page }) =>
   await expect(table.getByText(`hay-${mark}`).first()).toBeVisible();
 });
 
-test('a facet of the search opens that kind of record', async ({ page }) => {
+test('a tab of the search shows that kind of record', async ({ page }) => {
   await send(page, 'facet.txt', `Facet ${Date.now()}`);
   await page.goto('/search?q=*');
-  await page.getByRole('button', { name: /^file\b/i }).last().click();
+  await page.getByRole('tab', { name: 'Files' }).click();
   await expect(page).toHaveURL(/index=file/);
   await expect(page.getByRole('main')).not.toContainText('No records');
 });

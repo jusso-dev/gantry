@@ -1,34 +1,4 @@
 
-export function EntropyBar({ entropy }: { entropy?: number | null }) {
-  const val =
-    typeof entropy === 'number' && Number.isFinite(entropy)
-      ? Math.max(0, Math.min(8, entropy))
-      : 0;
-  const pct = (val / 8) * 100;
-  const fillColor =
-    val >= 7.2
-      ? 'var(--verdict-critical)'
-      : val >= 6.5
-        ? 'var(--color-accent)'
-        : val >= 4.0
-          ? 'var(--verdict-suspicious)'
-          : 'var(--verdict-safe)';
-
-  return (
-    <div className="flex items-center gap-2.5 min-w-[140px]">
-      <div className="relative flex-1 h-2 rounded-[2px] bg-[var(--color-paper-inset)] border border-[var(--color-rule)] overflow-hidden">
-        <div
-          className="h-full transition-[width] duration-200"
-          style={{ width: `${pct}%`, backgroundColor: fillColor }}
-        />
-      </div>
-      <span className="text-xs font-medium tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
-        {val.toFixed(2)} / 8.0
-      </span>
-    </div>
-  );
-}
-
 export function ColormapGraph({
   values,
   domain = [0, 8],

@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ExternalLink, HelpCircle, Loader2, Search } from 'lucide-react';
+import { HelpCircle, Loader2, Search } from 'lucide-react';
 import { searchApi } from '../api/client';
-import { formatRelativeTime } from '../lib/format';
+import { formatRelativeTime, inWords } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { VerdictBadge } from '../components/VerdictBadge';
@@ -142,6 +142,9 @@ export function SearchPage() {
     setSearchParams({ q: nextQ, index: activeIndex });
   };
 
+  // The tabs above narrow down by kind already.
+  const facetList = Object.entries(facets).filter(([name, entries]) => name !== 'index' && entries.length > 0);
+
   return (
     <div className="space-y-4">
       <div>
@@ -163,14 +166,14 @@ export function SearchPage() {
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
               aria-label="Query"
-              placeholder='Lucene query e.g. score:>=500 AND type:executable/*'
-              className="g-input pl-9! pr-9! font-mono text-xs"
+              placeholder="Words, or a query such as score:>=500"
+              className="g-input pl-9! pr-9! text-xs"
             />
             <button
               type="button"
               onClick={() => setShowHelp((s) => !s)}
-              title="Lucene syntax cheat-sheet"
-              aria-label="Toggle Lucene syntax cheat-sheet"
+              title="Examples of queries"
+              aria-label="Show examples of queries"
               className={`absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-[var(--radius-xs)] cursor-pointer transition-colors duration-[140ms] ${
                 showHelp
                   ? 'text-[var(--color-accent)]'
@@ -188,12 +191,7 @@ export function SearchPage() {
         {showHelp && (
           <div className="g-surface overflow-hidden">
             <div className="g-panel-header">
-              <span className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Lucene query cheat-sheet
-              </span>
-              <span className="text-[11px] text-[var(--color-muted)]">
-                Click an example to execute
-              </span>
+              <span className="text-[13px] font-semibold text-[var(--color-ink)]">Examples</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--color-rule)]">
               {CHEATSHEET.map((item) => (
@@ -241,23 +239,14 @@ export function SearchPage() {
       </div>
 
       {/* Results + Facet Sidebar */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        <aside className="lg:col-span-3 g-surface overflow-hidden">
-          <div className="g-panel-header">
-            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Facets
-            </h2>
-          </div>
-          <div className="p-3.5 space-y-4">
-            {Object.keys(facets).length === 0 ? (
-              <p className="text-xs text-[var(--color-muted)] leading-relaxed">
-                No facet aggregations for this query. Try filtering by index tab or Lucene field.
-              </p>
-            ) : (
-              Object.entries(facets).map(([facetName, entries]) => (
+      <div className="flex flex-col lg:flex-row gap-6 items-start">
+        {facetList.length > 0 && (
+        <aside aria-label="Narrow down" className="w-full lg:w-52 shrink-0">
+          <div className="space-y-4">
+            {facetList.map(([facetName, entries]) => (
                 <div key={facetName} className="space-y-1">
                   <div className="text-[11px] font-medium text-[var(--color-muted)] px-1.5">
-                    {facetName}
+                    {inWords(facetName)}
                   </div>
                   <div className="space-y-0.5">
                     {entries.slice(0, 8).map((e) => (
@@ -275,35 +264,26 @@ export function SearchPage() {
                     ))}
                   </div>
                 </div>
-              ))
-            )}
+              ))}
           </div>
         </aside>
+        )}
 
-        <div className="lg:col-span-9 g-surface overflow-hidden">
+        <div className="w-full min-w-0 flex-1 g-surface overflow-hidden">
           <div className="g-panel-header">
-            <span className="text-xs text-[var(--color-muted)] tabular-nums">
-              {loading ? 'Searching…' : `${total.toLocaleString()} result(s) in `}
-              {!loading && (
-                <span className="font-semibold text-[var(--color-ink)]">
-                  {activeIndex}
-                </span>
-              )}
-            </span>
-            <span className="font-mono text-[11px] text-[var(--color-muted)] truncate max-w-xs">
-              {activeQuery}
+            <span role="status" className="text-xs text-[var(--color-muted)] tabular-nums">
+              {loading ? 'Searching…' : total === 1 ? '1 result' : `${total.toLocaleString()} results`}
             </span>
           </div>
 
           {loading ? (
             <div className="py-16 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin text-[var(--color-accent)]" />
-              Executing query…
+              Searching…
             </div>
           ) : items.length === 0 ? (
             <div className="p-12 text-center text-xs text-[var(--color-muted)]">
-              No results matched{' '}
-              <code className="font-mono text-[var(--color-ink)]">{activeQuery}</code>.
+              Nothing found.
             </div>
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
@@ -338,13 +318,10 @@ export function SearchPage() {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium text-[var(--color-muted)] shrink-0">
-                          {kind}
+                        <span className="text-xs font-medium text-[var(--color-ink)] truncate">
+                          {getItemTitle(item).replace(/^Inspection of file: /, '')}
                         </span>
-                        {score !== undefined && <VerdictBadge score={score} compact />}
-                        <span className="text-xs font-semibold text-[var(--color-ink)] truncate">
-                          {getItemTitle(item)}
-                        </span>
+                        {score !== undefined && score >= 100 && <VerdictBadge score={score} compact />}
                       </div>
                       <div className="flex items-center gap-2.5 shrink-0">
                         {typeof item.classification === 'string' && (
@@ -355,7 +332,9 @@ export function SearchPage() {
                             {formatRelativeTime(ts)}
                           </span>
                         )}
-                        <ExternalLink className="w-3.5 h-3.5 text-[var(--color-muted)]" strokeWidth={1.75} />
+                        {activeIndex === 'all' && (
+                          <span className="w-20 text-right text-[11px] text-[var(--color-muted)]">{inWords(kind)}</span>
+                        )}
                       </div>
                     </div>
                     {detailLine && (

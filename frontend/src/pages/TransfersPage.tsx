@@ -3137,7 +3137,7 @@ function IdentityAndConnectorsTab({
       toast.success('MFA secret generated. Add it to your authenticator app and verify with a 6-digit code.');
       await loadMfaStatus();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to enroll TOTP MFA');
+      toast.error(err instanceof Error ? err.message : 'Two-factor authentication could not be set up');
     } finally {
       setEnrollingMfa(false);
     }
@@ -3147,7 +3147,7 @@ function IdentityAndConnectorsTab({
     e.preventDefault();
     const cleaned = verifyCode.replace(/\s+/g, '');
     if (!/^\d{6}$/.test(cleaned)) {
-      toast.error('Enter a valid 6-digit TOTP authenticator code.');
+      toast.error('Enter the 6 digits that the app shows.');
       return;
     }
     setVerifyingMfa(true);
@@ -3156,7 +3156,7 @@ function IdentityAndConnectorsTab({
         method: 'POST',
         body: { totp_code: cleaned },
       });
-      toast.success('TOTP MFA verified and activated.');
+      toast.success('Two-factor authentication is on.');
       setVerifyCode('');
       setEnrollment(null);
       await loadMfaStatus();
@@ -3173,7 +3173,7 @@ function IdentityAndConnectorsTab({
     // A pending (unverified) enrollment can be cancelled without a code or password.
     const mfaActive = Boolean(mfaStatus?.enabled);
     if (mfaActive && !trimmed) {
-      toast.error('Enter a current 6-digit TOTP code or recovery code to disable MFA.');
+      toast.error('Enter the 6 digits that the app shows, or a recovery code.');
       return;
     }
     if (passwordRequired && mfaActive && !disablePassword) {
@@ -3197,8 +3197,8 @@ function IdentityAndConnectorsTab({
       });
       toast.success(
         mfaActive
-          ? 'TOTP MFA has been disabled for your account.'
-          : 'Pending TOTP enrollment cancelled.'
+          ? 'Two-factor authentication is off.'
+          : 'Cancelled.'
       );
       setDisableCode('');
       setDisablePassword('');
@@ -3443,30 +3443,9 @@ function IdentityAndConnectorsTab({
         <div className="g-panel-header">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              {showsTotp && !ssoHandlesMfa
-                ? 'Two-factor authentication (TOTP)'
-                : 'Two-factor authentication'}
+              Two-factor authentication
             </h2>
-            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              {showsTotp
-                ? 'Authenticator app enrollment and offline recovery codes.'
-                : 'A second check of who you are when you sign in.'}
-            </p>
           </div>
-          {(showsTotp || !mfaStatus) && (
-            <button
-              type="button"
-              onClick={() => void loadMfaStatus()}
-              disabled={loadingMfa}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${loadingMfa ? 'animate-spin' : ''}`}
-                strokeWidth={1.75}
-              />
-              Refresh
-            </button>
-          )}
         </div>
 
         {!mfaStatus && (
@@ -3515,24 +3494,11 @@ function IdentityAndConnectorsTab({
               <div className="flex items-center gap-2.5 flex-wrap">
                 <span className="text-xs font-semibold text-[var(--color-ink)]">
                   {mfaStatus?.enabled
-                    ? 'TOTP enabled'
+                    ? 'On'
                     : mfaStatus?.enrolled
-                      ? 'Verification pending'
-                      : 'TOTP not enrolled'}
+                      ? 'Enter a code from the app to finish'
+                      : 'Off'}
                 </span>
-                <StatusDot
-                  label={mfaStatus?.enabled ? 'Protected' : 'Not enabled'}
-                  dotClass={
-                    mfaStatus?.enabled
-                      ? 'bg-[var(--verdict-safe)]'
-                      : 'bg-[var(--verdict-suspicious)]'
-                  }
-                  textClass={
-                    mfaStatus?.enabled
-                      ? 'text-[var(--verdict-safe)]'
-                      : 'text-[var(--verdict-suspicious)]'
-                  }
-                />
               </div>
               <div className="text-[11px] text-[var(--color-muted)] flex flex-wrap gap-x-2 gap-y-0.5">
                 <span>
@@ -3566,7 +3532,7 @@ function IdentityAndConnectorsTab({
                   ) : (
                     <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
                   )}
-                  {mfaStatus?.enrolled ? 'Re-enroll TOTP secret' : 'Enroll TOTP MFA'}
+                  {mfaStatus?.enrolled ? 'Set up again' : 'Set up'}
                 </button>
               )}
 
@@ -3625,7 +3591,7 @@ function IdentityAndConnectorsTab({
           {enrollment && (
             <div className="p-4 rounded-[var(--radius-sm)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] space-y-3">
               <div className="text-xs font-semibold text-[var(--color-ink)]">
-                1. Save secret and recovery codes
+                Add this to your app, and keep the recovery codes
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2.5 border-t border-[var(--color-teal-rule)]">
@@ -3638,7 +3604,7 @@ function IdentityAndConnectorsTab({
                       type="button"
                       onClick={async () => {
                         if (await copyTextToClipboard(enrollment.secret)) {
-                          toast.success('Copied Base32 TOTP secret');
+                          toast.success('Copied');
                         }
                       }}
                       className="g-btn-ghost h-6 px-2 text-[11px]"
@@ -3686,7 +3652,7 @@ function IdentityAndConnectorsTab({
                       type="button"
                       onClick={async () => {
                         if (await copyTextToClipboard(enrollment.recovery_codes.join('\n'))) {
-                          toast.success('Copied all recovery codes');
+                          toast.success('Copied');
                         }
                       }}
                       className="g-btn-secondary h-7 px-2 text-[11px]"
@@ -3756,7 +3722,7 @@ function IdentityAndConnectorsTab({
                   type="text"
                   value={disableCode}
                   onChange={(e) => setDisableCode(e.target.value)}
-                  placeholder="6-digit TOTP or recovery code"
+                  placeholder="123456"
                   className="g-input font-mono text-xs max-w-[260px]"
                 />
               </Field>
