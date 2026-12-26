@@ -268,6 +268,15 @@ pub struct ServerConfig {
     #[arg(long, value_name = "FILE")]
     pub convert_model: Option<PathBuf>,
 
+    /// Compare everything on a drive with the signed list that Gantry put there, and exit (`0` if it is
+    /// as Gantry released it, `2` if not). Needs `--public-key`, and no server.
+    #[arg(long, value_name = "FOLDER", requires = "public_key")]
+    pub check_drive: Option<PathBuf>,
+
+    /// The public key of the Gantry that released the files, for `--check-drive`.
+    #[arg(long, value_name = "FILE", requires = "check_drive")]
+    pub public_key: Option<PathBuf>,
+
     /// Encrypt everything in `--data-dir` with the master key in this file, and exit. If there is no
     /// such file, a new key is made. Gantry must be stopped.
     #[arg(long, value_name = "FILE")]

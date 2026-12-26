@@ -171,6 +171,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(path) = &cfg.check_model {
         std::process::exit(gantry_server::check_model::check(path)?);
     }
+    if let (Some(folder), Some(key)) = (&cfg.check_drive, &cfg.public_key) {
+        std::process::exit(gantry_server::check_drive::check(folder, key)?);
+    }
     if let Some(path) = &cfg.convert_model {
         let converted = gantry_services::ai_models::on_disk::convert(path);
         let (to, tensors) = converted.map_err(|why| anyhow::anyhow!(why))?;

@@ -8,6 +8,7 @@ pub mod decrypt;
 pub mod diode;
 pub mod directional;
 pub mod dispatcher;
+pub mod drive_list;
 pub mod error;
 pub mod gatekeeper;
 pub mod housekeeping;

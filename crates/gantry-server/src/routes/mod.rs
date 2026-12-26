@@ -1,6 +1,7 @@
 pub mod alert;
 pub mod auth;
 pub mod cdr;
+pub mod drives;
 pub mod file;
 pub mod gatekeeper;
 pub mod heuristic;
@@ -173,6 +174,14 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/transfer/quarantine/{id}",
             get(transfers::get_quarantine),
         )
+        .route(
+            "/api/v4/drive",
+            get(drives::list_imports).post(drives::start_import),
+        )
+        .route("/api/v4/drive/public-key", get(drives::public_key))
+        .route("/api/v4/drive/{id}", get(drives::get_import))
+        .route("/api/v4/drive/{id}/files", post(drives::note_files))
+        .route("/api/v4/drive/{id}/list", post(drives::sign_list))
         .route(
             "/api/v4/transfer/quarantine/{id}/content",
             get(look_inside::look_inside),

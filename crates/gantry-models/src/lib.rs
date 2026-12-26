@@ -6,6 +6,7 @@ pub mod attack;
 pub mod cdr;
 pub mod common;
 pub mod detection;
+pub mod drives;
 pub mod events;
 pub mod file;
 pub mod gatekeeper;
@@ -37,6 +38,7 @@ pub use common::{
     SearchResult, Stats, Verdict, API_SERVER_VERSION, DEFAULT_CLASSIFICATION,
 };
 pub use detection::{Heuristic, Signature, SignatureStatus};
+pub use drives::{DriveCounts, DriveFile, DriveFileState, DriveImport};
 pub use events::{LiveEvent, SubmissionEvent};
 pub use file::{FileInfo, UriInfo};
 pub use gatekeeper::{

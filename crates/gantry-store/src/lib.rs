@@ -3,6 +3,7 @@ mod verus_specs;
 
 pub mod crypto;
 pub mod datastore;
+mod drives;
 pub mod error;
 pub mod events;
 pub mod filestore;

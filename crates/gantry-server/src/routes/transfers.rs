@@ -2530,7 +2530,10 @@ pub async fn download_quarantine(
 /// Decide which stored blob may leave for an approved transfer, re-checking expiry and the live
 /// directional policy. Download, receipt bundles and diode packages all release bytes, so all
 /// three go through here.
-fn authorise_release_blob(state: &AppState, item: &TransferQuarantineItem) -> ApiResult<String> {
+pub(crate) fn authorise_release_blob(
+    state: &AppState,
+    item: &TransferQuarantineItem,
+) -> ApiResult<String> {
     if item.expires_at.is_some_and(|exp| exp <= Utc::now()) {
         return Err(ApiError::Forbidden(format!(
             "Transfer '{}' has expired and is no longer available for download",
