@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::ai_instructions::{self, Instruction};
 use crate::cdr::extract_mime_parts;
+use crate::old_office::old_office_text;
 use crate::ole2_text::read_ole2;
 use crate::outlook::{self, Content, Message};
 use crate::page_text::{page_text, Fate};
@@ -346,6 +347,10 @@ impl Search {
             if outlook::is_message(bytes) {
                 if let Ok(message) = outlook::read(bytes, MAX_UNPACKED) {
                     self.look_in_message(&message, place, nesting);
+                }
+            } else if let Some(document) = old_office_text(bytes) {
+                for text in document.hidden {
+                    self.add(place, "marked as hidden, white, or tiny", true, text);
                 }
             }
         } else if file_type.starts_with("document/email") {

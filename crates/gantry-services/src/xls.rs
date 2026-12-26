@@ -137,17 +137,30 @@ fn real_at(data: &[u8], at: usize) -> Option<f64> {
 
 /// Read the table of shared text, which was cut into `pieces`.
 fn shared_text(pieces: Vec<&[u8]>, out: &mut String) -> Option<()> {
+    for text in shared_strings(pieces)? {
+        out.push_str(&text);
+        out.push('\n');
+    }
+    Some(())
+}
+
+/// The shared texts, by their numbers.
+pub(crate) fn shared_strings(pieces: Vec<&[u8]>) -> Option<Vec<String>> {
     let mut table = Table { pieces, at: 0 };
     table.skip(4)?;
     let count = table.u32()?;
+    let mut all = Vec::new();
     for _ in 0..count {
         // Some programs write a count that is too high.
         if table.is_at_end() {
             break;
         }
-        table.text(out)?;
+        let mut text = String::new();
+        table.text(&mut text)?;
+        text.pop();
+        all.push(text);
     }
-    Some(())
+    Some(all)
 }
 
 /// The pieces of a table that was cut up, read as one.

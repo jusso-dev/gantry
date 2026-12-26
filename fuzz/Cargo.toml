@@ -170,3 +170,10 @@ path = "fuzz_targets/media.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "old_office"
+path = "fuzz_targets/old_office.rs"
+test = false
+doc = false
+bench = false

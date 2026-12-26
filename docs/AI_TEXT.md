@@ -56,6 +56,7 @@ Gantry follows how a file is drawn, and is no browser and no Office program. So 
 - **PDF:** letters that other letters cover are in the text. White letters on a picture count as hidden, because Gantry does not look at the picture. Arabic and Hebrew can be in the wrong order, and some scripts such as Devanagari can lose letters if the file does not say what its letters are.
 - **Excel:** letters that a condition makes white are in the text, and `not_read` says so.
 - **OpenDocument tables:** text can be from hidden sheets or columns, and `not_read` says so.
-- Files of old Office versions (`.doc`, `.xls`, `.ppt`) are refused, because they do not say well enough what they hide. So are files with a password, and mails that Outlook saved (`.msg`).
+- Files of old Office versions (`.doc`, `.xls`, `.ppt`) are refused, because they do not say well enough what they hide. So are files with a password. A [reviewer](reference/console/transfers.md) of a transfer can read them, with a warning.
+- Mails that Outlook saved (`.msg`) are read like other mails, in the form that Outlook shows.
 
 If something hidden gets through, orders in it are still listed in `orders`, in the languages that the [scanner](reference/DETECTION_REFERENCE.md) knows.

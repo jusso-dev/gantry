@@ -11,7 +11,7 @@ use gantry_services::dlp::places_in_text;
 use gantry_services::picture_text::passing_over_pictures;
 use gantry_services::pictures_to_show::PicturesToShow;
 use gantry_services::{
-    ai_instructions, files_inside, safe_name, safe_text, HiddenTextAnalyzerService,
+    ai_instructions, files_inside, old_office_text, safe_name, safe_text, HiddenTextAnalyzerService,
 };
 use gantry_store::BlobStore;
 use regex::RegexBuilder;
@@ -40,6 +40,11 @@ const MOST_UNPACKED: usize = 256 << 20;
 const MOST_HIDDEN: usize = 200;
 /// Lines about what is not shown.
 const MOST_NOT_READ: usize = 50;
+/// What a reviewer has to know about files of old Office versions.
+const OLD_OFFICE: [&str; 2] = [
+    "Files of old Office versions can hide text in ways that Gantry does not know. Ask for a new version of the file if that matters",
+    "Text in pictures",
+];
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Part {
@@ -341,7 +346,11 @@ impl Shown {
         }
         let (text, not_read) = match safe_text(file, path) {
             Ok(shown) => (shown.text, shown.not_read),
-            Err(why) => (String::new(), vec![why]),
+            // An assistant gets nothing from these files. A person can weigh what they are told.
+            Err(why) => match old_office_text(file) {
+                Some(old) => (old.text, OLD_OFFICE.map(str::to_string).to_vec()),
+                None => (String::new(), vec![why]),
+            },
         };
         self.not_read.push(not_read);
         if self.is_archive {

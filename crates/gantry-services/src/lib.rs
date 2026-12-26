@@ -23,6 +23,7 @@ mod model_inspector;
 pub mod net_guard;
 mod office_pictures;
 pub mod office_text;
+mod old_office;
 pub mod ole2_text;
 pub mod outbound_proxy;
 mod outlook;
@@ -111,6 +112,7 @@ pub use metadefender_core::{
     MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
 };
 pub use model_inspector::ModelInspectorService;
+pub use old_office::{old_office_text, OldOfficeText};
 pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use qr_code_reader::QrCodeReaderService;
