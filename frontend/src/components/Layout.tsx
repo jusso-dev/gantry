@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   ArrowLeftRight,
@@ -37,6 +37,7 @@ import {
 import { useOpenFindings } from '../hooks/useOpenFindings';
 import { hasRole, TRANSFER_ROLES } from '../lib/roles';
 import { useAuth } from '../context/AuthContext';
+import { useDriveWork } from '../context/DriveWorkContext';
 import { useTheme } from '../context/ThemeContext';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { GlobalWsEvent } from '../api/types';
@@ -104,6 +105,8 @@ export function Layout() {
   const { user, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
+  const location = useLocation();
+  const { work } = useDriveWork();
 
   const isReviewer =
     Boolean(user?.is_admin) || TRANSFER_ROLES.some(({ role }) => hasRole(user?.roles, role));
@@ -466,6 +469,18 @@ export function Layout() {
                   )}
                 </p>
               </div>
+            )}
+            {work && location.pathname !== '/drives' && (
+              <Link
+                to={`/drives?id=${encodeURIComponent(work.id)}`}
+                className="mb-4 flex items-center gap-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] px-3.5 py-2 text-xs text-[var(--color-ink-2)] tabular-nums hover:bg-[var(--color-paper-inset)]"
+              >
+                <Usb className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden />
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  {work.what === 'checking' ? 'Checking' : 'Copying'} {work.label}: {work.done.toLocaleString()} of{' '}
+                  {work.all.toLocaleString()} files. Leave the drive in.
+                </span>
+              </Link>
             )}
             <Outlet />
           </div>

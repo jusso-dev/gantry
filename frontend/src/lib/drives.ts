@@ -1,4 +1,4 @@
-import { ApiError, apiRequest } from '../api/client';
+import { ApiError, SIGN_IN_NEEDED_EVENT, apiRequest } from '../api/client';
 import type { DriveFile, DriveImport, SignedDriveList } from '../api/types';
 
 /** The part of the File System Access API that the types of TypeScript do not have. */
@@ -27,10 +27,27 @@ export interface FoundFile {
   size: number;
 }
 
-export interface LeftOutFile {
+/** A file that is not sent. */
+export interface PassedFile {
   path: string;
   size: number;
   why: string;
+  /** Whether nobody needs it. Otherwise it should have been checked. */
+  is_left_out: boolean;
+}
+
+/** Somebody took the drive out. */
+export class DriveIsGone extends Error {
+  constructor() {
+    super('The drive cannot be read any more. Put it back in, and go on with it.');
+  }
+}
+
+/** The session ended, as it does after some time without anybody at the computer. */
+export class SignedOut extends Error {
+  constructor() {
+    super('You were signed out. Sign in again, and go on with the drive.');
+  }
 }
 
 /** What Windows and macOS put on every drive. */
@@ -49,9 +66,11 @@ const isOfSystem = (name: string) => /^(\.DS_Store|\._.*|Thumbs\.db|desktop\.ini
 export async function filesIn(
   root: FileSystemDirectoryHandle,
   onFound: (files: number) => void
-): Promise<{ files: FoundFile[]; leftOut: LeftOutFile[] }> {
+): Promise<{ files: FoundFile[]; passed: PassedFile[] }> {
   const files: FoundFile[] = [];
-  const leftOut: LeftOutFile[] = [];
+  const passed: PassedFile[] = [];
+  const pass = (path: string, size: number, why: string, is_left_out: boolean) =>
+    passed.push({ path, size, why, is_left_out });
   const waiting: Array<{ folder: FileSystemDirectoryHandle; path: string }> = [{ folder: root, path: '' }];
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const { folder, path } = next;
@@ -60,7 +79,7 @@ export async function filesIn(
         const place = path + name;
         if (handle.kind === 'directory') {
           if (path === '' && SYSTEM_FOLDERS.includes(name)) {
-            leftOut.push({ path: `${place}/`, size: 0, why: 'The computer put this folder there' });
+            pass(`${place}/`, 0, 'Left out because of its name', true);
           } else {
             waiting.push({ folder: handle, path: `${place}/` });
           }
@@ -68,20 +87,21 @@ export async function filesIn(
         }
         try {
           const { size } = await handle.getFile();
-          if (isOfSystem(name)) leftOut.push({ path: place, size, why: 'The computer put this file there' });
-          else if (size === 0) leftOut.push({ path: place, size, why: 'It is empty' });
+          if (isOfSystem(name)) pass(place, size, 'Left out because of its name', true);
+          else if (size === 0) pass(place, size, 'It is empty', true);
           else files.push({ path: place, handle, size });
         } catch {
-          leftOut.push({ path: place, size: 0, why: 'The browser could not read it' });
+          pass(place, 0, 'It cannot be read', false);
         }
         onFound(files.length);
       }
     } catch {
-      leftOut.push({ path: path || '/', size: 0, why: 'The browser could not read this folder' });
+      if (path === '') throw new DriveIsGone();
+      pass(path, 0, 'This folder cannot be read', false);
     }
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
-  return { files, leftOut };
+  return { files, passed };
 }
 
 /** Run `work` on all items, a few at a time, until `isStopped`. */
@@ -98,15 +118,29 @@ export async function each<T>(
   await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, worker));
 }
 
-/** Ask again if the server is busy or cannot be reached for a moment. */
+/** Whether the drive is still there. */
+async function canRead(root: FileSystemDirectoryHandle): Promise<boolean> {
+  try {
+    for await (const entry of root as unknown as Entries) return Boolean(entry);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Ask again if the server is busy, or cannot be reached for a moment. */
 async function patiently<T>(request: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt += 1) {
+  for (let attempt = 1; ; ) {
     try {
       return await request();
     } catch (err) {
-      const isBusy = err instanceof ApiError && [0, 429, 502, 503, 504].includes(err.statusCode);
-      if (!isBusy || attempt === 6) throw err;
+      if (!(err instanceof ApiError)) throw err;
+      if (err.statusCode === 401) throw new SignedOut();
+      const isBusy = err.statusCode === 429;
+      if (!isBusy && ![0, 502, 503, 504].includes(err.statusCode)) throw err;
+      if (!isBusy && attempt === 5) throw err;
       const seconds = Math.min(err.retryAfterSecs ?? 2 ** attempt, 60);
+      if (!isBusy) attempt += 1;
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
     }
   }
@@ -116,16 +150,20 @@ const address = (id: string, rest = '') => `/api/v4/drive/${encodeURIComponent(i
 
 export const noteFiles = (
   id: string,
-  files: Array<{ path: string; size: number; transfer_id?: string; why?: string }>
+  files: Array<{ path: string; size: number; transfer_id?: string; why?: string; is_left_out?: boolean }>
 ) => patiently(() => apiRequest<DriveFile[]>(address(id, '/files'), { method: 'POST', body: { files } }));
 
 /** Send a file as a transfer, and note what became of it. */
-export async function checkFile(drive: DriveImport, file: FoundFile): Promise<DriveFile> {
+export async function checkFile(
+  drive: DriveImport,
+  root: FileSystemDirectoryHandle,
+  file: FoundFile
+): Promise<DriveFile> {
   const note = async (rest: { transfer_id?: string; why?: string }) =>
     (await noteFiles(drive.id, [{ path: file.path, size: file.size, ...rest }]))[0];
   try {
     const content = await file.handle.getFile();
-    const sent = await patiently(() => {
+    const sent = await patiently(async () => {
       const form = new FormData();
       form.append('bin', content, content.name);
       form.append('policy', drive.policy_name);
@@ -134,13 +172,22 @@ export async function checkFile(drive: DriveImport, file: FoundFile): Promise<Dr
       form.append('target_domain', drive.target_domain);
       form.append('classification', drive.classification);
       form.append('target_classification', drive.target_classification);
-      return apiRequest<{ transfer: { id: string } }>('/api/v4/transfer/submit', { method: 'POST', body: form });
+      try {
+        return await apiRequest<{ transfer: { id: string } }>('/api/v4/transfer/submit', { method: 'POST', body: form });
+      } catch (err) {
+        // A drive that is gone looks like a network that is.
+        if (err instanceof ApiError && err.statusCode === 0 && !(await canRead(root))) throw new DriveIsGone();
+        throw err;
+      }
     });
     return await note({ transfer_id: sent.transfer.id });
   } catch (err) {
+    if (err instanceof SignedOut || err instanceof DriveIsGone) throw err;
+    if (!(await canRead(root))) throw new DriveIsGone();
+    if (err instanceof DOMException) return note({ why: 'It cannot be read' });
     const isTooLarge = err instanceof ApiError && err.statusCode === 413;
-    const why = isTooLarge ? 'It is larger than Gantry accepts' : err instanceof Error ? err.message : 'It could not be sent';
-    return note({ why: why.slice(0, 400) });
+    const why = err instanceof Error ? err.message : 'It could not be sent';
+    return note({ why: isTooLarge ? 'It is larger than Gantry accepts' : why.slice(0, 400) });
   }
 }
 
@@ -168,10 +215,24 @@ async function write(root: FileSystemDirectoryHandle, path: string, content: Buf
   let folder = root;
   for (const part of parts) folder = await folder.getDirectoryHandle(part, { create: true });
   const handle = await folder.getFileHandle(name, { create: true });
-  const stream = await handle.createWritable();
-  await stream.write(content);
-  await stream.close();
-  return handle.getFile();
+  try {
+    const stream = await handle.createWritable();
+    await stream.write(content);
+    await stream.close();
+    return await handle.getFile();
+  } catch (err) {
+    // Half a file would look like a whole one.
+    await folder.removeEntry(name).catch(() => undefined);
+    throw err;
+  }
+}
+
+async function remove(root: FileSystemDirectoryHandle, path: string): Promise<void> {
+  const parts = path.split('/');
+  const name = parts.pop() ?? '';
+  let folder = root;
+  for (const part of parts) folder = await folder.getDirectoryHandle(part);
+  await folder.removeEntry(name);
 }
 
 /** Write the released copy of a file to the other drive, and read it back. Returns its hash. */
@@ -186,6 +247,7 @@ export async function copyFile(root: FileSystemDirectoryHandle, file: DriveFile)
       throw new ApiError(0, 'The server cannot be reached');
     }
     if (reply.ok) return reply.arrayBuffer();
+    if (reply.status === 401) window.dispatchEvent(new Event(SIGN_IN_NEEDED_EVENT));
     const why = (await reply.json().catch(() => null)) as { api_error_message?: string } | null;
     const error = new ApiError(reply.status, why?.api_error_message ?? `The server answered ${reply.status}`);
     error.retryAfterSecs = Number(reply.headers.get('retry-after')) || undefined;
@@ -199,6 +261,7 @@ export async function copyFile(root: FileSystemDirectoryHandle, file: DriveFile)
   }
   const copy = await write(root, file.copy_to, content);
   if ((await sha256(await copy.arrayBuffer())) !== wanted) {
+    await remove(root, file.copy_to).catch(() => undefined);
     throw new Error('What the drive gives back is not what was written to it. Use another drive');
   }
   return wanted;
@@ -220,22 +283,26 @@ export async function writeList(
   return list.folder;
 }
 
-/** The transfers whose files an earlier visit with this import put on the drive. */
-export async function listedOn(root: FileSystemDirectoryHandle, id: string): Promise<Set<string>> {
+/**
+ * How many files and folders at the top of a drive are on no list that Gantry put there. Whoever gets
+ * the drive could take them for checked ones.
+ */
+export async function unlistedOn(root: FileSystemDirectoryHandle): Promise<number> {
+  const listed = new Set<string>(['_gantry']);
   try {
-    const about = await fileAt(root, `_gantry/${id}/import.json`);
-    const { files } = JSON.parse((await about?.text()) ?? '{"files":[]}') as { files: Array<{ transfer: string }> };
-    return new Set(files.map((file) => file.transfer));
+    const lists = await root.getDirectoryHandle('_gantry');
+    for await (const [, folder] of lists as unknown as Entries) {
+      if (folder.kind !== 'directory') continue;
+      const about = await fileAt(folder, 'import.json');
+      const { files } = JSON.parse((await about?.text()) ?? '{"files":[]}') as { files: Array<{ path: string }> };
+      for (const file of files) listed.add(file.path.split('/')[0]);
+    }
   } catch {
-    return new Set();
+    // There is no list yet, or none that can be read.
   }
-}
-
-/** What is on a drive already that this import did not put there. */
-export async function othersOn(root: FileSystemDirectoryHandle): Promise<number> {
-  let others = 0;
+  let unlisted = 0;
   for await (const [name] of root as unknown as Entries) {
-    if (name !== '_gantry' && !SYSTEM_FOLDERS.includes(name) && !isOfSystem(name)) others += 1;
+    if (!listed.has(name) && !SYSTEM_FOLDERS.includes(name) && !isOfSystem(name)) unlisted += 1;
   }
-  return others;
+  return unlisted;
 }

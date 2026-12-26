@@ -12,6 +12,7 @@ import { CleanFilePage } from './pages/CleanFilePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { GatekeeperPage } from './pages/GatekeeperPage';
 import { HeuristicsPage } from './pages/HeuristicsPage';
+import { DriveWorkProvider } from './context/DriveWorkContext';
 import { DrivesPage } from './pages/DrivesPage';
 import { HuntPage } from './pages/HuntPage';
 import { ListsPage } from './pages/ListsPage';
@@ -177,12 +178,14 @@ export function App() {
         <AuthProvider>
           <BrowserRouter>
             <ErrorBoundary>
-              <Routes>
-                <Route path="/docs" element={docsElement} />
-                <Route path="/docs/:slug" element={docsElement} />
-                <Route path="/share/:token" element={<PublicSharePage />} />
-                <Route path="*" element={<AuthGate />} />
-              </Routes>
+              <DriveWorkProvider>
+                <Routes>
+                  <Route path="/docs" element={docsElement} />
+                  <Route path="/docs/:slug" element={docsElement} />
+                  <Route path="/share/:token" element={<PublicSharePage />} />
+                  <Route path="*" element={<AuthGate />} />
+                </Routes>
+              </DriveWorkProvider>
             </ErrorBoundary>
           </BrowserRouter>
         </AuthProvider>

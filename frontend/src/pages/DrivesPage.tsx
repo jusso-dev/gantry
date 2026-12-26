@@ -1,25 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { FormEvent, ReactNode, RefObject } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, ChevronRight, Loader2, Usb } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { DriveFile, DriveFileState, DriveImport, DriveImportAndFiles } from '../api/types';
 import { Field, FormError } from '../components/Field';
 import { useAuth } from '../context/AuthContext';
-import { useToast } from '../context/ToastContext';
-import {
-  canUseDrives,
-  checkFile,
-  copyFile,
-  each,
-  filesIn,
-  listedOn,
-  noteFiles,
-  othersOn,
-  pickFolder,
-  writeList,
-} from '../lib/drives';
-import type { FoundFile, LeftOutFile } from '../lib/drives';
+import { useDriveWork } from '../context/DriveWorkContext';
+import type { Copied, DriveWork, Source } from '../context/DriveWorkContext';
+import { canUseDrives, filesIn, pickFolder } from '../lib/drives';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp } from '../lib/format';
 import { TRANSFER_ROLES, hasRole } from '../lib/roles';
@@ -28,56 +17,29 @@ import { readTransferPolicy } from '../lib/transferPolicy';
 import type { TransferPolicy } from '../lib/transferPolicy';
 
 const PAGE_SIZE = 100;
-const NOTED_AT_ONCE = 500;
-const NOT_YET = 'Not checked yet';
 
 const count = (n: number) => n.toLocaleString();
 const files = (n: number) => `${count(n)} ${n === 1 ? 'file' : 'files'}`;
 const messageOf = (err: unknown, otherwise: string) => (err instanceof Error ? err.message : otherwise);
 
 const STATES: Record<DriveFileState, { label: string; className: string }> = {
+  not_checked: { label: 'Not checked', className: 'text-[var(--verdict-suspicious)]' },
   released: { label: 'Released', className: 'text-[var(--verdict-safe)]' },
   held: { label: 'Waits for a reviewer', className: 'text-[var(--verdict-suspicious)]' },
   rejected: { label: 'Rejected', className: 'text-[var(--verdict-critical)]' },
   left_out: { label: 'Left out', className: 'text-[var(--color-muted)]' },
   gone: { label: 'Deleted since', className: 'text-[var(--color-muted)]' },
 };
-const ORDER: DriveFileState[] = ['released', 'held', 'rejected', 'left_out', 'gone'];
-
-/** A drive that somebody chose, and what is on it. */
-interface Source {
-  folder: FileSystemDirectoryHandle;
-  files: FoundFile[];
-  leftOut: LeftOutFile[];
-}
-
-/** What is going on, with how far it is. */
-interface Work {
-  what: 'checking' | 'copying';
-  done: number;
-  all: number;
-}
-
-interface Copied {
-  drive: string;
-  folder: string | null;
-  files: number;
-  others: number;
-  failed: Array<{ path: string; why: string }>;
-}
+const ORDER = Object.keys(STATES) as DriveFileState[];
 
 export function DrivesPage() {
-  const toast = useToast();
+  const { work, current, copied, problem, open, check, goOn, copy, stop } = useDriveWork();
   const [search, setSearch] = useSearchParams();
   const id = search.get('id');
   const [imports, setImports] = useState<DriveImport[] | null>(null);
-  const [current, setCurrent] = useState<DriveImportAndFiles | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [work, setWork] = useState<Work | null>(null);
-  const [copied, setCopied] = useState<Copied | null>(null);
-  const source = useRef<Source | null>(null);
-  const isStopped = useRef(false);
   const title = useRef<HTMLHeadingElement>(null);
+  const isWorking = work !== null;
 
   const load = useCallback(async () => {
     try {
@@ -87,111 +49,31 @@ export function DrivesPage() {
       setError(messageOf(err, 'The imports could not be loaded'));
     }
   }, []);
-  const open = useCallback(async (which: string) => {
-    const found = await apiRequest<DriveImportAndFiles>(`/api/v4/drive/${encodeURIComponent(which)}`);
-    setCurrent(found);
-    return found;
-  }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
-  useEffect(() => {
-    if (!id) {
-      setCurrent(null);
-      setCopied(null);
-      return;
-    }
-    open(id).catch((err) => setError(messageOf(err, 'The import could not be loaded')));
+    if (id) void open(id);
   }, [id, open]);
+  // Somebody may have released files while this page was in the background.
   useEffect(() => {
-    if (!work) return;
-    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [work]);
+    if (isWorking) return;
+    void load();
+    const refresh = () => {
+      void load();
+      if (id) void open(id);
+    };
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [id, isWorking, load, open]);
 
-  /** Record what is on the drive, and then send one file after another. */
-  const check = async (started: DriveImport, from: Source) => {
-    source.current = from;
-    isStopped.current = false;
-    setCopied(null);
-    setWork({ what: 'checking', done: 0, all: from.files.length });
-    setCurrent({ ...started, files: [] });
-    setSearch({ id: started.id });
-    try {
-      const seen = [
-        ...from.leftOut,
-        ...from.files.map(({ path, size }) => ({ path, size, why: NOT_YET })),
-      ];
-      for (let at = 0; at < seen.length; at += NOTED_AT_ONCE) {
-        await noteFiles(started.id, seen.slice(at, at + NOTED_AT_ONCE));
-      }
-      await open(started.id);
-      await each(from.files, 3, () => isStopped.current, async (file) => {
-        const checked = await checkFile(started, file);
-        setCurrent((now) => now && withFile(now, checked));
-        setWork((now) => now && { ...now, done: now.done + 1 });
-      });
-    } catch (err) {
-      setError(messageOf(err, 'The drive could not be checked to the end'));
-    }
-    setWork(null);
-    await open(started.id).catch(() => undefined);
-    await load();
-    title.current?.focus();
-  };
+  // The buttons that were pressed are gone once the work is over.
+  const wasWorking = useRef(false);
+  useEffect(() => {
+    if (wasWorking.current && !isWorking) title.current?.focus();
+    wasWorking.current = isWorking;
+  }, [isWorking]);
 
-  const copy = async () => {
-    if (!current) return;
-    let to: FileSystemDirectoryHandle | null;
-    try {
-      to = await pickFolder('gantry-to', 'readwrite');
-    } catch (err) {
-      toast.error(messageOf(err, 'The drive could not be opened'));
-      return;
-    }
-    if (!to) return;
-    const from = source.current?.folder;
-    if (from && ((await from.isSameEntry(to)) || (await from.resolve(to)) || (await to.resolve(from)))) {
-      toast.error('That is the drive that the files came from. Choose the other one.');
-      return;
-    }
-    const drive = to;
-    const waiting = current.files.filter((file) => file.state === 'released');
-    const known = await listedOn(drive, current.id);
-    const wanted = waiting.filter((file) => !file.copied_at || !known.has(file.transfer_id ?? ''));
-    const failed: Copied['failed'] = [];
-    const listed = waiting
-      .filter((file) => file.copied_sha256 && known.has(file.transfer_id ?? ''))
-      .map((file) => ({ path: file.path, sha256: file.copied_sha256 ?? '' }));
-    isStopped.current = false;
-    setCopied(null);
-    setWork({ what: 'copying', done: 0, all: wanted.length });
-    let written = 0;
-    let folder: string | null = null;
-    const others = await othersOn(drive).catch(() => 0);
-    await each(wanted, 2, () => isStopped.current, async (file) => {
-      try {
-        listed.push({ path: file.path, sha256: await copyFile(drive, file) });
-        written += 1;
-      } catch (err) {
-        failed.push({ path: file.path, why: messageOf(err, 'It could not be written') });
-      }
-      setWork((now) => now && { ...now, done: now.done + 1 });
-    });
-    if (listed.length > 0) {
-      try {
-        folder = await writeList(drive, current.id, listed);
-      } catch (err) {
-        failed.push({ path: 'The signed list', why: messageOf(err, 'It could not be written') });
-      }
-    }
-    setWork(null);
-    setCopied({ drive: drive.name, folder, files: written, others: known.size > 0 ? 0 : others, failed });
-    await open(current.id).catch(() => undefined);
-    await load();
-  };
+  const shown = current?.id === id ? current : null;
+  const trouble = problem?.id === id ? problem.text : null;
 
   return (
     <div className="space-y-5">
@@ -202,50 +84,70 @@ export function DrivesPage() {
         </p>
       </div>
 
+      {!id && (
+        <CheckForm
+          onStart={(started, from) => {
+            setSearch({ id: started.id });
+            void check(started, from);
+          }}
+        />
+      )}
+      {id && trouble && (
+        <div
+          role="alert"
+          className="flex gap-2.5 p-3 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-xs text-[var(--verdict-critical)]"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden />
+          <span className="min-w-0 [overflow-wrap:anywhere]">{trouble}</span>
+        </div>
+      )}
+      {id && !shown && !trouble && (
+        <div role="status" className="g-surface p-6 flex justify-center text-[var(--color-muted)]">
+          <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} aria-hidden />
+          <span className="sr-only">Loading</span>
+        </div>
+      )}
+      {shown && (
+        <Import
+          drive={shown}
+          title={title}
+          work={work}
+          copied={copied?.id === id ? copied : null}
+          onStop={stop}
+          onGoOn={() => void goOn(shown)}
+          onCopy={(wanted) => void copy(shown, wanted)}
+          onLeave={() => setSearch({})}
+        />
+      )}
+
       {error && (
-        <div role="alert" className="g-surface p-4 flex items-center justify-between gap-3 text-xs text-[var(--verdict-critical)]">
+        <div
+          role="alert"
+          className="g-surface p-4 flex items-center justify-between gap-3 text-xs text-[var(--verdict-critical)]"
+        >
           <span className="min-w-0 [overflow-wrap:anywhere]">{error}</span>
           <button type="button" onClick={() => void load()} className="g-btn-secondary h-8">
             Try again
           </button>
         </div>
       )}
-
-      {!id && <CheckForm onStart={(started, from) => void check(started, from)} />}
-      {id && !current && !error && (
-        <div role="status" className="g-surface p-6 flex justify-center text-[var(--color-muted)]">
-          <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} aria-hidden />
-          <span className="sr-only">Loading</span>
-        </div>
-      )}
-      {id && current && (
-        <Import
-          drive={current}
-          title={title}
-          work={work}
-          copied={copied}
-          onStop={() => {
-            isStopped.current = true;
-          }}
-          onCopy={() => void copy()}
-          onLeave={() => setSearch({})}
-        />
-      )}
-
-      {!work && imports && imports.length > 0 && (
+      {imports && imports.length > 0 && (
         <Earlier imports={imports} current={id} onOpen={(which) => setSearch({ id: which })} />
       )}
     </div>
   );
 }
 
-/** The import with a file that is known better now. */
-function withFile(drive: DriveImportAndFiles, file: DriveFile): DriveImportAndFiles {
-  const before = drive.files.find((known) => known.path === file.path);
-  const counts = { ...drive.counts };
-  if (before) counts[before.state] -= 1;
-  counts[file.state] += 1;
-  return { ...drive, counts, files: drive.files.map((known) => (known.path === file.path ? file : known)) };
+function NoDrives() {
+  return (
+    <div className="space-y-1.5 text-xs text-[var(--color-ink-2)]">
+      <p className="font-medium text-[var(--color-ink)]">This browser cannot read drives</p>
+      <p>
+        Open this page in Chrome or Edge, with an address that starts with https. Firefox and Safari do not let a page
+        read a folder and write to another.
+      </p>
+    </div>
+  );
 }
 
 function CheckForm({ onStart }: { onStart: (started: DriveImport, from: Source) => void }) {
@@ -287,12 +189,8 @@ function CheckForm({ onStart }: { onStart: (started: DriveImport, from: Source) 
 
   if (!canUseDrives()) {
     return (
-      <section className="g-surface p-5 text-xs text-[var(--color-ink-2)] space-y-1.5">
-        <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">This browser cannot read drives</h2>
-        <p>
-          Open this page in Chrome or Edge, with an address that starts with https. Firefox and Safari do not let a
-          page read a folder and write to another.
-        </p>
+      <section className="g-surface p-5">
+        <NoDrives />
       </section>
     );
   }
@@ -323,12 +221,7 @@ function CheckForm({ onStart }: { onStart: (started: DriveImport, from: Source) 
     setBusy(true);
     setError(null);
     try {
-      const body = {
-        ...draft,
-        classification: draft.classification || choices.unrestricted,
-        target_classification: draft.target_classification || choices.unrestricted,
-      };
-      onStart(await apiRequest<DriveImport>('/api/v4/drive', { method: 'POST', body }), source);
+      onStart(await apiRequest<DriveImport>('/api/v4/drive', { method: 'POST', body: draft }), source);
     } catch (err) {
       setError(messageOf(err, 'The import could not be started'));
       setBusy(false);
@@ -341,7 +234,8 @@ function CheckForm({ onStart }: { onStart: (started: DriveImport, from: Source) 
     className: 'g-input',
   });
   const marking = (field: 'classification' | 'target_classification') => (
-    <select {...text(field)} value={draft[field] || choices.unrestricted}>
+    <select {...text(field)} required>
+      <option value="">Choose a marking</option>
       {choices.options.map((option) => (
         <option key={option}>{option}</option>
       ))}
@@ -406,7 +300,7 @@ function CheckForm({ onStart }: { onStart: (started: DriveImport, from: Source) 
             {reading !== null && `Reading the drive, ${files(reading)} so far…`}
             {source &&
               `${source.folder.name}: ${files(source.files.length)}, ${bytesToSize(size)}${
-                source.leftOut.length > 0 ? `. ${count(source.leftOut.length)} left out, and noted with the reason` : ''
+                source.passed.length > 0 ? `. ${count(source.passed.length)} more are only noted, with the reason` : ''
               }`}
           </p>
         </div>
@@ -427,23 +321,25 @@ function Import({
   work,
   copied,
   onStop,
+  onGoOn,
   onCopy,
   onLeave,
 }: {
   drive: DriveImportAndFiles;
-  title: React.RefObject<HTMLHeadingElement | null>;
-  work: Work | null;
+  title: RefObject<HTMLHeadingElement | null>;
+  work: DriveWork | null;
   copied: Copied | null;
   onStop: () => void;
-  onCopy: () => void;
+  onGoOn: () => void;
+  onCopy: (wanted: DriveFile[]) => void;
   onLeave: () => void;
 }) {
   const { user } = useAuth();
   const isOwn = drive.username.toLowerCase() === (user?.username ?? '').toLowerCase();
   const isReviewer = Boolean(user?.is_admin) || TRANSFER_ROLES.some(({ role }) => hasRole(user?.roles, role));
   const { counts } = drive;
-  const toCopy = drive.files.filter((file) => file.state === 'released' && !file.copied_at).length;
-  const unchecked = drive.files.filter((file) => file.why === NOT_YET).length;
+  const released = drive.files.filter((file) => file.state === 'released');
+  const toCopy = released.filter((file) => !file.copied_at);
 
   return (
     <section className="g-surface overflow-hidden" aria-labelledby="import-title">
@@ -457,7 +353,10 @@ function Import({
           >
             {drive.label}
           </h2>
-          <p className="text-[11px] text-[var(--color-muted)] [overflow-wrap:anywhere]" title={formatTimestamp(drive.started_at)}>
+          <p
+            className="text-[11px] text-[var(--color-muted)] [overflow-wrap:anywhere]"
+            title={formatTimestamp(drive.started_at)}
+          >
             {drive.source_domain} → {drive.target_domain} · {drive.classification} → {drive.target_classification} ·{' '}
             {drive.username}, {formatRelativeTime(drive.started_at)} · {drive.id}
           </p>
@@ -470,52 +369,52 @@ function Import({
         )}
       </div>
 
-      <div className="p-4 space-y-4 text-xs">
-        {work ? (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p role="status" className="text-[var(--color-ink)] tabular-nums">
-                {work.what === 'checking' ? 'Checked' : 'Copied and compared'} {count(work.done)} of {files(work.all)}.{' '}
-                <span className="text-[var(--color-muted)]">Keep this page open, and the drive in.</span>
-              </p>
-              <button type="button" onClick={onStop} className="g-btn-secondary h-8">
-                Stop
-              </button>
-            </div>
-            <div className="h-1.5 rounded-full bg-[var(--color-paper-3)] overflow-hidden" aria-hidden>
-              <div
-                className="h-full bg-[var(--color-ink)] transition-[width]"
-                style={{ width: `${work.all === 0 ? 100 : (100 * work.done) / work.all}%` }}
-              />
-            </div>
-          </div>
-        ) : (
+      <div className="p-4 space-y-4 text-xs text-[var(--color-ink-2)]">
+        {work && work.id === drive.id && <Progress work={work} onStop={onStop} />}
+        {work && work.id !== drive.id && <p>Another drive is worked on. Wait until that is done.</p>}
+        {!work && (
           <>
             {copied && <Outcome copied={copied} />}
-            {isOwn && toCopy > 0 && (
+            {counts.not_checked > 0 && (
               <div className="flex flex-wrap items-center gap-3">
-                <button type="button" onClick={onCopy} className="g-btn-primary">
-                  <Usb className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden />
-                  Copy {files(toCopy)} to another drive
-                </button>
-                <p className="text-[var(--color-muted)]">Put in the other drive, and choose it next.</p>
+                <p className="font-medium text-[var(--verdict-suspicious)]">
+                  {files(counts.not_checked)} {counts.not_checked === 1 ? 'was' : 'were'} not checked.
+                </p>
+                {isOwn && canUseDrives() && (
+                  <button type="button" onClick={onGoOn} className="g-btn-secondary h-8">
+                    Go on with this drive
+                  </button>
+                )}
+              </div>
+            )}
+            {isOwn && released.length > 0 && !canUseDrives() && <NoDrives />}
+            {isOwn && released.length > 0 && canUseDrives() && (
+              <div className="flex flex-wrap items-center gap-3">
+                {toCopy.length > 0 && (
+                  <button type="button" onClick={() => onCopy(toCopy)} className="g-btn-primary">
+                    <Usb className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden />
+                    Copy {files(toCopy.length)} to another drive
+                  </button>
+                )}
+                {toCopy.length < released.length && (
+                  <button type="button" onClick={() => onCopy(released)} className="g-btn-secondary">
+                    Copy {released.length === 1 ? 'it' : `all ${files(released.length)}`} to a new drive
+                  </button>
+                )}
+                {toCopy.length > 0 && (
+                  <p className="text-[var(--color-muted)]">Put in an empty drive first, and choose it next.</p>
+                )}
               </div>
             )}
             {counts.held > 0 && (
-              <p className="text-[var(--color-ink-2)]">
+              <p>
                 {files(counts.held)} {counts.held === 1 ? 'waits' : 'wait'} for a reviewer. Come back to this import to
                 copy {counts.held === 1 ? 'it' : 'them'} after the release.{' '}
                 {isReviewer && (
-                  <Link to="/transfers" className="font-medium text-[var(--color-accent)] hover:underline">
+                  <Link to="/transfers" className="font-medium text-[var(--color-accent)] underline">
                     Open the quarantine
                   </Link>
                 )}
-              </p>
-            )}
-            {unchecked > 0 && (
-              <p className="text-[var(--verdict-suspicious)]">
-                {files(unchecked)} {unchecked === 1 ? 'was' : 'were'} not checked, because somebody stopped or left this
-                page. Check the drive again for {unchecked === 1 ? 'it' : 'them'}.
               </p>
             )}
           </>
@@ -526,9 +425,41 @@ function Import({
   );
 }
 
+function Progress({ work, onStop }: { work: DriveWork; onStop: () => void }) {
+  const percent = work.all === 0 ? 100 : Math.floor((100 * work.done) / work.all);
+  const verb = work.what === 'checking' ? 'Checked' : 'Copied and compared';
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-[var(--color-ink)] tabular-nums">
+          {verb} {count(work.done)} of {files(work.all)}.{' '}
+          <span className="text-[var(--color-muted)]">Leave the drive in, and Gantry open.</span>
+        </p>
+        <button type="button" onClick={onStop} disabled={work.isStopping} className="g-btn-secondary h-8">
+          {work.isStopping ? 'Stopping…' : 'Stop'}
+        </button>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={work.label}
+        aria-valuenow={percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        className="h-1.5 rounded-full bg-[var(--color-paper-3)] overflow-hidden"
+      >
+        <div className="h-full bg-[var(--color-ink)] transition-[width]" style={{ width: `${percent}%` }} />
+      </div>
+      <span role="status" className="sr-only">
+        {verb} {Math.floor(percent / 10) * 10} percent
+      </span>
+    </div>
+  );
+}
+
 function Outcome({ copied }: { copied: Copied }) {
-  const isFine = copied.failed.length === 0 && copied.folder;
+  const isFine = copied.failed.length === 0 && !copied.isStopped && copied.folder !== null && copied.unlisted === 0;
   const Icon = isFine ? CheckCircle2 : AlertTriangle;
+  const isAll = copied.files === copied.wanted;
   return (
     <div
       role="alert"
@@ -541,8 +472,9 @@ function Outcome({ copied }: { copied: Copied }) {
       <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden />
       <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
         <p className="font-medium">
-          {files(copied.files)} copied to {copied.drive}, and compared after writing.
-          {isFine && ' You can take out both drives.'}
+          {copied.isStopped && 'Stopped. '}
+          {isAll ? files(copied.files) : `${count(copied.files)} of ${files(copied.wanted)}`} copied to {copied.drive}{' '}
+          and compared.
         </p>
         {copied.failed.length > 0 && (
           <ul className="space-y-1">
@@ -554,18 +486,19 @@ function Outcome({ copied }: { copied: Copied }) {
             {copied.failed.length > 20 && <li>… and {files(copied.failed.length - 20)} more</li>}
           </ul>
         )}
+        {copied.unlisted > 0 && (
+          <p>
+            Gantry did not check what was on the drive before. A check of the drive will report{' '}
+            {copied.unlisted === 1 ? 'it' : 'those files'}.
+          </p>
+        )}
         {copied.folder && (
           <p className="text-[var(--color-ink-2)]">
             The signed list is in <span className="font-mono">{copied.folder}</span>. Another computer can{' '}
-            <Link to="/docs/drives" className="font-medium text-[var(--color-accent)] hover:underline">
+            <Link to="/docs/drives" className="font-medium text-[var(--color-accent)] underline">
               check the drive with it
             </Link>
-            .
-          </p>
-        )}
-        {copied.others > 0 && (
-          <p className="text-[var(--color-ink-2)]">
-            Other files were on the drive before. A check will report them, because they are on no list.
+            . Eject the drive before you take it out.
           </p>
         )}
       </div>
@@ -615,11 +548,18 @@ function Files({ drive }: { drive: DriveImportAndFiles }) {
             </span>
             <span className={`sm:w-56 sm:text-right ${STATES[file.state].className}`}>
               {file.transfer_id ? (
-                <Link to={`/transfers?id=${encodeURIComponent(file.transfer_id)}`} className="hover:underline">
+                <Link
+                  to={`/transfers?id=${encodeURIComponent(file.transfer_id)}`}
+                  aria-label={`${STATES[file.state].label}: ${file.path}`}
+                  className="hover:underline"
+                >
                   {STATES[file.state].label}
                 </Link>
               ) : (
-                file.why || STATES[file.state].label
+                <>
+                  {file.state === 'not_checked' && `${STATES.not_checked.label}. `}
+                  {file.why}
+                </>
               )}
               {file.copied_at && <span className="text-[var(--color-muted)]">, copied</span>}
             </span>
@@ -653,6 +593,7 @@ function Earlier({
   const inShort = ({ counts }: DriveImport) =>
     [
       files(counts.files),
+      counts.not_checked > 0 && `${count(counts.not_checked)} not checked`,
       counts.held > 0 && `${count(counts.held)} waiting`,
       counts.copied > 0 ? `${count(counts.copied)} copied` : counts.released > 0 && 'none copied',
     ]
@@ -662,7 +603,7 @@ function Earlier({
     <section className="g-surface overflow-hidden" aria-labelledby="earlier">
       <div className="g-panel-header">
         <h2 id="earlier" className="text-[13px] font-semibold text-[var(--color-ink)]">
-          Drives that were checked
+          Earlier imports
         </h2>
       </div>
       <ul className="divide-y divide-[var(--color-rule)]">

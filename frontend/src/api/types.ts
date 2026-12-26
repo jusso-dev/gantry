@@ -1237,14 +1237,14 @@ export interface AuditLogEntry {
 }
 
 /** What became of a file from a drive. */
-export type DriveFileState = 'released' | 'held' | 'rejected' | 'left_out' | 'gone';
+export type DriveFileState = 'released' | 'held' | 'rejected' | 'left_out' | 'not_checked' | 'gone';
 
 export interface DriveFile {
   /** Where it was on the drive. */
   path: string;
   size: number;
   transfer_id: string | null;
-  /** Why it was not sent, if it was not. */
+  /** Without a transfer: why it was left out, or could not be checked. */
   why: string;
   /** Where its cleaned copy belongs on the other drive. */
   copy_to: string | null;
