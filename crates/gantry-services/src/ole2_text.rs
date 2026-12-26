@@ -8,8 +8,10 @@ use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::ops::Range;
 
+use crate::cdr::decode_compressed_rtf;
 use crate::drawings::read_drawing;
 use crate::embedded::{ole10_native_file, powerpoint_objects, EmbeddedFile};
+use crate::hidden_text::rtf_pieces;
 use crate::office_pictures::{stored_pictures, workbook_pictures};
 use crate::picture_text;
 use crate::xls::workbook_text;
@@ -20,8 +22,7 @@ const MIN_RUN: usize = 4;
 /// The same for text with letters beyond Latin ones. Chinese and Japanese words are often this short.
 const MIN_WIDE_RUN: usize = 2;
 const MAX_STREAMS: usize = 4096;
-/// Outlook's plain-text body, in both encodings, and its compressed RTF body.
-const PLAIN_BODY: &str = "__substg1.0_1000";
+/// The text of an Outlook message as compressed RTF.
 const COMPRESSED_BODY: &str = "__substg1.0_1009";
 /// A file attached to an Outlook message.
 const ATTACHMENT: &str = "__substg1.0_3701";
@@ -118,6 +119,17 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
                 Err(reason) => unread = Some(reason),
             }
         }
+        if name.starts_with(COMPRESSED_BODY) {
+            let rtf = decode_compressed_rtf(&content, max_bytes);
+            let rtf = rtf.ok_or("the text of a message is damaged")?;
+            // Its letters, with and without what is between them.
+            let source = encoding_rs::WINDOWS_1252.decode(&rtf).0;
+            for piece in rtf_pieces(&source) {
+                text.push_str(&piece.text);
+            }
+            text.push_str("\n\n");
+            text.push_str(&source);
+        }
         streams.push(Ole2Stream {
             text,
             unread,
@@ -134,17 +146,6 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
                 embedded: Some(file.name),
             });
         }
-    }
-    // A message can hold other messages, each in a folder of its own.
-    let bodies = |name: &'static str| {
-        streams.iter().filter_map(move |s| {
-            let (folder, stream) = s.path.rsplit_once(['/', '\\']).unwrap_or(("", &s.path));
-            stream.starts_with(name).then_some(folder)
-        })
-    };
-    let readable: Vec<&str> = bodies(PLAIN_BODY).collect();
-    if bodies(COMPRESSED_BODY).any(|folder| !readable.contains(&folder)) {
-        return Err("the message text is only stored in a compressed form".to_string());
     }
     Ok(streams)
 }
@@ -319,7 +320,7 @@ mod tests {
         let compressed = file(&[("/__substg1.0_10090102", b"LZFu")]);
         assert!(read_ole2(&compressed, 1 << 20).unwrap().is_err());
 
-        // The text of the outer message says nothing about the one inside it.
+        // Neither can the text of a message inside it.
         let mut nested = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
         nested.create_storage("/inner").unwrap();
         for name in ["/__substg1.0_1000001F", "/inner/__substg1.0_10090102"] {

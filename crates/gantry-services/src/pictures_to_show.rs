@@ -21,6 +21,7 @@ use crate::data_uri::data_uris;
 use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
 use crate::ole2_text::read_ole2;
+use crate::outlook::{self, Content, Message};
 use crate::pdf_strips::strips;
 use crate::pdf_text::pdf_shown_text;
 use crate::picture_text::{
@@ -150,6 +151,8 @@ impl PicturesToShow {
             self.look_in_pdf(file, place);
         } else if file.starts_with(b"PK\x03\x04") {
             self.look_in_document(file, &within, place);
+        } else if let Some(message) = self.message(file) {
+            self.look_in_message(&message, place, nested);
         } else if let Some(Ok(streams)) = read_ole2(file, MOST_UNPACKED) {
             for stream in streams {
                 self.add_file(&stream.bytes, &within(&stream.path));
@@ -166,6 +169,24 @@ impl PicturesToShow {
             let text = String::from_utf8_lossy(file);
             for inner in data_uris(&text, MOST_UNPACKED).unwrap_or_default() {
                 self.add_file(&inner, place);
+            }
+        }
+    }
+
+    fn message(&self, file: &[u8]) -> Option<Message> {
+        let is_message = outlook::is_message(file);
+        is_message.then(|| outlook::read(file, MOST_UNPACKED).ok())?
+    }
+
+    fn look_in_message(&mut self, message: &Message, place: &str, nested: usize) {
+        for attachment in &message.attachments {
+            let place = format!("{place}, {}", attachment.name);
+            match &attachment.content {
+                Content::File(file) => self.look_in(file, &place, nested + 1),
+                Content::Message(message) if nested < MOST_NESTED => {
+                    self.look_in_message(message, &place, nested + 1);
+                }
+                _ => {}
             }
         }
     }

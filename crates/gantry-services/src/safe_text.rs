@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use crate::cdr::{decode_encoded_words, extract_mime_parts, MimePart, MimePartKind};
 use crate::hidden_text::{as_text, rtf_pieces, zip_styles, MAX_UNPACKED};
+use crate::outlook::{self, Content, Message};
 use crate::page_text::{page_text, Fate};
 use crate::pdf_text::{pdf_seen_text, pdf_shown_text};
 use crate::picture_text::{is_picture, read_pdf_pictures, read_picture, PictureText};
@@ -132,15 +133,17 @@ impl SafeText {
                 let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
                 file.windows(name.len()).any(|part| part == name)
             };
+            if outlook::is_message(file) {
+                let message = outlook::read(file, MAX_UNPACKED)?;
+                return self.read_outlook(&message, nesting);
+            }
             return Err(match () {
                 () if has("EncryptedPackage") => "The file has a password".to_string(),
-                () if has("__properties_version1.0") => {
-                    "Gantry cannot read text in mails that Outlook saved. Save the mail as an .eml file"
+                () => {
+                    "Files of old Office versions do not say well enough what they hide. Save the \
+                       document as a .docx, .xlsx, or .pptx file"
                         .to_string()
                 }
-                () => "Files of old Office versions do not say well enough what they hide. Save the \
-                       document as a .docx, .xlsx, or .pptx file"
-                    .to_string(),
             });
         }
         if is_picture(file, name) {
@@ -296,20 +299,63 @@ impl SafeText {
                 MimePartKind::Enclosed => {}
                 MimePartKind::Attachment | MimePartKind::Message => {
                     let mut inner = Self::default();
-                    if let Err(why) = inner.read(&part.bytes, &part.name, nesting + 1) {
-                        self.not_read.push(format!("{}: {why}", part.name));
-                        continue;
-                    }
-                    self.part(&format!("Attachment {}:", part.name), &inner.text);
-                    for left in inner.left_out {
-                        let what = format!("{} of {}", left.what, part.name);
-                        self.left_out.push(LeftOut { what, ..left });
-                    }
-                    let not_read = inner.not_read.into_iter();
-                    self.not_read
-                        .extend(not_read.map(|why| format!("{}: {why}", part.name)));
+                    let read = inner.read(&part.bytes, &part.name, nesting + 1);
+                    self.attachment(&part.name, inner, read);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Add what was read in a file that comes with a mail.
+    fn attachment(&mut self, name: &str, inner: Self, read: Result<(), String>) {
+        if let Err(why) = read {
+            self.not_read.push(format!("{name}: {why}"));
+            return;
+        }
+        self.part(&format!("Attachment {name}:"), &inner.text);
+        for left in inner.left_out {
+            let what = format!("{} of {name}", left.what);
+            self.left_out.push(LeftOut { what, ..left });
+        }
+        let not_read = inner.not_read.into_iter();
+        self.not_read
+            .extend(not_read.map(|why| format!("{name}: {why}")));
+    }
+
+    fn read_outlook(&mut self, message: &Message, nesting: usize) -> Result<(), String> {
+        if nesting >= DEEPEST {
+            return Err("It is a mail in a mail in a mail".to_string());
+        }
+        self.part("", &message.shown_headers());
+        self.leave_out(
+            "headers that a mail program does not show",
+            &message.headers,
+        );
+        let mut others = vec![&message.plain];
+        if let Some(page) = &message.page {
+            self.read_page(page);
+        } else if let Some(rtf) = &message.rtf {
+            self.read_rtf(rtf);
+        } else if let Some(plain) = others.pop().and_then(Option::as_ref) {
+            self.part("", plain);
+        }
+        for text in others.into_iter().flatten() {
+            self.leave_out("the plain text that comes with the page", text);
+        }
+        for attachment in &message.attachments {
+            let mut inner = Self::default();
+            let read = match &attachment.content {
+                Content::File(file) => inner.read(file, &attachment.name, nesting + 1),
+                Content::Message(message) => inner.read_outlook(message, nesting + 1),
+                Content::Other => Err("It is an object of another program, or a link".to_string()),
+            };
+            // Pictures in the text are not listed either.
+            if attachment.is_hidden && !inner.text.is_empty() {
+                self.leave_out("attachments that a mail program does not show", &inner.text);
+                continue;
+            }
+            self.attachment(&attachment.name, inner, read);
         }
         Ok(())
     }

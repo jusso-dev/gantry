@@ -587,6 +587,119 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
     }
 }
 
+/// The web page that Outlook wrapped in RTF (MS-OXRTFEX), or `None` if there is none. Tags are in groups
+/// of their own, and what is only for programs that show the RTF is marked.
+pub(crate) fn page_in_rtf(source: &str) -> Option<String> {
+    #[derive(Clone, Copy, Default)]
+    struct Group {
+        is_tag: bool,
+        is_for_rtf: bool,
+        is_data: bool,
+        is_optional: bool,
+        repeats: usize,
+        font: i32,
+    }
+    // It is among the first words.
+    let head = source
+        .char_indices()
+        .nth(1_000)
+        .map_or(source, |(end, _)| &source[..end]);
+    if !head.contains("\\fromhtml") {
+        return None;
+    }
+    let mut letters = RtfLetters::of(source);
+    let mut out = String::new();
+    let mut group = Group {
+        repeats: 1,
+        ..Group::default()
+    };
+    let (mut outer, mut to_skip, mut i) = (Vec::new(), 0, 0);
+    while let Some(c) = source[i..].chars().next() {
+        i += c.len_utf8();
+        let mut text = None;
+        match c {
+            '{' => {
+                outer.push(group);
+                to_skip = 0;
+                continue;
+            }
+            '}' => {
+                group = outer.pop().unwrap_or(group);
+                to_skip = 0;
+                continue;
+            }
+            '\r' | '\n' => continue,
+            '\\' => {
+                let symbol = source[i..].chars().next()?;
+                if !symbol.is_ascii_alphabetic() {
+                    i += symbol.len_utf8();
+                    match symbol {
+                        '\'' => {
+                            let code = source.get(i..i + 2);
+                            let code = code.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                            if let Some(code) = code {
+                                i += 2;
+                                text = letters.read(code, group.font);
+                            }
+                        }
+                        '*' => group.is_optional = true,
+                        '~' => text = Some('\u{A0}'),
+                        '\\' | '{' | '}' => text = Some(symbol),
+                        _ => {}
+                    }
+                } else {
+                    let (word, number, end) = rtf_control_word(source, i);
+                    i = end;
+                    let is_optional = std::mem::take(&mut group.is_optional);
+                    match word {
+                        "htmltag" => group.is_tag = true,
+                        "htmlrtf" => group.is_for_rtf = number != Some(0),
+                        _ if is_optional => group.is_data = true,
+                        "par" | "line" => text = Some('\n'),
+                        "tab" => text = Some('\t'),
+                        "emdash" => text = Some('\u{2014}'),
+                        "endash" => text = Some('\u{2013}'),
+                        "lquote" => text = Some('\u{2018}'),
+                        "rquote" => text = Some('\u{2019}'),
+                        "ldblquote" => text = Some('\u{201C}'),
+                        "rdblquote" => text = Some('\u{201D}'),
+                        "bullet" => text = Some('\u{2022}'),
+                        "f" => group.font = number.unwrap_or(0),
+                        "uc" => group.repeats = number.unwrap_or(1).clamp(0, 16) as usize,
+                        "u" => {
+                            let code = number.unwrap_or(0).rem_euclid(0x10000) as u32;
+                            text = Some(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            to_skip = group.repeats + 1;
+                        }
+                        "bin" => {
+                            i = (i + number.unwrap_or(0).max(0) as usize).min(source.len());
+                            while !source.is_char_boundary(i) {
+                                i += 1;
+                            }
+                        }
+                        _ => group.is_data |= RTF_DATA.binary_search(&word).is_ok(),
+                    }
+                }
+            }
+            other => text = Some(other),
+        }
+        let Some(text) = text else {
+            continue;
+        };
+        // What follows a letter of Unicode repeats it for old programs.
+        if to_skip > 0 {
+            to_skip -= 1;
+            if to_skip != group.repeats {
+                continue;
+            }
+        }
+        if group.is_tag || !(group.is_for_rtf || group.is_data) {
+            out.push(text);
+        }
+    }
+    Some(out)
+}
+
 /// Groups that nobody sees on the page.
 const RTF_ASIDE: [&str; 14] = [
     "info",

@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::ai_instructions::{self, Instruction};
 use crate::cdr::extract_mime_parts;
 use crate::ole2_text::read_ole2;
+use crate::outlook::{self, Content, Message};
 use crate::page_text::{page_text, Fate};
 use crate::pdf_extras::pdf_notes;
 use crate::pdf_text::{pdf_seen_text, pdf_shown_text};
@@ -342,6 +343,11 @@ impl Search {
             for stream in streams {
                 self.add(&within(&stream.path), "", false, stream.text);
             }
+            if outlook::is_message(bytes) {
+                if let Ok(message) = outlook::read(bytes, MAX_UNPACKED) {
+                    self.look_in_message(&message, place, nesting);
+                }
+            }
         } else if file_type.starts_with("document/email") {
             for part in extract_mime_parts(bytes).unwrap_or_default() {
                 let name = if part.name.is_empty() {
@@ -378,6 +384,36 @@ impl Search {
             }
             let shown = displayed_text(&text).unwrap_or_default();
             self.add(place, "", false, shown + "\n\n" + &text);
+        }
+    }
+
+    /// A mail that Outlook saved.
+    fn look_in_message(&mut self, message: &Message, place: &str, nesting: usize) {
+        if nesting > MAX_NESTING {
+            return;
+        }
+        let within = |inner: &str| match place {
+            "" => inner.to_string(),
+            place => format!("{place}, {inner}"),
+        };
+        for (text, kind) in [
+            (&message.page, "code/html"),
+            (&message.rtf, "document/office/rtf"),
+        ] {
+            if let Some(text) = text {
+                self.look_in(text.as_bytes(), kind, &within("the message"), nesting + 1);
+            }
+        }
+        for attachment in &message.attachments {
+            let place = within(&attachment.name);
+            match &attachment.content {
+                Content::File(file) => {
+                    let kind = identify_bytes_with_name(file, Some(&attachment.name)).file_type;
+                    self.look_in(file, &kind, &place, nesting + 1);
+                }
+                Content::Message(message) => self.look_in_message(message, &place, nesting + 1),
+                Content::Other => {}
+            }
         }
     }
 

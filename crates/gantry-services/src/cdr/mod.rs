@@ -29,6 +29,7 @@ pub use email::{
     LeafReplacement, MimeLeaf, MimePart, MimePartKind,
 };
 pub(crate) use html_svg::{parse_start_tag, ParsedStartTag};
+pub(crate) use ole2::decode_compressed_rtf;
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;

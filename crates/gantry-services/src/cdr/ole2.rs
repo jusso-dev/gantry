@@ -169,7 +169,7 @@ const LZFU_COMPRESSED: u32 = 0x7546_5A4C;
 const LZFU_UNCOMPRESSED: u32 = 0x414C_454D;
 
 /// Decode an Outlook `PidTagRtfCompressed` stream (MS-OXRTFCP).
-fn decode_compressed_rtf(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+pub(crate) fn decode_compressed_rtf(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let word = |at: usize| {
         data.get(at..at + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
