@@ -152,7 +152,10 @@ pub async fn look_inside(
     let dlp = dlp_policy(state.db(), DLP_POLICY)?;
     let engine = state.engine.clone();
     let (name, declared, target) = (
-        item.filename.clone(),
+        match is_cleaned {
+            true => item.released_filename().to_string(),
+            false => item.filename.clone(),
+        },
         item.classification.clone(),
         item.target_classification.clone(),
     );

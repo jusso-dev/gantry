@@ -59,6 +59,7 @@ use crate::response::{ok, save_as, ApiJson};
 use crate::routes::auth::MaybeClientIp;
 use crate::routes::system::{csv_escape_field, AuditReader};
 use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
+use crate::smtp_gateway::with_extension_of;
 use crate::state::{AppState, SecondFactorFor};
 
 const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
@@ -380,12 +381,19 @@ fn gatekeeper_summary_json(
     was_decrypted: bool,
 ) -> Value {
     let mut summary = scan.attach_to(&gk_eval.decision);
-    if was_decrypted && gk_eval.output_bytes.is_none() {
+    if was_decrypted && gk_eval.cleaned_bytes().is_none() {
         if let Some(obj) = summary.as_object_mut() {
             obj.insert(RAW_PLAINTEXT_MARKER.to_string(), Value::Bool(true));
         }
     }
     summary
+}
+
+/// The name of a file that cleaning made another kind of file, or `None` if it keeps its own.
+fn name_after_cleaning(name: &str, gk_eval: &GatekeeperEvalOutput) -> Option<String> {
+    gk_eval.cleaned_bytes()?;
+    let report = gk_eval.cdr_report.as_ref()?;
+    with_extension_of(name, &report.sanitized_filename)
 }
 
 /// Hash of the sanitised artifact, or `None` when only original bytes exist.
@@ -591,7 +599,7 @@ async fn inspect_rebuilt(
     target_classification: &str,
     dir_policy: &DirectionalPolicy,
 ) -> ApiResult<ContentInspectionReport> {
-    let Some(rebuilt) = evaluated.output_bytes.clone() else {
+    let Some(rebuilt) = evaluated.cleaned_bytes().map(<[u8]>::to_vec) else {
         return Ok(report);
     };
     if rebuilt == original {
@@ -1681,7 +1689,7 @@ pub async fn submit_transfer(
         dlp_blocked,
     );
 
-    let clean_sha256 = if let Some(ref clean_bytes) = gk_eval.output_bytes {
+    let clean_sha256 = if let Some(clean_bytes) = gk_eval.cleaned_bytes() {
         let sha = sha256_hex(clean_bytes);
         state.filestore().put(&sha, clean_bytes).await?;
         Some(sha)
@@ -1691,7 +1699,7 @@ pub async fn submit_transfer(
     } else {
         None
     };
-    let copy = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+    let copy = gk_eval.cleaned_bytes().unwrap_or(&effective_bytes);
     note_copy(
         state.db(),
         clean_sha256.as_deref(),
@@ -1745,6 +1753,7 @@ pub async fn submit_transfer(
 
     let item = TransferQuarantineItem {
         id: format!("tx-{}", &Uuid::new_v4().simple().to_string()[..16]),
+        clean_filename: name_after_cleaning(&final_filename, &gk_eval),
         filename: final_filename,
         sha256: orig_sha,
         clean_sha256,
@@ -2508,14 +2517,14 @@ pub async fn download_quarantine(
         "transfer.download",
         &item.id,
         json!({
-            "filename": item.filename,
+            "filename": item.released_filename(),
             "blob_sha256": blob_sha,
             "size": bytes.len(),
             "classification": item.target_classification,
         }),
     )?;
 
-    Ok(build_download_response(bytes, &item.filename))
+    Ok(build_download_response(bytes, item.released_filename()))
 }
 
 /// Decide which stored blob may leave for an approved transfer, re-checking expiry and the live
@@ -3228,7 +3237,7 @@ async fn receive_share_upload(
         dlp_blocked,
     );
 
-    let clean_sha256 = if let Some(ref clean_bytes) = gk_eval.output_bytes {
+    let clean_sha256 = if let Some(clean_bytes) = gk_eval.cleaned_bytes() {
         let sha = sha256_hex(clean_bytes);
         state.filestore().put(&sha, clean_bytes).await?;
         Some(sha)
@@ -3237,7 +3246,7 @@ async fn receive_share_upload(
     } else {
         None
     };
-    let copy = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+    let copy = gk_eval.cleaned_bytes().unwrap_or(&effective_bytes);
     note_copy(
         state.db(),
         clean_sha256.as_deref(),
@@ -3276,6 +3285,7 @@ async fn receive_share_upload(
         let q_item = TransferQuarantineItem {
             id: format!("tx-{}", &Uuid::new_v4().simple().to_string()[..16]),
             filename: final_filename.clone(),
+            clean_filename: name_after_cleaning(&final_filename, &gk_eval),
             sha256: orig_sha.clone(),
             clean_sha256: clean_sha256.clone(),
             size: bytes.len() as u64,
@@ -3733,7 +3743,7 @@ async fn deliver_approved_connector_item(state: &AppState, item: &TransferQuaran
         let out_name = format!(
             "{}_{}",
             &item.sha256[..8],
-            safe_name(&item.filename, "download.bin")
+            safe_name(item.released_filename(), "download.bin")
         );
         deliver_connector_release(state, &conn, &output_dir, &out_name, &bytes).await
     }
@@ -4269,7 +4279,7 @@ async fn sweep_connector_locked(
             dlp_blocked,
         );
 
-        let clean_sha256 = if let Some(ref clean_bytes) = gk_eval.output_bytes {
+        let clean_sha256 = if let Some(clean_bytes) = gk_eval.cleaned_bytes() {
             let sha = sha256_hex(clean_bytes);
             state.filestore().put(&sha, clean_bytes).await?;
             Some(sha)
@@ -4278,7 +4288,7 @@ async fn sweep_connector_locked(
         } else {
             None
         };
-        let copy = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+        let copy = gk_eval.cleaned_bytes().unwrap_or(&effective_bytes);
         note_copy(
             state.db(),
             clean_sha256.as_deref(),
@@ -4324,7 +4334,10 @@ async fn sweep_connector_locked(
                 continue;
             }
             let out_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
-            let out_name = format!("{}_{safe_name}", &orig_sha[..8]);
+            let out_name = match name_after_cleaning(&safe_name, &gk_eval) {
+                Some(name) => format!("{}_{name}", &orig_sha[..8]),
+                None => format!("{}_{safe_name}", &orig_sha[..8]),
+            };
             let remote_push_status =
                 match deliver_connector_release(state, conn, &output_dir, &out_name, out_bytes)
                     .await
@@ -4347,6 +4360,7 @@ async fn sweep_connector_locked(
             let rel_item = TransferQuarantineItem {
                 id: format!("tx-{}", &Uuid::new_v4().simple().to_string()[..16]),
                 filename: orig_name.clone(),
+                clean_filename: name_after_cleaning(&orig_name, &gk_eval),
                 sha256: orig_sha.clone(),
                 clean_sha256: clean_sha256.clone(),
                 size: bytes.len() as u64,
@@ -4451,6 +4465,7 @@ async fn sweep_connector_locked(
             let q_item = TransferQuarantineItem {
                 id: q_id.clone(),
                 filename: orig_name.clone(),
+                clean_filename: name_after_cleaning(&orig_name, &gk_eval),
                 sha256: orig_sha.clone(),
                 clean_sha256,
                 size: bytes.len() as u64,
@@ -5925,7 +5940,7 @@ pub async fn get_transfer_receipt(
         transfer_id: item.id.clone(),
         sequence_number: None,
         channel_id: None,
-        filename: item.filename.clone(),
+        filename: item.released_filename().to_string(),
         input_sha256: item.sha256.clone(),
         output_sha256: output_sha,
         output_size_bytes: file_bytes.len() as u64,
@@ -5972,7 +5987,7 @@ pub async fn get_transfer_receipt(
     if query.bundle.unwrap_or(false) {
         let receipt_json = serde_json::to_vec_pretty(&receipt)
             .map_err(|e| ApiError::Internal(format!("Receipt JSON serialization error: {e}")))?;
-        let safe_name = sanitize_metadata_filename(&item.filename, "released.bin");
+        let safe_name = sanitize_metadata_filename(item.released_filename(), "released.bin");
         let detached_sig = receipt.manifest.detached_file_signature_b64.clone();
         let zip_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
             use std::io::Write;
@@ -6484,7 +6499,7 @@ pub async fn package_diode_transfer(
         transfer_id: item.id.clone(),
         sequence_number: Some(seq),
         channel_id: None,
-        filename: item.filename.clone(),
+        filename: item.released_filename().to_string(),
         input_sha256: item.sha256.clone(),
         output_sha256: output_sha,
         output_size_bytes: file_bytes.len() as u64,
@@ -6754,13 +6769,13 @@ pub async fn ingest_diode_bundle(
         && content_report.hold_reasons.is_empty()
         && !content_report.block_recommended;
 
-    let clean_sha = match gk_eval.output_bytes.as_deref() {
+    let clean_sha = match gk_eval.cleaned_bytes() {
         Some(out) => Some(sha256_hex(out)),
         None if was_decrypted => Some(sha256_hex(&effective_bytes)),
         None => None,
     };
     if let Some(ref sha) = clean_sha {
-        let out = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+        let out = gk_eval.cleaned_bytes().unwrap_or(&effective_bytes);
         state.filestore().put(sha, out).await?;
         let name = &verified.payload_filename;
         note_copy(state.db(), Some(sha), &received_sha, name, out).await;
@@ -6788,6 +6803,7 @@ pub async fn ingest_diode_bundle(
     let item = TransferQuarantineItem {
         id: format!("tx-{}", &Uuid::new_v4().simple().to_string()[..16]),
         filename: verified.payload_filename.clone(),
+        clean_filename: name_after_cleaning(&verified.payload_filename, &gk_eval),
         sha256: received_sha.clone(),
         clean_sha256: clean_sha.clone(),
         size: verified.payload_bytes.len() as u64,

@@ -24,9 +24,19 @@ const SBOM_MAX_TOTAL_EXTRACTED_BYTES: usize = 16 * 1024 * 1024;
 pub struct GatekeeperEvalOutput {
     pub decision: GatekeeperDecision,
     pub output_bytes: Option<Vec<u8>>,
+    /// The cleaned file, if the profile holds it for its threat score alone. It does not go out, but a
+    /// reviewer can release it, instead of the file that was sent.
+    pub held_bytes: Option<Vec<u8>>,
     pub dlp_report: Option<DlpReport>,
     pub cdr_report: Option<CdrAnalysisReport>,
     pub sbom_report: Option<SbomVulnReport>,
+}
+
+impl GatekeeperEvalOutput {
+    /// The cleaned file, whether it goes out now or waits for a reviewer.
+    pub fn cleaned_bytes(&self) -> Option<&[u8]> {
+        self.output_bytes.as_deref().or(self.held_bytes.as_deref())
+    }
 }
 
 /// Evaluate a file buffer through all 5 MetaDefender-Core-equivalent pure-Rust stages:
@@ -387,6 +397,7 @@ fn finalize_stages_4_and_5(
     // Stage 4: Deep CDR + Optional Provenance Watermark
     // ------------------------------------------------------------------------
     let mut cdr_report: Option<CdrAnalysisReport> = None;
+    let mut held_bytes: Option<Vec<u8>> = None;
     match cdr_result {
         Some(Ok((mut rep, mut maybe_clean))) => {
             // Enforce encrypted archive / password-protected document policy
@@ -458,8 +469,9 @@ fn finalize_stages_4_and_5(
                             profile,
                             classification,
                         );
-                        if state.working_bytes.is_some() {
-                            state.working_bytes = Some(clean_bytes);
+                        match state.working_bytes.is_some() {
+                            true => state.working_bytes = Some(clean_bytes),
+                            false => held_bytes = Some(clean_bytes),
                         }
                         state.sanitized = true;
                         state.final_action =
@@ -501,8 +513,9 @@ fn finalize_stages_4_and_5(
                             profile,
                             classification,
                         );
-                        if state.working_bytes.is_some() {
-                            state.working_bytes = Some(clean_bytes);
+                        match state.working_bytes.is_some() {
+                            true => state.working_bytes = Some(clean_bytes),
+                            false => held_bytes = Some(clean_bytes),
                         }
                     }
                     state.stages.push(GatekeeperStageOutcome {
@@ -627,6 +640,10 @@ fn finalize_stages_4_and_5(
         GatekeeperAction::Allow | GatekeeperAction::Sanitize
     );
 
+    let is_held_for_score_alone = state.final_action == GatekeeperAction::Quarantine
+        && threat_score >= profile.max_threat_score
+        && state.blocked_reasons.len() == 1;
+
     let decision = GatekeeperDecision {
         profile_name: profile.name.clone(),
         final_action: state.final_action,
@@ -648,6 +665,7 @@ fn finalize_stages_4_and_5(
         } else {
             None
         },
+        held_bytes: held_bytes.filter(|_| is_held_for_score_alone),
         dlp_report: state.dlp_report.take(),
         cdr_report,
         sbom_report: Some(sbom_rep),
@@ -1091,6 +1109,38 @@ mod tests {
             out.decision.final_action,
             GatekeeperAction::Block | GatekeeperAction::Quarantine
         ));
+    }
+
+    #[test]
+    fn a_file_held_for_its_score_alone_has_a_cleaned_copy() {
+        let page = b"<html><body><p>Plan</p><script>alert(1)</script></body></html>";
+        let evaluate = |action, file: &[u8]| {
+            let mut profile = GatekeeperProfile::preset_default();
+            profile.on_threat_action = action;
+            profile.dlp_mode = DlpGateMode::Block;
+            evaluate_gatekeeper(
+                file,
+                "plan.html",
+                profile.max_threat_score,
+                "TLP:CLEAR",
+                &profile,
+                &CdrPolicy::preset_default(),
+                &DlpPolicy::preset_default(),
+            )
+        };
+        let held = evaluate(GatekeeperAction::Quarantine, page);
+        assert!(!held.decision.allowed && held.output_bytes.is_none());
+        let copy = String::from_utf8(held.held_bytes.clone().unwrap()).unwrap();
+        assert!(copy.contains("Plan") && !copy.contains("alert"), "{copy}");
+        assert_eq!(held.cleaned_bytes(), Some(copy.as_bytes()));
+
+        // Not if the profile blocks it, nor if something else holds it as well.
+        let blocked = evaluate(GatekeeperAction::Block, page);
+        assert!(blocked.cleaned_bytes().is_none());
+        let card = b"<p>4111 1111 1111 1111</p><script>alert(1)</script>";
+        let twice = evaluate(GatekeeperAction::Quarantine, card);
+        assert_eq!(twice.decision.blocked_reasons.len(), 2);
+        assert!(twice.cleaned_bytes().is_none());
     }
 
     #[test]

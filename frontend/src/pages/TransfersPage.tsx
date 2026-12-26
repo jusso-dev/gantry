@@ -82,6 +82,10 @@ interface ApprovalDecisionRecord {
 interface TransferQuarantineItem {
   id: string;
   filename: string;
+  /** Its name when it leaves. Cleaning can make another kind of file of it. */
+  released_name: string;
+  /** Whether the file that leaves is a cleaned copy. */
+  is_cleaned: boolean;
   sha256: string;
   size_bytes: number;
   status: QuarantineStatus;
@@ -119,6 +123,7 @@ interface TransferSubmitOutcome {
   transfer_id: string;
   quarantine_id: string | null;
   filename: string;
+  released_name: string;
   sha256: string;
   direction: TransferDirection;
   source_domain: string;
@@ -412,6 +417,10 @@ function normalizeQuarantineItem(raw: unknown): TransferQuarantineItem {
   return {
     id: asString(o.id, asString(o.quarantine_id, 'unknown')),
     filename: asString(o.filename, asString(o.name, 'unnamed.bin')),
+    released_name: asString(o.clean_filename, asString(o.filename, 'unnamed.bin')),
+    is_cleaned:
+      Boolean(asNullableString(o.clean_sha256)) &&
+      asRecord(o.gatekeeper_summary).clean_sha256_is_raw_plaintext !== true,
     sha256: asString(o.sha256, asString(o.file_sha256, '')),
     size_bytes: asNumber(o.size, asNumber(o.size_bytes, 0)),
     status: normalizeQuarantineStatus(o.status),
@@ -489,6 +498,7 @@ function normalizeTransferSubmitOutcome(
     transfer_id: transferId,
     quarantine_id: quarantineId,
     filename: asString(tx.filename, fallback.filename),
+    released_name: asString(tx.clean_filename, asString(tx.filename, fallback.filename)),
     sha256: asString(tx.sha256, ''),
     direction: normalizeDirection(tx.direction ?? dir.direction),
     source_domain: asString(tx.source_domain, fallback.source_domain),
@@ -1187,12 +1197,12 @@ function QuarantineQueueTab({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = item.filename || `released-${item.id}.bin`;
+      a.download = item.released_name;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast.success(`Downloaded released file "${item.filename}"`);
+      toast.success(`Downloaded released file "${item.released_name}"`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to download released file');
     } finally {
@@ -1577,6 +1587,23 @@ function QuarantineQueueTab({
                         </p>
                       </div>
                     </div>
+                  )}
+
+                  {hasApproverRole && (
+                    <p className="text-[11px] text-[var(--color-ink-2)] [overflow-wrap:anywhere]">
+                      {selectedItem.is_cleaned ? (
+                        <>
+                          If you approve it, the cleaned copy leaves
+                          {selectedItem.released_name !== selectedItem.filename &&
+                            `, as ${selectedItem.released_name}`}
+                          .
+                        </>
+                      ) : (
+                        <span className="font-medium text-[var(--verdict-suspicious)]">
+                          It was not cleaned. If you approve it, the file leaves as it was sent.
+                        </span>
+                      )}
+                    </p>
                   )}
 
                   {hasApproverRole && (
@@ -2573,7 +2600,7 @@ function DirectionalTransferTab({
               {outcome.output_base64 && (
                 <button
                   type="button"
-                  onClick={() => downloadBase64File(outcome.output_base64 ?? '', outcome.filename)}
+                  onClick={() => downloadBase64File(outcome.output_base64 ?? '', outcome.released_name)}
                   className="g-btn-secondary w-full"
                 >
                   <Download className="w-3.5 h-3.5" strokeWidth={1.75} />

@@ -5105,6 +5105,7 @@ Preset values that differ from the serde defaults:
 |---|---|---|---|
 | `id` | string | required | Format `tx-` followed by 16 lowercase hex characters. |
 | `filename` | string | required | Sanitised: basename only, control characters removed, capped at 255 bytes. |
+| `clean_filename` | string | absent | The name of the file that leaves, if cleaning made another kind of file of it: `plan.docm` becomes `plan.docx`. Downloads, share links, receipts, and connectors use it. |
 | `sha256` | string | required | SHA-256 of the original submitted bytes. |
 | `clean_sha256` | string \| null | `null` | SHA-256 of the CDR output, or of the decrypted plaintext when the file was decrypted. |
 | `size` | u64 | `0` | Original size in bytes. |

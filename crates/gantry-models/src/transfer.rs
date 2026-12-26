@@ -858,7 +858,12 @@ pub struct ApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransferQuarantineItem {
     pub id: String,
+    /// The name that the file was sent with.
     pub filename: String,
+    /// Its name after cleaning, if that made another kind of file of it, such as a document without
+    /// macros.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_filename: Option<String>,
     pub sha256: String,
     #[serde(default)]
     pub clean_sha256: Option<String>,
@@ -917,6 +922,11 @@ pub struct TransferQuarantineItem {
 }
 
 impl TransferQuarantineItem {
+    /// The name of the file that leaves.
+    pub fn released_filename(&self) -> &str {
+        self.clean_filename.as_deref().unwrap_or(&self.filename)
+    }
+
     /// Clamped quorum count (`1..=MAX_REQUIRED_APPROVALS`).
     pub fn effective_required_approvals(&self) -> u32 {
         clamp_required_approvals(self.required_approvals)

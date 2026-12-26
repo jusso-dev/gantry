@@ -671,7 +671,7 @@ fn scan_verdict(
 }
 
 /// `name` with the extension of `rebuilt`, or `None` if rebuilding kept the extension.
-fn with_extension_of(name: &str, rebuilt: &str) -> Option<String> {
+pub(crate) fn with_extension_of(name: &str, rebuilt: &str) -> Option<String> {
     let (_, extension) = rebuilt.rsplit_once('.')?;
     let (stem, current) = name.rsplit_once('.')?;
     (!current.eq_ignore_ascii_case(extension)).then(|| format!("{stem}.{extension}"))
@@ -1120,6 +1120,7 @@ async fn quarantine_smtp_message(
     let item = TransferQuarantineItem {
         id: qid.clone(),
         filename: filename.to_string(),
+        clean_filename: None,
         sha256: sha,
         clean_sha256: None,
         size: bytes.len() as u64,

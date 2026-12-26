@@ -288,7 +288,7 @@ export const PAGES: DocPage[] = [
             { cells: ['`Profile name`', 'Empty; locked when editing', 'Required. Trimmed and lowercased; must match `^[a-z0-9][a-z0-9_-]{0,63}$`.'] },
             { cells: ['`Channel`', '`general`', 'Free text (e.g. `web_upload`, `email`, `kiosk`). Empty keeps the existing value.'] },
             { cells: ['`Max threat score`', '`500`; 0–5000, step 50', 'The threat stage trips when the score is at or above this value. Empty becomes 0.'] },
-            { cells: ['`On threat action`', '`Block` (default), `Quarantine`, `Sanitize`, `Allow`', 'Applied when the score cap is hit. Also sets the fail-closed action for DLP, CDR and SBOM failures: `quarantine` if this is `Quarantine`, otherwise `block`.'] },
+            { cells: ['`On threat action`', '`Block` (default), `Quarantine`, `Sanitize`, `Allow`', 'Applied when the score cap is hit. `Block` and `Quarantine` both hold a transfer. With `Quarantine`, a reviewer gets the cleaned copy and can release that. With `Block`, only an administrator can release the file, as it was sent. `Sanitize` lets the cleaned file go. Also sets the fail-closed action for DLP, CDR and SBOM failures: `quarantine` if this is `Quarantine`, otherwise `block`.'] },
             { cells: ['`Description`', 'Empty', 'Free text. Empty is stored as empty.'] },
             { cells: ['`DLP mode`', '`As the DLP policy says` (default), `Off`, `Report only, even what the policy blocks`, `Redact everything that is found`, `Block everything that is found`', 'Any mode but the first comes before the actions of the policy.'] },
             { cells: ['`DLP policy`', '`default`', 'Chosen from the policies that exist. If the policy is deleted later, evaluation fails with 404.'] },

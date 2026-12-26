@@ -334,7 +334,7 @@ Open **Sanitize & transfer → Gatekeeper** (`/gatekeeper`). The workbench has f
 
 A **Gatekeeper Profile** chains five controls into a single deterministic verdict (`allow`, `sanitize`, `quarantine`, or `block`):
 1. **True-Type Verification** (`verify_true_type`, `block_on_type_mismatch`) — detects extension spoofing against magic bytes (e.g. HTML or PE disguised as `.pdf`).
-2. **Malware & Heuristic Score Gate** (`max_threat_score`, `on_threat_action`).
+2. **Malware & Heuristic Score Gate** (`max_threat_score`, `on_threat_action`). A transfer above the cap is held. With `quarantine`, a reviewer gets the cleaned copy and can release that, such as a document without its macros. With `block`, only an administrator can release the file, as it was sent.
 3. **Proactive DLP** (`dlp_mode`: `off` / `detect` / `redact` / `block`, referencing `dlp_policy_name`).
 4. **Deep CDR** (`cdr_enabled`, `cdr_policy_name`, optional `cdr_watermark` stamping).
 5. **SBOM / CVE Gate & Encrypted Archives** (`cve_gate`: `none` / `critical` / `high` / `medium` / `low`; `encrypted_archive_action`: `allow` / `quarantine` / `block`).
