@@ -6,41 +6,58 @@ import type { SecondLook, TransferContent } from '../api/types';
 import { bytesToSize } from '../lib/format';
 import { Modal } from './Modal';
 
-const LOOKS: Record<SecondLook, { title: string; className: string }> = {
+const LOOKS: Record<SecondLook, { title: string; spoken: string; className: string; current: string }> = {
   marking: {
     title: 'Markings',
+    spoken: 'Marking',
     className: 'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
+    current: 'data-current:bg-[var(--verdict-suspicious)] data-current:text-[var(--color-paper-2)]',
   },
   word: {
     title: 'Words that the policy names',
+    spoken: 'Word that the policy names',
     className: 'bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
+    current: 'data-current:bg-[var(--verdict-info)] data-current:text-[var(--color-paper-2)]',
   },
   sensitive: {
     title: 'Sensitive data',
+    spoken: 'Sensitive data',
     className: 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]',
+    current: 'data-current:bg-[var(--verdict-critical)] data-current:text-[var(--color-paper-2)]',
   },
 };
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'The file could not be read');
 
+/** What whoever decides has to know again when they decide. */
+export interface SeenContent {
+  hasHiddenText: boolean;
+  isIncomplete: boolean;
+}
 
 /** What is in the file of a transfer, for whoever decides about it. */
 export function ReviewContent({
   transferId,
   filename,
+  route,
   onClose,
   onSeen,
 }: {
   transferId: string;
   filename: string;
+  /** From where to where it goes. */
+  route: string;
   onClose: () => void;
-  /** Called once all of the file was shown. */
-  onSeen: () => void;
+  /** Called when the end of the text came into view. */
+  onSeen: (content: SeenContent) => void;
 }) {
   const [content, setContent] = useState<TransferContent | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [isAtEnd, setIsAtEnd] = useState(false);
+  const [place, setPlace] = useState('');
+  const busy = useRef(false);
   const text = useRef<HTMLDivElement>(null);
+  const end = useRef<HTMLDivElement>(null);
   const seen = useRef(onSeen);
   useEffect(() => {
     seen.current = onSeen;
@@ -48,18 +65,18 @@ export function ReviewContent({
 
   const load = useCallback(
     async (before: TransferContent | null) => {
-      setBusy(true);
+      if (busy.current) return;
+      busy.current = true;
       try {
         const next = await apiRequest<TransferContent>(
           `/api/v4/transfer/quarantine/${encodeURIComponent(transferId)}/content?offset=${before?.next_offset ?? 0}`
         );
         setContent(before ? { ...next, pieces: [...before.pieces, ...next.pieces] } : next);
         setError(null);
-        if (next.next_offset === null) seen.current();
       } catch (err) {
         setError(messageOf(err));
       } finally {
-        setBusy(false);
+        busy.current = false;
       }
     },
     [transferId]
@@ -68,53 +85,76 @@ export function ReviewContent({
     void load(null);
   }, [load]);
 
+  // Whoever reads to the end of what is there gets the next part, or has seen all of it.
+  useEffect(() => {
+    if (!content || error || !end.current) return;
+    const watcher = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      if (content.next_offset !== null) {
+        void load(content);
+        return;
+      }
+      watcher.disconnect();
+      setIsAtEnd(true);
+      seen.current({
+        hasHiddenText: content.hidden.length > 0,
+        isIncomplete: content.not_read.length > 0,
+      });
+    });
+    watcher.observe(end.current);
+    return () => watcher.disconnect();
+  }, [content, error, load]);
+
   /** Go to the next place with `what`, from the one that is shown on. */
-  const goTo = (kind: SecondLook, what: string) => {
-    const box = text.current;
-    if (!box) return;
-    const all = [...box.querySelectorAll<HTMLElement>('mark')];
+  const goTo = (kind: SecondLook, what: string, count: number) => {
+    const all = [...(text.current?.querySelectorAll<HTMLElement>('mark') ?? [])];
     const places = all.filter((m) => m.dataset.kind === kind && m.dataset.what === what);
-    const now = places.findIndex((m) => m.dataset.current !== undefined);
-    all.forEach((m) => delete m.dataset.current);
-    const next = places[(now + 1) % places.length];
+    const at = places.findIndex((m) => m.dataset.current !== undefined) + 1;
+    if (at >= places.length && content?.next_offset !== null) {
+      setPlace(`The next “${what}” is further on. Scroll down to read on.`);
+      return;
+    }
+    const next = places[at % places.length];
     if (!next) return;
+    all.forEach((m) => delete m.dataset.current);
     next.dataset.current = '';
+    next.focus({ preventScroll: true });
     next.scrollIntoView({ block: 'center' });
+    setPlace(`${what}: ${(at % places.length) + 1} of ${count.toLocaleString()}`);
   };
 
+  const isPlain =
+    content &&
+    [content.found, content.labels, content.orders, content.hidden, content.not_read].every((of) => of.length === 0);
+
   return (
-    <Modal open onClose={onClose} title={filename} maxWidth="max-w-5xl">
+    <Modal open onClose={onClose} title={filename} subtitle={route} maxWidth="max-w-5xl">
       {!content && !error && (
-        <div className="p-10 flex justify-center text-[var(--color-muted)]">
-          <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} aria-label="Loading" />
+        <div role="status" className="p-10 flex justify-center text-[var(--color-muted)]">
+          <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} aria-hidden />
+          <span className="sr-only">Reading the file</span>
         </div>
       )}
-      {error && !content && (
-        <div className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <p role="alert" className="min-w-0 flex-1 basis-60 text-[var(--color-ink-2)]">
-            {error}
-          </p>
-          <button type="button" onClick={() => void load(null)} className="g-btn-secondary h-7 px-2.5 text-[11px]">
-            Try again
-          </button>
-        </div>
-      )}
+      {error && !content && <Failure why={error} onRetry={() => void load(null)} />}
       {content && (
         <div className="-m-5 grid lg:grid-cols-[1fr_18rem] text-xs">
           <div className="min-w-0 lg:border-r border-[var(--color-rule)]">
-            {content.picture && (
-              <div className="p-4 flex justify-center bg-[var(--color-paper-2)]">
-                <img src={content.picture} alt={`The picture ${filename}`} className="max-w-full max-h-[60vh] object-contain" />
-              </div>
-            )}
             <div
               ref={text}
               role="region"
               dir="auto"
               tabIndex={0}
               aria-label="Text of the file"
-              className="px-5 py-4 max-h-[60vh] overflow-auto leading-5 whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] [unicode-bidi:plaintext] text-[var(--color-ink)]"
+              className="relative px-5 py-4 max-h-[60vh] overflow-auto leading-5 whitespace-pre-wrap [overflow-wrap:anywhere] [tab-size:4] [unicode-bidi:plaintext] text-[var(--color-ink)]"
             >
+              {content.picture && (
+                <img
+                  src={content.picture}
+                  alt={`The picture ${filename}`}
+                  // Light and dark parts of a transparent picture can both be seen on this.
+                  className="mx-auto mb-4 max-w-full max-h-[50vh] object-contain bg-[repeating-conic-gradient(#c4c4c4_0_25%,#a8a8a8_0_50%)] bg-[length:16px_16px]"
+                />
+              )}
               {content.pieces.length === 0 && (
                 <p className="py-6 text-center text-[var(--color-muted)]">There is no text to show.</p>
               )}
@@ -125,41 +165,37 @@ export function ReviewContent({
                     data-kind={piece.kind}
                     data-what={piece.what}
                     title={piece.what}
-                    className={`rounded-[2px] px-0.5 font-medium data-current:outline-2 data-current:outline-current ${LOOKS[piece.kind].className}`}
+                    tabIndex={-1}
+                    className={`rounded-[2px] px-0.5 font-medium outline-none ${LOOKS[piece.kind].className} ${LOOKS[piece.kind].current}`}
                   >
+                    <span className="sr-only select-none">{LOOKS[piece.kind].spoken}: </span>
                     {piece.text}
                   </mark>
                 ) : (
                   piece.text
                 )
               )}
+              <div ref={end} className="h-px" />
             </div>
-            {content.next_offset !== null && (
-              <div className="px-4 py-2.5 border-t border-[var(--color-rule)] flex flex-wrap items-center gap-3 text-[11px] text-[var(--color-muted)]">
-                <button
-                  type="button"
-                  aria-disabled={busy}
-                  onClick={() => !busy && void load(content)}
-                  className="g-btn-secondary h-7 px-2.5 text-[11px]"
-                >
-                  {busy ? 'Loading…' : 'Show more'}
-                </button>
-                {content.next_offset.toLocaleString()} of {content.characters.toLocaleString()} characters. It
-                counts as looked at when all of it was shown.
-              </div>
-            )}
-            {error && (
-              <p role="alert" className="px-4 pb-3 text-[var(--verdict-critical)]">
-                {error}
-              </p>
-            )}
+            {error && <Failure why={error} onRetry={() => void load(content)} />}
+            <div
+              role="status"
+              className="px-5 py-2.5 min-h-9 border-t border-[var(--color-rule)] flex flex-wrap justify-between gap-x-4 gap-y-1 text-[11px] text-[var(--color-muted)]"
+            >
+              <span>
+                {content.next_offset !== null
+                  ? `${content.next_offset.toLocaleString()} of ${content.characters.toLocaleString()} characters. The rest appears as you scroll.`
+                  : isAtEnd && 'You reached the end of the text.'}
+              </span>
+              <span className="text-[var(--color-ink-2)] [overflow-wrap:anywhere]">{place}</span>
+            </div>
           </div>
 
-          <div className="p-4 space-y-4 border-t lg:border-t-0 border-[var(--color-rule)]">
+          <div className="order-first lg:order-none p-4 space-y-4 border-b lg:border-b-0 border-[var(--color-rule)]">
             {content.is_cleaned ? (
               <p className="text-[var(--color-ink-2)]">
                 This is the cleaned file, as it would leave.{' '}
-                <span className="text-[var(--color-muted)]">{bytesToSize(content.size)}</span>
+                <span className="text-[var(--color-muted)] whitespace-nowrap">{bytesToSize(content.size)}</span>
               </p>
             ) : (
               <p className="flex gap-2 p-2.5 rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]">
@@ -167,6 +203,9 @@ export function ReviewContent({
                 This is the file as it was sent. It was not cleaned.
               </p>
             )}
+            <Lines title="Hidden text, still in the file" lines={content.hidden} isWarning />
+            <Lines title="Text that tells an AI what to do" lines={content.orders} isWarning />
+            <Lines title="Not shown here" lines={content.not_read} isWarning />
             {(Object.keys(LOOKS) as SecondLook[]).map((kind) => {
               const found = content.found.filter((f) => f.kind === kind);
               return (
@@ -178,7 +217,7 @@ export function ReviewContent({
                           <button
                             type="button"
                             title="Go to the next one"
-                            onClick={() => goTo(kind, f.what)}
+                            onClick={() => goTo(kind, f.what, f.count)}
                             className={`rounded-[var(--radius-xs)] px-1.5 py-0.5 text-left font-medium cursor-pointer hover:underline ${LOOKS[kind].className}`}
                           >
                             {f.what}
@@ -192,26 +231,35 @@ export function ReviewContent({
               );
             })}
             <Lines title="Security labels" lines={content.labels} />
-            <Lines title="Orders for an AI" lines={content.orders} isWarning />
             <Lines
-              title="Hidden, and still in the file"
-              lines={content.hidden}
-              isWarning
-            />
-            <Lines
-              title="Hidden in the file that was sent, and taken out"
+              title="Hidden text that was taken out"
               lines={content.hidden_before.filter((line) => !content.hidden.includes(line))}
             />
-            <Lines title="Not in the text" lines={content.not_read} isWarning />
-            {content.found.length === 0 && content.next_offset === null && (
+            {isPlain && (
+              <p className="text-[var(--color-muted)]">No marking, sensitive data, or hidden text was found.</p>
+            )}
+            {content.words_withheld && (
               <p className="text-[var(--color-muted)]">
-                No marking, no sensitive data, and nothing that the policy looks for was found in the text.
+                The policy also looks for certain words. Only administrators see them here.
               </p>
             )}
           </div>
         </div>
       )}
     </Modal>
+  );
+}
+
+function Failure({ why, onRetry }: { why: string; onRetry: () => void }) {
+  return (
+    <div className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <p role="alert" className="min-w-0 flex-1 basis-60 text-[var(--verdict-critical)]">
+        {why}
+      </p>
+      <button type="button" onClick={onRetry} className="g-btn-secondary h-7 px-2.5 text-[11px]">
+        Try again
+      </button>
+    </div>
   );
 }
 

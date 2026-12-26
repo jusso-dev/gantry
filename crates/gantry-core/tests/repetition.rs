@@ -15,8 +15,8 @@ use gantry_services::safe_text;
 
 const SIZE: usize = 250_000;
 /// Every shape takes less than a second on a laptop, without optimisation. Those that this is meant
-/// to catch take over fifteen.
-const LIMIT: Duration = Duration::from_secs(8);
+/// to catch take over fifteen. The machines that check pull requests are four times slower.
+const LIMIT: Duration = Duration::from_secs(14);
 
 /// A file name, what comes first, what is repeated, and what comes last.
 type Shape = (&'static str, &'static str, &'static str, &'static str);

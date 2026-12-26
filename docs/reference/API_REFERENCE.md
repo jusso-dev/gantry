@@ -5435,7 +5435,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 
 **Purpose:** The text of the file as it would leave, with everything in it that needs a second look. If the file was cleaned, this is the cleaned file. Each request is written to the audit log (`transfer.look`), and without that there is no answer.
 
-**Query:** `offset`, the number of characters to pass over. An answer has up to 50,000 characters.
+**Query:** `offset`, the number of characters to pass over. An answer has up to 10,000 characters.
 
 **Response** (`api_response`):
 
@@ -5451,6 +5451,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 | `hidden` | string[] | Text the file still holds and nobody sees when they open it |
 | `hidden_before` | string[] | The same for the file that was sent, if it was cleaned |
 | `not_read` | string[] | What a person may see and the text does not have, such as text in pictures |
+| `words_withheld` | bool | Whether the policy names words that the caller may not know |
 | `picture` | string, null | The file as a `data:` address, if it is a cleaned picture |
 
 When the end was sent, the reviewer counts as having looked at this file. If the policy has `require_look_before_approval`, only then can they approve it.

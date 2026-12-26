@@ -847,6 +847,8 @@ export interface TransferContent {
   /** Text in the file that was sent that nobody saw. */
   hidden_before: string[];
   not_read: string[];
+  /** Whether the policy names words that the caller may not know. */
+  words_withheld: boolean;
   /** The file itself, if it is a picture. */
   picture: string | null;
 }

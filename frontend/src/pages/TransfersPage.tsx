@@ -31,6 +31,7 @@ import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
 import { CheckField, Field } from '../components/Field';
 import { ReviewContent } from '../components/ReviewContent';
+import type { SeenContent } from '../components/ReviewContent';
 import { SecretInput } from '../components/SecretInput';
 import { TransferPolicyDialog } from '../components/TransferPolicyDialog';
 import { useConfirm } from '../hooks/useConfirm';
@@ -937,6 +938,7 @@ function MappingRowsEditor({
 
 function QuarantineQueueTab({
   items,
+  policies,
   loading,
   selectedId,
   onSelectId,
@@ -944,6 +946,7 @@ function QuarantineQueueTab({
   onLoadOlder,
 }: {
   items: TransferQuarantineItem[];
+  policies: TransferPolicy[];
   loading: boolean;
   selectedId: string | null;
   onSelectId: (id: string | null) => void;
@@ -966,8 +969,8 @@ function QuarantineQueueTab({
   const [olderError, setOlderError] = useState<string | null>(null);
   const [olderNote, setOlderNote] = useState('');
   const [isLooking, setIsLooking] = useState(false);
-  /** The transfers whose file was shown to the end, since the page was opened. */
-  const [seen, setSeen] = useState<ReadonlySet<string>>(new Set());
+  /** The transfers whose file was shown to the end since the page was opened, and what was in it. */
+  const [seen, setSeen] = useState<ReadonlyMap<string, SeenContent>>(new Map());
 
   const handleLoadOlder = async () => {
     if (!onLoadOlder) return;
@@ -1044,6 +1047,11 @@ function QuarantineQueueTab({
           currentUsername.toLowerCase() === selectedItem.sponsor.toLowerCase()))
   );
 
+  const seenContent = selectedItem ? seen.get(selectedItem.id) : undefined;
+  const mustLook = policies.some(
+    (policy) => policy.name === selectedItem?.policy_name && policy.require_look_before_approval
+  );
+
   const canApproveSelected = Boolean(
     selectedItem &&
       selectedItem.status === 'pending_review' &&
@@ -1088,6 +1096,9 @@ function QuarantineQueueTab({
                 ? 'Once it is released, it cannot be called back.'
                 : `This is approval ${number} of ${item.required_approvals}, so it is not released yet.`}
             </p>
+            {seen.get(item.id)?.hasHiddenText && (
+              <p className="font-medium text-[var(--verdict-suspicious)]">Hidden text leaves with this file.</p>
+            )}
             {urgentOverride && (
               <p className="font-medium text-[var(--verdict-critical)]">
                 You are overriding the safety checks. The file can be released even if some of them failed.
@@ -1205,7 +1216,8 @@ function QuarantineQueueTab({
           transferId={selectedItem.id}
           filename={selectedItem.filename}
           onClose={() => setIsLooking(false)}
-          onSeen={() => setSeen((before) => new Set(before).add(selectedItem.id))}
+          route={`${selectedItem.source_domain} → ${selectedItem.target_domain} · ${selectedItem.classification} → ${selectedItem.target_classification} · ${selectedItem.id}`}
+          onSeen={(content) => setSeen((before) => new Map(before).set(selectedItem.id, content))}
         />
       )}
       {confirmDialog}
@@ -1574,9 +1586,18 @@ function QuarantineQueueTab({
                         Look at the content
                       </button>
                       <span role="status" className="text-[11px] text-[var(--color-muted)]">
-                        {seen.has(selectedItem.id)
-                          ? 'You have seen all of it.'
-                          : 'The text as it would leave, with what needs a second look.'}
+                        {seenContent
+                          ? 'You reached the end of the text.'
+                          : mustLook
+                            ? 'The policy asks for this before you approve.'
+                            : 'The text as it would leave, with what needs a second look.'}
+                        {seenContent?.isIncomplete && ' Some of the file could not be shown.'}
+                        {seenContent?.hasHiddenText && (
+                          <span className="font-medium text-[var(--verdict-suspicious)]">
+                            {' '}
+                            Hidden text would leave with this file.
+                          </span>
+                        )}
                       </span>
                     </div>
                   )}
@@ -1683,12 +1704,16 @@ function QuarantineQueueTab({
                         {selectedItem.reviewed_at ? formatTimestamp(selectedItem.reviewed_at) : '—'}
                       </span>
                     </div>
-                    {selectedItem.approvals.at(-1)?.looked_at && (
-                      <div className="text-[11px] text-[var(--color-muted)]">
-                        Looked at the content{' '}
-                        {formatTimestamp(selectedItem.approvals.at(-1)?.looked_at ?? '')}
-                      </div>
-                    )}
+                    <ul className="text-[11px] text-[var(--color-muted)]">
+                      {selectedItem.approvals.map((decision, at) => (
+                        <li key={at}>
+                          <span className="font-mono text-[var(--color-ink)]">{decision.reviewer}</span>{' '}
+                          {decision.looked_at
+                            ? `read the content to the end, ${formatTimestamp(decision.looked_at)}`
+                            : 'decided without a record of reading the content'}
+                        </li>
+                      ))}
+                    </ul>
                     {selectedItem.urgent_override && (
                       <div className="text-[11px] font-medium text-[var(--verdict-suspicious)]">
                         Urgent / out-of-hours override logged
@@ -4984,6 +5009,7 @@ export function TransfersPage() {
       <div>
         {activeTab === 'quarantine' && (
           <QuarantineQueueTab
+            policies={policies}
             items={quarantineItems}
             loading={loadingQuarantine}
             selectedId={selectedQuarantineId}

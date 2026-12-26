@@ -158,7 +158,7 @@ async fn a_policy_can_insist_that_reviewers_look_first() {
     let (server, admin) = ready().await;
     let reviewer = person(&server, "rae", "approver", "TLP:RED");
     // Two parts long.
-    let text = format!("<p>{}</p><script>x</script>", "word ".repeat(12_000));
+    let text = format!("<p>{}</p><script>x</script>", "word ".repeat(3_000));
     let id = transfer(&server, &admin, "long.html", text.as_bytes()).await;
     let (review, content) = (
         format!("quarantine/{id}/review"),

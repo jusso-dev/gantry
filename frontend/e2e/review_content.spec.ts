@@ -44,6 +44,7 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   await signIn(other, reviewer, password);
   await other.goto(`/transfers?id=${transfer.id}`);
   await other.locator('#quarantine-justification').fill('Read it');
+  await expect(other.getByText('The policy asks for this before you approve.')).toBeVisible();
   const approve = other.getByRole('button', { name: 'Approve & release' });
   await approve.click();
   await other.getByRole('button', { name: /approve|release|confirm/i }).last().click();
@@ -56,7 +57,8 @@ test('a reviewer sees what leaves before approving it', async ({ page, browser }
   await expect(dialog.getByText('This is the cleaned file, as it would leave.')).toBeVisible();
   await expect(dialog.getByText('Nobody sees these few words here.')).toBeVisible();
   await dialog.getByRole('button', { name: /^TLP:GREEN/ }).click();
-  await expect(dialog.locator('mark[data-current]')).toHaveText('TLP:GREEN');
+  await expect(dialog.locator('mark[data-current]')).toHaveText('Marking: TLP:GREEN');
+  await expect(dialog.getByText('TLP:GREEN: 1 of 1')).toBeVisible();
   await other.keyboard.press('Escape');
-  await expect(other.getByText('You have seen all of it.')).toBeVisible();
+  await expect(other.getByText('Hidden text would leave with this file.')).toBeVisible();
 });

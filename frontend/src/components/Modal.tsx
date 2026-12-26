@@ -138,11 +138,11 @@ export function Modal({
       >
         <div className="flex items-start justify-between gap-4 px-5 py-3.5 border-b border-[var(--color-rule)]">
           <div className="min-w-0">
-            <h2 id={titleId} className="text-sm font-semibold text-[var(--color-ink)]">
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--color-ink)] [overflow-wrap:anywhere]">
               {title}
             </h2>
             {subtitle && (
-              <p className="text-xs text-[var(--color-muted)] mt-0.5 truncate">{subtitle}</p>
+              <p className="text-xs text-[var(--color-muted)] mt-0.5 line-clamp-3 [overflow-wrap:anywhere]">{subtitle}</p>
             )}
           </div>
           <button

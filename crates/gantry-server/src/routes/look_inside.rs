@@ -21,8 +21,9 @@ use crate::response::{ok, ApiJson};
 use crate::routes::transfers::{caller_can_approve, can_see_transfer};
 use crate::state::AppState;
 
-/// Characters in one answer.
-const PAGE: usize = 50_000;
+/// Characters in one answer. The console asks for the next ones when somebody has read this far, so that
+/// a look at the content is more than a click.
+const PAGE: usize = 10_000;
 const MOST_ORDERS: usize = 20;
 /// What finds sensitive data here. It is there on every server, and what it does with it does not matter.
 const DLP_POLICY: &str = "strict";
@@ -79,6 +80,8 @@ pub struct Content {
     pub hidden_before: Vec<String>,
     /// What a person may see and the text does not have.
     pub not_read: Vec<String>,
+    /// Whether the policy names words, and the caller may not know which.
+    pub words_withheld: bool,
     /// The file itself, if it is a picture, as an address that a browser shows.
     pub picture: Option<String>,
 }
@@ -123,6 +126,7 @@ pub async fn look_inside(
         _ => Vec::new(),
     };
     let policy = policy.unwrap_or_default();
+    let words_withheld = words.is_empty() && !policy.dirty_words.is_empty();
     let dlp = dlp_policy(state.db(), DLP_POLICY)?;
     let engine = state.engine.clone();
     let (name, declared, target) = (
@@ -143,9 +147,9 @@ pub async fn look_inside(
             &bytes, &name, &declared, &target, &policy, markings,
         );
         let purview = report.mip_labels.iter().filter(|label| label.enabled);
-        let purview = purview.map(|label| {
-            let name = label.name.as_ref().unwrap_or(&label.guid);
-            format!("Microsoft Purview: {name}")
+        let purview = purview.map(|label| match &label.name {
+            Some(name) => format!("Microsoft Purview: {name}"),
+            None => format!("Microsoft Purview, without a name: {}", label.guid),
         });
         let labels = purview.chain(report.security_labels.iter().map(|l| l.title.clone()));
 
@@ -179,6 +183,10 @@ pub async fn look_inside(
         let picture = picture_address(&bytes, is_cleaned, &mut not_read);
         let (pieces, found, characters) = in_pieces(&text, places, part.offset, PAGE);
         let end = part.offset.saturating_add(PAGE);
+        let mut orders = ai_instructions::passages(&text, MOST_ORDERS + 1);
+        if orders.len() > MOST_ORDERS {
+            orders[MOST_ORDERS] = "… and more".to_string();
+        }
         Content {
             sha256: hash,
             size: bytes.len(),
@@ -189,10 +197,11 @@ pub async fn look_inside(
             next_offset: (end < characters).then_some(end),
             found,
             labels: labels.collect(),
-            orders: ai_instructions::passages(&text, MOST_ORDERS),
+            orders,
             hidden,
             hidden_before: hidden_before.unwrap_or_default(),
             not_read,
+            words_withheld,
             picture,
         }
     };
@@ -220,15 +229,23 @@ fn hidden_in(bytes: &[u8], name: &str) -> Vec<String> {
     const MOST: usize = 50;
     const LONGEST: usize = 1_000;
     let mut out: Vec<String> = Vec::new();
+    let mut more = 0;
     for text in HiddenTextAnalyzerService::hidden(bytes, name) {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut shown: String = text.chars().take(LONGEST).collect();
         if shown.len() < text.len() {
             shown.push('…');
         }
-        if !shown.is_empty() && !out.contains(&shown) && out.len() < MOST {
-            out.push(shown);
+        if shown.is_empty() || out.contains(&shown) {
+            continue;
         }
+        match out.len() < MOST {
+            true => out.push(shown),
+            false => more += 1,
+        }
+    }
+    if more > 0 {
+        out.push(format!("… and {more} more"));
     }
     out
 }
