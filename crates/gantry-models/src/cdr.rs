@@ -487,6 +487,49 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         risk_level: "low",
         description: "AI model written again, or converted to safetensors",
     },
+    // Video, sound, and pictures of phones (7201..=7219)
+    CdrCatalogueEntry {
+        id: 7201,
+        code: "MEDIA-METADATA",
+        category: "media.metadata",
+        risk_level: "medium",
+        description: "Notes in a recording or picture on its place, time, device, or author",
+    },
+    CdrCatalogueEntry {
+        id: 7202,
+        code: "MEDIA-TRACKS",
+        category: "media.other_tracks",
+        risk_level: "medium",
+        description: "Subtitles, places, time codes, or other pictures in a recording or picture",
+    },
+    CdrCatalogueEntry {
+        id: 7203,
+        code: "MEDIA-HIDDEN",
+        category: "media.structure",
+        risk_level: "medium",
+        description: "Data in a recording or picture that no player shows",
+    },
+    CdrCatalogueEntry {
+        id: 7204,
+        code: "MEDIA-MALFORMED",
+        category: "media.structure",
+        risk_level: "high",
+        description: "Recording or picture that is damaged, or of a kind that cannot be cleaned",
+    },
+    CdrCatalogueEntry {
+        id: 7205,
+        code: "MEDIA-REBUILT",
+        category: "media.structure",
+        risk_level: "low",
+        description: "Recording or picture written again with nothing but its pictures and sound",
+    },
+    CdrCatalogueEntry {
+        id: 7206,
+        code: "MEDIA-EXTERNAL",
+        category: "media.structure",
+        risk_level: "high",
+        description: "Recording that opens another file",
+    },
     // Engine / System (9001..=9019)
     CdrCatalogueEntry {
         id: 9001,
@@ -933,6 +976,26 @@ impl Default for TextPolicyRules {
     }
 }
 
+/// What to do about video, sound, and the HEIC and AVIF pictures of phones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPolicyRules {
+    /// Where and when something was recorded, with what, and by whom.
+    #[serde(default = "default_sanitise")]
+    pub metadata: PolicyAction,
+    /// Subtitles, chapters, places for each moment, and time codes.
+    #[serde(default = "default_sanitise")]
+    pub other_tracks: PolicyAction,
+}
+
+impl Default for MediaPolicyRules {
+    fn default() -> Self {
+        Self {
+            metadata: PolicyAction::Sanitise,
+            other_tracks: PolicyAction::Sanitise,
+        }
+    }
+}
+
 /// What to do about AI models.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelPolicyRules {
@@ -985,6 +1048,8 @@ pub struct CdrPolicy {
     pub text: TextPolicyRules,
     #[serde(default)]
     pub model: ModelPolicyRules,
+    #[serde(default)]
+    pub media: MediaPolicyRules,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
     /// Ephemeral caller-supplied candidate passwords used only in memory to decrypt
@@ -1017,6 +1082,7 @@ impl CdrPolicy {
             archive: ArchivePolicyRules::default(),
             text: TextPolicyRules::default(),
             model: ModelPolicyRules::default(),
+            media: MediaPolicyRules::default(),
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
         }
@@ -1086,6 +1152,7 @@ impl CdrPolicy {
                 hidden_ai_instructions: PolicyAction::Disallow,
                 security_labels: PolicyAction::Allow,
             },
+            media: MediaPolicyRules::default(),
             model: ModelPolicyRules {
                 pickles: PolicyAction::Disallow,
                 chat_templates: PolicyAction::Disallow,
@@ -1162,6 +1229,7 @@ impl CdrPolicy {
                 security_labels: PolicyAction::Allow,
             },
             model: ModelPolicyRules::default(),
+            media: MediaPolicyRules::default(),
             updated_at: Utc::now(),
             decryption_passwords: Vec::new(),
         }

@@ -9,8 +9,9 @@ use base64::Engine as _;
 use chrono::Utc;
 use gantry_models::{
     cdr_catalogue, ApiEnvelope, ArchivePolicyRules, CdrAnalysisReport, CdrCatalogueEntry,
-    CdrOutcome, CdrPolicy, HtmlSvgPolicyRules, ImagePolicyRules, ModelPolicyRules,
-    OoxmlPolicyRules, PdfPolicyRules, PolicyAction, SysPolicyLimits, TextPolicyRules,
+    CdrOutcome, CdrPolicy, HtmlSvgPolicyRules, ImagePolicyRules, MediaPolicyRules,
+    ModelPolicyRules, OoxmlPolicyRules, PdfPolicyRules, PolicyAction, SysPolicyLimits,
+    TextPolicyRules,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -238,6 +239,14 @@ struct TextPolicyInput {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct MediaPolicyInput {
+    #[serde(default)]
+    metadata: Option<PolicyAction>,
+    #[serde(default)]
+    other_tracks: Option<PolicyAction>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ModelPolicyInput {
     #[serde(default)]
     pickles: Option<PolicyAction>,
@@ -304,6 +313,8 @@ pub struct CdrPolicyInput {
     text: Option<TextPolicyInput>,
     #[serde(default)]
     model: Option<ModelPolicyInput>,
+    #[serde(default)]
+    media: Option<MediaPolicyInput>,
 }
 
 fn merge_policy_input(
@@ -421,6 +432,11 @@ fn merge_policy_input(
         security_labels: text.security_labels.unwrap_or(base.text.security_labels),
     };
 
+    let recordings = input.media.unwrap_or_default();
+    let media = MediaPolicyRules {
+        metadata: recordings.metadata.unwrap_or(base.media.metadata),
+        other_tracks: recordings.other_tracks.unwrap_or(base.media.other_tracks),
+    };
     let models = input.model.unwrap_or_default();
     let model = ModelPolicyRules {
         pickles: models.pickles.unwrap_or(base.model.pickles),
@@ -479,6 +495,7 @@ fn merge_policy_input(
         archive,
         text,
         model,
+        media,
         updated_at: Utc::now(),
         decryption_passwords: Vec::new(),
     })

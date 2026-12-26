@@ -8,6 +8,7 @@ pub mod file_name;
 mod html_svg;
 mod image;
 mod markdown;
+mod media;
 mod model;
 mod odf;
 mod ole2;
@@ -1425,6 +1426,32 @@ fn clean_with_matching_engine(
                 None,
             ),
             None,
+        );
+    }
+
+    if let Some(media) = media::kind_of(bytes) {
+        // Browsers open a file with such a name as a page, whatever it starts with.
+        if is_active_non_zip_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected mismatched file name: the content is video, sound, or a picture",
+            );
+        }
+        return media::protect_media(
+            bytes,
+            media,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
         );
     }
 

@@ -1483,6 +1483,13 @@ fn component_schemas() -> Value {
                         "security_labels": { "$ref": "#/components/schemas/PolicyAction" }
                     }
                 },
+                "media": {
+                    "type": "object",
+                    "properties": {
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" },
+                        "other_tracks": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
+                },
                 "model": {
                     "type": "object",
                     "properties": {
