@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Reviewers see what they approve.** Until now they decided about a transfer from its name, its markings, and the reasons why it was held. **Look at the content** shows the text of the file as it would leave, with markings, sensitive data, and the policy's words highlighted, and says what the file hides. A transfer policy can ask for that before anybody approves, and records it with the decision.
+- **Security labels of NATO and its partners are read** (STANAG 4774), in Office files, PDFs, pictures, emails, files next to others, and the Trusted Data Format of ACP-240. Transfer policies say which marking each stands for, and a file with one that nobody mapped is held. See [Security labels](docs/SECURITY_LABELS.md).
 - **AI models are checked before anybody opens them.** PyTorch saves models as Python pickles, which run what is in them. Gantry reads PyTorch, safetensors, GGUF, ONNX, Keras, TensorFlow, and NumPy files without running them, says what a model is, and finds those that run code, are manipulated, or are damaged (`MDL-1` to `MDL-4`). See [AI models](docs/AI_MODELS.md).
 - **CDR converts models that can run code to safetensors,** which cannot. The weights stay the same, number for number. Policies have a new group, **AI Models**.
 - **`gantry --check-model` and `--convert-model`** do the same on disk, for models of any size.
@@ -137,6 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Cleaned files keep their security labels.** Office files and PDFs lost the labels of Microsoft Purview together with their other properties, so the systems behind Gantry no longer knew how to handle them. The labels are written again now, with nothing else.
 - **A busy office is not locked out any more.** Right passwords counted towards the limit of 60 failed sign-ins from one address in five minutes, so the 61st person behind the same address could not sign in.
 - **A broken terminal code no longer takes the rest of a text file with it.** Cleaning deleted everything after one that has no end.
 - **RTF files in other languages are read right.** Cyrillic, Greek, Chinese, and other letters that such a file writes as numbers came out as wrong ones, so a rule or a marking in that language never matched. The same goes for text files in Windows-1252.

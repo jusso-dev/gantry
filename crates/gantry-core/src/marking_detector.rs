@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
@@ -2476,6 +2477,32 @@ fn scan_segment_for_markings(
             }
         }
     }
+}
+
+/// Where `text` has markings that Gantry knows, and which. The longest ones come first, and there is no
+/// place with two.
+pub fn places_of_markings(
+    text: &str,
+    markings: &ClassificationEngine,
+) -> Vec<(Range<usize>, String)> {
+    const MOST: usize = 500;
+    let (_, patterns) = compiled_marking_regexes();
+    let mut out: Vec<(Range<usize>, String)> = Vec::new();
+    for (pattern, name) in patterns {
+        let Ok(level) = markings.normalize_classification(name, true) else {
+            continue;
+        };
+        for found in pattern.find_iter(text) {
+            let place = found.range();
+            let is_new = |(known, _): &(Range<usize>, String)| {
+                place.end <= known.start || known.end <= place.start
+            };
+            if out.len() < MOST && out.iter().all(is_new) {
+                out.push((place, level.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// "Releasable to" without the "TO": `//REL AUS/GBR`, or followed by countries.

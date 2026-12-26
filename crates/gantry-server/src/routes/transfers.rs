@@ -2186,6 +2186,8 @@ pub async fn review_quarantine(
     }
 
     let action = req.action.trim().to_ascii_lowercase();
+    let leaves = item.clean_sha256.as_ref().unwrap_or(&item.sha256);
+    let looked_at = state.db().last_look(&item.id, &user.username, leaves)?;
     let new_status = match action.as_str() {
         "approve" => {
             // X-de4cc246b4 & X-67cd454859: Fail closed if the governing directional policy was
@@ -2267,6 +2269,12 @@ pub async fn review_quarantine(
                         .to_string(),
                 ));
             }
+            if dir_policy.require_look_before_approval && looked_at.is_none() {
+                return Err(ApiError::Forbidden(
+                    "The policy asks reviewers to look at the content of the file before they approve it"
+                        .to_string(),
+                ));
+            }
             // Enforce multi-approver quorum (N-of-M distinct human reviewers):
             // 1. A reviewer cannot approve the same transfer twice.
             if item.has_reviewer_approved(&user.username) {
@@ -2323,6 +2331,7 @@ pub async fn review_quarantine(
         justification: justification.to_string(),
         urgent_override: req.urgent_override,
         decided_at: now,
+        looked_at,
     });
 
     // Council H4 + Multi-Approver Quorum CAS: Atomic conditional update checking both status and

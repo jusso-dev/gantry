@@ -151,6 +151,10 @@ export const PAGES: DocPage[] = [
             body: 'The Review decision panel shows submitter, direction, domains, classifications, policy and profile, SHA-256, retention and the Hold reasons. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
           },
           {
+            title: 'Look at the content',
+            body: 'Click `Look at the content` to read the file as it would leave. Markings, sensitive data, and words that the policy names are highlighted, and the list next to the text leads to each. It also says what the file hid before it was cleaned. A policy can ask for this before a file can be approved.',
+          },
+          {
             title: 'Enter an Audit justification',
             body: 'It is required for every decision. Without it you see "Provide an audit justification before recording a review decision." The field clears when you select a different item.',
           },
@@ -533,7 +537,7 @@ export const PAGES: DocPage[] = [
           'Filename and transfer ID (`tx-…`).',
           'Details: `Submitter`, `Direction` (raw value), `Domains`, `Classification` (`source → target`), `Policy / profile`, `SHA-256` (first 16 characters; full hash on hover), `Retention purpose`, `Retention expiry` (or `—`).',
           'Hold reasons: reason codes, then the details as bullets. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
-          'For `pending_review` items: Separation of Duties and authorisation notices, Audit justification, Urgent override and the three decision buttons.',
+          'For `pending_review` items: Separation of Duties and authorisation notices, Look at the content, Audit justification, Urgent override and the three decision buttons.',
           'For other statuses: a Recorded decision block (`Reviewer: <name>`, time, "Urgent / out-of-hours override logged" when used, and the justification or "No justification recorded."), taken from the last approval entry. Approved items also get Download released file.',
         ],
         callout: {

@@ -8,6 +8,7 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
   KeyRound,
   Link2,
   Loader2,
@@ -29,6 +30,7 @@ import { useToast } from '../context/ToastContext';
 import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
 import { CheckField, Field } from '../components/Field';
+import { ReviewContent } from '../components/ReviewContent';
 import { SecretInput } from '../components/SecretInput';
 import { TransferPolicyDialog } from '../components/TransferPolicyDialog';
 import { useConfirm } from '../hooks/useConfirm';
@@ -72,6 +74,8 @@ interface ApprovalDecisionRecord {
   justification: string;
   urgent_override: boolean;
   decided_at: string | null;
+  /** When the reviewer looked at the content of the file. */
+  looked_at: string | null;
 }
 
 interface TransferQuarantineItem {
@@ -400,6 +404,7 @@ function normalizeQuarantineItem(raw: unknown): TransferQuarantineItem {
       justification: asString(ao.justification, ''),
       urgent_override: asBoolean(ao.urgent_override, false),
       decided_at: asNullableString(ao.decided_at),
+      looked_at: asNullableString(ao.looked_at),
     };
   });
   const latestApproval = approvals.length > 0 ? approvals[approvals.length - 1] : null;
@@ -960,6 +965,9 @@ function QuarantineQueueTab({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
   const [olderNote, setOlderNote] = useState('');
+  const [isLooking, setIsLooking] = useState(false);
+  /** The transfers whose file was shown to the end, since the page was opened. */
+  const [seen, setSeen] = useState<ReadonlySet<string>>(new Set());
 
   const handleLoadOlder = async () => {
     if (!onLoadOlder) return;
@@ -1192,6 +1200,14 @@ function QuarantineQueueTab({
 
   return (
     <div className="space-y-4">
+      {isLooking && selectedItem && (
+        <ReviewContent
+          transferId={selectedItem.id}
+          filename={selectedItem.filename}
+          onClose={() => setIsLooking(false)}
+          onSeen={() => setSeen((before) => new Set(before).add(selectedItem.id))}
+        />
+      )}
       {confirmDialog}
       {/* Filter & Search Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1551,6 +1567,20 @@ function QuarantineQueueTab({
                     </div>
                   )}
 
+                  {hasApproverRole && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      <button type="button" onClick={() => setIsLooking(true)} className="g-btn-secondary">
+                        <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        Look at the content
+                      </button>
+                      <span role="status" className="text-[11px] text-[var(--color-muted)]">
+                        {seen.has(selectedItem.id)
+                          ? 'You have seen all of it.'
+                          : 'The text as it would leave, with what needs a second look.'}
+                      </span>
+                    </div>
+                  )}
+
                   {/* Justification */}
                   <div className="space-y-1">
                     <label
@@ -1653,6 +1683,12 @@ function QuarantineQueueTab({
                         {selectedItem.reviewed_at ? formatTimestamp(selectedItem.reviewed_at) : '—'}
                       </span>
                     </div>
+                    {selectedItem.approvals.at(-1)?.looked_at && (
+                      <div className="text-[11px] text-[var(--color-muted)]">
+                        Looked at the content{' '}
+                        {formatTimestamp(selectedItem.approvals.at(-1)?.looked_at ?? '')}
+                      </div>
+                    )}
                     {selectedItem.urgent_override && (
                       <div className="text-[11px] font-medium text-[var(--verdict-suspicious)]">
                         Urgent / out-of-hours override logged

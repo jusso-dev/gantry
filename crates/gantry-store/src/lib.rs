@@ -8,6 +8,7 @@ pub mod events;
 pub mod filestore;
 mod hunts;
 mod look_back;
+mod looks;
 pub mod query;
 mod query_dates;
 mod rekey;
@@ -167,6 +168,7 @@ impl Storage {
             }
         }
         self.db.forget_hunts(now)?;
+        self.db.forget_looks()?;
         self.db.empty_write_ahead_log();
         Ok(report)
     }

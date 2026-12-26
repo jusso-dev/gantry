@@ -8,6 +8,7 @@ pub mod hunt;
 pub mod ingest;
 pub mod lists;
 pub mod look_back;
+pub mod look_inside;
 pub mod mcp;
 pub mod openapi;
 pub mod safe_text;
@@ -171,6 +172,10 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/api/v4/transfer/quarantine/{id}",
             get(transfers::get_quarantine),
+        )
+        .route(
+            "/api/v4/transfer/quarantine/{id}/content",
+            get(look_inside::look_inside),
         )
         .route(
             "/api/v4/transfer/quarantine/{id}/review",

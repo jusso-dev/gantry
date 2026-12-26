@@ -228,6 +228,17 @@ fn gatekeeper_and_transfer_paths() -> Value {
                 "responses": { "200": { "description": "TransferQuarantineItem" }, "404": { "description": "Not found" } }
             }
         },
+        "/api/v4/transfer/quarantine/{id}/content": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "The text of the file as it would leave, with what needs a second look (Approver/Admin only)",
+                "parameters": [
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer" } }
+                ],
+                "responses": { "200": { "description": "Pieces of text, what was found in them, labels, and hidden content" }, "403": { "description": "Approver required" }, "404": { "description": "Not found, or the file has been deleted" } }
+            }
+        },
         "/api/v4/transfer/quarantine/{id}/review": {
             "post": {
                 "tags": ["Cross-Domain Transfers & Shares"],

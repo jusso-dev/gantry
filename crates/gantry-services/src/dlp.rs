@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -3768,6 +3769,16 @@ fn scan_zip_member_bytes(
 // ============================================================================
 // Public Scan & Redaction Entrypoints
 // ============================================================================
+
+/// Where `text` has sensitive data, and the rule that found it. Stops at the most that a scan reports.
+pub fn places_in_text(text: &str, policy: &DlpPolicy) -> Vec<(Range<usize>, String)> {
+    let custom_rules = compile_custom_rules(policy);
+    let (spans, _) = scan_text_spans(text, "", policy, &custom_rules);
+    let spans = spans.into_iter();
+    spans
+        .map(|span| (span.start..span.end, span.rule_name))
+        .collect()
+}
 
 /// Scan raw bytes across supported formats (plain text/CSV/HTML/JSON/XML with UTF-8 or UTF-16
 /// with/without BOM, OOXML/ODF/ZIP archives validated via `open_zip_validated` under bounded

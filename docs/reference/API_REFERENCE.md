@@ -536,6 +536,7 @@ All of them but `/submit` take one file at a time, and refuse a request that has
 | 186 | DELETE | `/api/v4/hunt/{id}` | User | Hunt |
 | 187 | POST | `/api/v4/hunt/{id}/stop` | User | Hunt |
 | 188 | POST | `/api/v4/text` | User | Text of a file |
+| 189 | GET | `/api/v4/transfer/quarantine/{id}/content` | User with role `approver`, or effective admin | Transfers and quarantine |
 
 ---
 
@@ -5079,6 +5080,7 @@ Source: `crates/gantry-server/src/routes/transfers.rs`, with models in `crates/g
 | `allow_urgent_override` | bool | `true` | Cannot be `true` on `one-way-low-to-high`. Note: the serde default (`true`) differs from that preset's value (`false`). |
 | `max_target_classification` | string | `"TLP:RED"` | Trimmed. If non-empty, normalised through the marking engine on PUT. An empty string means no cap. |
 | `enforce_content_marking_match` | bool | `true` | Hold when an embedded marking exceeds the declared or target classification. |
+| `require_look_before_approval` | bool | `false` | Reviewers can approve a file only after they looked at all of its content (`GET /api/v4/transfer/quarantine/{id}/content`). When they did is recorded as `looked_at` in their decision. |
 | `dirty_words` | string[] | `[]` | Redacted (emptied) for non-effective-admin callers on list. |
 | `blocked_caveats` | string[] | `[]` | For example `AUSTEO`, `AGAO`, `REL TO`. Redacted for non-admins on list. |
 | `mip_label_map` | object (string → string) | `{}` | Maps a security label to a marking: one of Microsoft Purview by its ID or name, or one of STANAG 4774 by its policy and level, such as `NATO RESTRICTED`. A marking that does not exist is a 400. |
@@ -5427,6 +5429,33 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 - 404 `"Transfer '<id>' not found"`
 - 403 `"Insufficient classification clearance"`
 - 403 `"Insufficient permissions to view this quarantined transfer"`
+
+#### `GET /api/v4/transfer/quarantine/{id}/content`
+**Auth:** `CallerAuth` with `caller_can_approve` (effective admin or role `"approver"`), and clearance for the transfer. Whoever may not see the transfer gets a 404.
+
+**Purpose:** The text of the file as it would leave, with everything in it that needs a second look. If the file was cleaned, this is the cleaned file. Each request is written to the audit log (`transfer.look`), and without that there is no answer.
+
+**Query:** `offset`, the number of characters to pass over. An answer has up to 50,000 characters.
+
+**Response** (`api_response`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `sha256`, `size` | string, integer | Of the file that is shown |
+| `is_cleaned` | bool | Whether it is the cleaned file, or the one that was sent |
+| `pieces` | array | The text, cut where something was found: `{ text, kind?, what? }`. `kind` is `marking`, `word` (a word that the policy names; only administrators get these), or `sensitive`. |
+| `characters`, `offset`, `next_offset` | integer | `next_offset` is null at the end |
+| `found` | array | What was found in the whole text: `{ kind, what, count }` |
+| `labels` | string[] | [Security labels](../SECURITY_LABELS.md) in the file |
+| `orders` | string[] | Passages that tell an AI what to do |
+| `hidden` | array | What the file still holds and nobody sees: `{ what, words }` |
+| `hidden_before` | array | The same for the file that was sent, if it was cleaned |
+| `not_read` | string[] | What a person may see and the text does not have, such as text in pictures |
+| `picture` | string, null | The file as a `data:` address, if it is a cleaned picture |
+
+When the end was sent, the reviewer counts as having looked at this file. If the policy has `require_look_before_approval`, only then can they approve it.
+
+**Errors:** 403 `"Only reviewers may look at the content of a transfer"`; 404 `"Transfer '<id>' not found"` or `"The file of this transfer has been deleted"`.
 
 #### `POST /api/v4/transfer/quarantine/{id}/review`
 **Auth:** `CallerAuth` (an API key needs `W`). Checks run in this order:
@@ -8294,12 +8323,12 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
   - `ApiKeySecret`: header `X-Apikey`
   - `SessionCookie`: cookie `gantry_session`
 - `components.schemas`, 13 entries: `PolicyAction`, `CdrOutcome`, `CdrCatalogueEntry`, `SysPolicyLimits`, `CdrPolicy`, `CdrReportItem`, `ArchiveManifest`, `ArchiveMemberReport`, `CdrAnalysisReport`, `CdrProtectResponse`, `CdrProtectEnvelope`, `IcapStatus`, `McpJsonRpcRequest`
-- `paths`: **105 path keys and 125 operations**, merged from 7 builder functions. There are no duplicate keys.
+- `paths`: **106 path keys and 126 operations**, merged from 7 builder functions. There are no duplicate keys.
   - Paths with `"security": []`: the public share routes, `/auth/sso/providers`, the OIDC authorize and callback routes, `/healthz`, `/readyz`, `/openapi.json` and `/auth/login`.
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 153 `.route(` calls with 153 unique paths and 188 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 154 `.route(` calls with 154 unique paths and 189 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
 - **HTTP-method mismatches on the 105 shared paths:** none. Every method listed in the spec matches the router.

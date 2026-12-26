@@ -591,6 +591,9 @@ pub struct DirectionalPolicy {
     /// and hold transfers whose embedded marking exceeds the declared or target classification.
     #[serde(default = "default_true")]
     pub enforce_content_marking_match: bool,
+    /// Whether reviewers have to look at the content of a file before they can approve it.
+    #[serde(default)]
+    pub require_look_before_approval: bool,
     /// Agency-defined dirty-word / keyword list checked case-insensitively across all extracted text.
     #[serde(default)]
     pub dirty_words: Vec<String>,
@@ -644,6 +647,7 @@ impl DirectionalPolicy {
             allow_urgent_override: false,
             max_target_classification: default_max_target_classification(),
             enforce_content_marking_match: true,
+            require_look_before_approval: false,
             dirty_words: Vec::new(),
             blocked_caveats: Vec::new(),
             mip_label_map: BTreeMap::new(),
@@ -674,6 +678,7 @@ impl DirectionalPolicy {
             allow_urgent_override: true,
             max_target_classification: default_max_target_classification(),
             enforce_content_marking_match: true,
+            require_look_before_approval: false,
             dirty_words: Vec::new(),
             blocked_caveats: vec![
                 "AUSTEO".to_string(),
@@ -708,6 +713,7 @@ impl DirectionalPolicy {
             allow_urgent_override: true,
             max_target_classification: default_max_target_classification(),
             enforce_content_marking_match: true,
+            require_look_before_approval: false,
             dirty_words: Vec::new(),
             blocked_caveats: vec![
                 "AUSTEO".to_string(),
@@ -843,6 +849,9 @@ pub struct ApprovalDecision {
     pub urgent_override: bool,
     #[serde(default = "Utc::now")]
     pub decided_at: DateTime<Utc>,
+    /// When the reviewer last looked at the content of the file, as it would leave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_at: Option<DateTime<Utc>>,
 }
 
 /// A cross-domain transfer held in quarantine pending human approval, remediation, or release.

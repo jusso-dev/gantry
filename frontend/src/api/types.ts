@@ -827,6 +827,29 @@ export interface TextOfFile {
   not_read: string[];
 }
 
+export type SecondLook = 'marking' | 'word' | 'sensitive';
+
+/** What is in the file of a transfer, as it would leave. */
+export interface TransferContent {
+  sha256: string;
+  size: number;
+  /** Whether this is the cleaned file, or the one that was sent. */
+  is_cleaned: boolean;
+  pieces: Array<{ text: string; kind?: SecondLook; what?: string }>;
+  characters: number;
+  offset: number;
+  next_offset: number | null;
+  found: Array<{ kind: SecondLook; what: string; count: number }>;
+  labels: string[];
+  orders: string[];
+  hidden: Array<{ what: string; words: number }>;
+  /** What the file that was sent held and nobody saw. */
+  hidden_before: Array<{ what: string; words: number }>;
+  not_read: string[];
+  /** The file itself, if it is a picture. */
+  picture: string | null;
+}
+
 /** How often a file went out, on its own or in others, by what the receivers got of it. */
 export interface WentOut {
   sha256: string;

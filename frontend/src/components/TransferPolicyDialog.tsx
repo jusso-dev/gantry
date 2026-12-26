@@ -36,6 +36,8 @@ function weakened(before: TransferPolicy, after: TransferPolicy): string[] {
     lost.push(
       `${after.required_approvals} instead of ${before.required_approvals} people have to approve.`
     );
+  if (off('require_look_before_approval'))
+    lost.push('Reviewers may approve a file without looking at its content.');
   if (on('allow_urgent_override')) lost.push('Administrators may release files against this policy.');
   if (off('require_cdr_before_release')) lost.push('Files are released without being cleaned.');
   if (off('require_dlp_clean')) lost.push('Files with sensitive data are no longer held.');
@@ -347,6 +349,12 @@ export function TransferPolicyDialog({
                 className="g-input w-24!"
               />
             </Field>
+            <CheckField
+              label="Reviewers have to look at the content first"
+              hint="They can approve a file only after Gantry showed them all of its text, as it would leave. When they looked is recorded with their decision."
+              checked={draft.require_look_before_approval}
+              onChange={(v) => set('require_look_before_approval', v)}
+            />
             <CheckField
               label="Administrators may release files against this policy"
               hint={

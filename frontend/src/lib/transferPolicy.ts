@@ -19,6 +19,7 @@ export interface TransferPolicy {
   /** Empty if there is no limit. */
   max_target_classification: string;
   enforce_content_marking_match: boolean;
+  require_look_before_approval: boolean;
   /** Only administrators get these three. */
   dirty_words: string[];
   blocked_caveats: string[];
@@ -51,6 +52,7 @@ export function readTransferPolicy(raw: unknown): TransferPolicy {
     allow_urgent_override: asBoolean(o.allow_urgent_override),
     max_target_classification: asString(o.max_target_classification),
     enforce_content_marking_match: asBoolean(o.enforce_content_marking_match, true),
+    require_look_before_approval: asBoolean(o.require_look_before_approval, false),
     dirty_words: asStringArray(o.dirty_words),
     blocked_caveats: asStringArray(o.blocked_caveats),
     decryption_passwords: asStringArray(o.decryption_passwords),

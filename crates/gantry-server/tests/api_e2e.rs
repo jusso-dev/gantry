@@ -1034,7 +1034,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
             .as_array()
             .unwrap()
             .len(),
-        20
+        21
     );
 
     let (st, _, cls) = h
