@@ -17,7 +17,7 @@ export const PAGES: DocPage[] = [
         heading: 'Before you start',
         paragraphs: [
           'Clean file runs Content Disarm and Reconstruction (CDR) on one file at a time and returns the result straight away. The rebuilt file is kept only in your browser tab; Gantry does not store the file or create a submission. A CDR telemetry event is still sent to any configured SIEM sinks.',
-          'The drop zone accepts PDF, Office, Visio, OLE2, EPUB, HTML/SVG, images, and ZIP/7z/TAR archives. Gantry identifies the file from its content and name, so you can drop any file; types that no CDR engine handles come back as `Unsupported`. Uploads are limited to 100 MiB.',
+          'The drop zone accepts PDF, Office, Visio, OLE2, EPUB, HTML/SVG, images, and ZIP/7z/TAR archives. Gantry identifies the file from its content and name, so you can drop any file; for types that no CDR engine handles it says `Gantry cannot clean this kind of file`. Uploads are limited to 100 MiB.',
         ],
         bullets: [
           'PDF (`.pdf`): rebuilds the reachable object graph; JavaScript, actions, forms, embedded files, links, signatures and metadata are handled according to the policy.',
@@ -63,7 +63,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'tip',
           title: 'Check exactly what a policy does',
-          body: 'Click `Inspect rules` under the policy name to open it on the Policies page (`/manage/policies`). Administrators can tune or clone policies there.',
+          body: 'Click `Policies` at the top to open the Policies page (`/manage/policies`), which has the rules of every policy. Administrators can tune or clone policies there.',
         },
       },
       {
@@ -77,20 +77,20 @@ export const PAGES: DocPage[] = [
             actionTo: '/clean',
           },
           {
+            title: 'Choose the file',
+            body: 'Drop a file on the drop zone or click it to choose one. Only one file is used.',
+          },
+          {
             title: 'Select a policy',
             body: 'Pick a policy in the `Policy` select (default `default`).',
           },
           {
-            title: 'Choose the file',
-            body: 'Drop a file on the drop zone or click it to browse. Only one file is used. The action row reads `Ready to apply <policy> policy to <file>.`',
-          },
-          {
-            title: 'Click Clean & rebuild',
-            body: 'The button shows `Rebuilding…` while the server works. The four-stage strip (`Inspect`, `Sanitise`, `Rebuild`, `Deliver`) is animated by the browser and does not show real server progress.',
+            title: 'Click Clean file',
+            body: 'The button shows `Cleaning…` while the server works.',
           },
           {
             title: 'Read the outcome and download',
-            body: 'Check the outcome label (see below). If it is `Sanitised` or `Clean`, click `Download clean file`. If the request fails, a red toast shows the server message (for example `CDR policy \'<name>\' not found`) and the strip resets.',
+            body: 'Check the outcome (see below). If it is `Cleaned` or `Nothing to take out`, click `Download clean file`. If the request fails, a red toast shows the server message (for example `CDR policy \'<name>\' not found`).',
           },
         ],
       },
@@ -102,28 +102,28 @@ export const PAGES: DocPage[] = [
           rows: [
             {
               cells: [
-                '`Sanitised`',
+                '`Cleaned`',
                 'Active content was removed and the file was rebuilt. Toast: `Rebuilt "<name>". Taken out: <n>`.',
-                'Download the clean file. Review `Sanitisation items` on the `Summary` tab to see what was removed.',
+                'Download the clean file. Review `Taken out` on the `What changed` tab to see what was removed.',
               ],
             },
             {
               cells: [
-                '`Clean`',
-                'The file was verified structurally clean. Toast: `Verified "<name>" clean — ready for delivery`.',
+                '`Nothing to take out`',
+                'The file has nothing that the policy removes. Toast: `Nothing to take out of "<name>"`.',
                 'Download the clean file.',
               ],
             },
             {
               cells: [
-                '`Disallowed`',
+                '`Blocked by the policy`',
                 'The policy blocked the file, or an engine limit was hit (for example the file is larger than the policy’s `Max Input Size`). No file is returned.',
-                'Read `Issue items` for the cause. Try a less restrictive policy, or supply a password if the file is encrypted.',
+                'Read `Why it is blocked` for the cause. Try a less restrictive policy, or supply a password if the file is encrypted.',
               ],
             },
             {
               cells: [
-                '`Unsupported`',
+                '`Gantry cannot clean this kind of file`',
                 'No CDR engine can rebuild this format. No file is returned.',
                 'Analyse the file on Submit instead.',
               ],
@@ -139,15 +139,15 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Run the file without a password',
-            body: 'The result is `Disallowed` with an issue such as `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`. The password box is highlighted and reads `File is encrypted — enter password and re-run to decrypt & disarm in memory.`',
+            body: 'The result is `Blocked by the policy` with a code such as `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`. Under the password box it says `The file is locked. Enter its password and try again.`',
           },
           {
             title: 'Enter the password',
             body: 'Type it into `File password (optional)`. Use the eye button to check it. The password is used only in memory and is never stored.',
           },
           {
-            title: 'Click Clean & rebuild again',
-            body: 'With the right password the file is decrypted and disarmed (`Sanitised` or `Clean`). With a wrong password, or a password over 256 characters (ignored without an error), it stays `Disallowed`.',
+            title: 'Click Clean file again',
+            body: 'With the right password the file is decrypted and disarmed (`Cleaned` or `Nothing to take out`). With a wrong password, or a password over 256 characters (ignored without an error), it stays `Blocked by the policy`.',
           },
         ],
       },
@@ -155,17 +155,17 @@ export const PAGES: DocPage[] = [
         id: 'archives',
         heading: 'Clean an archive',
         paragraphs: [
-          'The policy’s archive settings apply: recursion, depth, file count, size, executables, path normalisation and what to do with a disallowed member. The `Summary` tab adds `Archive manifest` and `Archive members` panels. Members renamed for path safety show `Path normalised: <original>`; blocked members appear under `Failed or disallowed entries` with a reason. The downloaded archive contains a `manifest.json` and `.txt` placeholders when the policy enables them.',
+          'The policy’s archive settings apply: recursion, depth, file count, size, executables, path normalisation and what to do with a disallowed member. The `What changed` tab adds `Archive manifest` and `Files in the archive` panels. Members renamed for path safety show `Path normalised: <original>`; blocked members appear under `Failed or disallowed entries` with a reason. The downloaded archive contains a `manifest.json` and `.txt` placeholders when the policy enables them.',
         ],
       },
       {
         id: 'report-tabs',
         heading: 'Read and keep the report',
         bullets: [
-          '`Summary`: archive panels (if any) and five item tables: `Sanitisation items`, `Allowed items`, `Remedy items`, `Issue items` and `Content items`. Item IDs are the permanent CDR catalogue IDs listed on the Policies page.',
-          '`XML report`: the raw XML analysis report, with `Copy XML`.',
-          '`JSON report`: the report object, with `Copy JSON`.',
-          'The `XML report` and `JSON report` buttons in the outcome card save the reports as files named `<original name>.analysis-report.xml` and `.json`.',
+          '`What changed`: archive panels (if any) and up to four tables: `Taken out`, `Left in, because the policy allows it`, `Repaired` and `Why it is blocked`. The Policies page explains the codes under `All codes`.',
+          '`XML report`: the raw XML analysis report, with `Copy XML` and `Download`.',
+          '`JSON report`: the report object, with `Copy JSON` and `Download`.',
+          'The two `Download` buttons save the reports as files named `<original name>.analysis-report.xml` and `.json`.',
           'Click `Clear` to start again. The selected policy and password are kept.',
         ],
       },
@@ -215,15 +215,15 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Set the parameters',
-            body: 'Optionally add a `Description` and, for encrypted PDF/ZIP/7z files, a password. Choose `Classification` (default: your own default marking, which is your clearance unless somebody changed it), `TTL (days)` (default `30`) and `Max extraction depth` (default `5`, server range 1–10).',
+            body: 'Optionally add a description and, for encrypted PDF/ZIP/7z files, a password. Choose `Classification` (default: your own default marking, which is your clearance unless somebody changed it), `Days to keep it` (default `30`) and, under `More options`, `Archives in archives to open` (default `5`, server range 1–10).',
           },
           {
             title: 'Choose the scan flags',
-            body: '`Deep scan` (off) stops a safelisted file from being dropped early, so every service still runs. `Ignore cache` (off) re-runs services instead of reusing earlier results. `Generate alert` is on by default and creates an alert whatever the score.',
+            body: 'Under `More options`: `Scan files on the safelist too` (off) stops a safelisted file from being dropped early, so every service still runs. `Scan again, even if the result is known` (off) re-runs services instead of reusing earlier results. `Raise an alert if it is malicious` is on by default and creates an alert whatever the score.',
           },
           {
             title: 'Pick services and start',
-            body: 'All enabled services are ticked by default. Click `Start analysis`. On success a toast shows `Submission created (<sid>)` and the submission page opens and updates live. If you are not cleared for the chosen classification, the toast reads `Insufficient classification clearance`.',
+            body: 'All enabled services are ticked by default; `Services` under `More options` changes that. Click `Start analysis`. On success a toast shows `Submission created (<sid>)` and the submission page opens and updates live. If you are not cleared for the chosen classification, the toast reads `Insufficient classification clearance`.',
           },
         ],
         callout: {
@@ -238,15 +238,15 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Check the score and verdict',
-            body: 'The header shows `max_score` and a verdict: `SAFE` (below 0), `INFO` (0–99), `SUSPICIOUS` (100–499), `MALICIOUS` (500–999) or `HIGHLY MALICIOUS` (1000 and above). While the state is **Analyzing** the page updates over a WebSocket and polls every 3 seconds.',
+            body: 'The header shows `max_score` and a verdict: `SAFE` (below 0), `INFO` (0–99), `SUSPICIOUS` (100–499), `MALICIOUS` (500–999) or `HIGHLY MALICIOUS` (1000 and above). While it says **Analysing** the page updates over a WebSocket and polls every 3 seconds.',
           },
           {
             title: 'Use the Detection summary',
-            body: 'Click a MITRE ATT&CK technique, heuristic or extracted IOC chip to highlight the files and result sections that produced it. You can select several; `Clear highlight` resets them.',
+            body: 'Click a MITRE ATT&CK technique, heuristic or indicator chip to highlight the files and result sections that produced it. You can select several; `Clear highlight` resets them.',
           },
           {
-            title: 'Walk the File tree',
-            body: 'Extracted children (archive members, decoded payloads) are nested under their parent with their own score. Click a file to load it in the inspector.',
+            title: 'Walk the files',
+            body: 'Under `Files`, extracted children (archive members, decoded payloads) are nested under their parent with their own score. Click a file to load it in the inspector.',
           },
           {
             title: 'Inspect the file',
@@ -254,7 +254,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Download or act on the file',
-            body: 'Use `Raw`, `ZIP` (password `infected`) or `CaRT` to download the sample, or `CDR Disarm` to preview and download a clean copy under the `default` policy. `Badlist` and `Safelist` add the hash to a list, but only administrators can save; other users get `Administrator privileges required`.',
+            body: 'Use `Download` to get the sample as a ZIP (password `infected`), as CaRT or as it is, or `Clean file` to preview and download a clean copy under the `default` policy. Administrators can add the hash to a list with `Add to badlist` and `Add to safelist`.',
           },
         ],
       },
@@ -262,7 +262,7 @@ export const PAGES: DocPage[] = [
         id: 'triage-alerts',
         heading: 'Triage the alert',
         paragraphs: [
-          'An alert is created when a submission was made with `Generate alert` ticked (the Submit default), or when its score reaches the alert threshold (default 500, `--alert-threshold` / `GANTRY_ALERT_THRESHOLD`). With the default Submit settings, low-scoring submissions also create alerts.',
+          'An alert is created when a submission was made with `Raise an alert if it is malicious` ticked (the Submit default), or when its score reaches the alert threshold (default 500, `--alert-threshold` / `GANTRY_ALERT_THRESHOLD`). With the default Submit settings, low-scoring submissions also create alerts.',
         ],
         steps: [
           {
@@ -273,11 +273,11 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Open an alert in the drawer',
-            body: 'Click a row. In the drawer, click `Claim ownership`, then set `Status` (`ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS`) and `Priority` (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`).',
+            body: 'Click a row. In the drawer, click `Claim ownership`, then set `Status` (`Assess`, `Triaged`, `Malicious`, `Non-malicious`) and `Priority` (`Low`, `Medium`, `High`, `Critical`).',
           },
           {
             title: 'Record your verdict and labels',
-            body: 'Click `Malicious (N)` or `Non-Malicious (N)` to vote; voting does not change the status or the score. Add labels such as `PHISHING` (stored in upper case). Click `Submission` to return to the full analysis.',
+            body: 'Next to `Your verdict`, click `Malicious (N)` or `Not malicious (N)` to vote; voting does not change the status or the score. Add labels such as `PHISHING` (stored in upper case). Click `Submission` to return to the full analysis.',
           },
           {
             title: 'Search across everything with /',
@@ -289,7 +289,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'warn',
           title: 'Critical alerts are hidden by the verdict filter',
-          body: 'The `All Verdicts` select has no option for `highly_malicious`, so alerts scoring 1000 or more appear only under "All". Search `verdict:highly_malicious` or `score:[1000 TO *]` to find them. List and search failures on the Alerts page are not reported; press `Refresh` if the table looks stale.',
+          body: 'The verdict select has no option for `highly_malicious`, so alerts scoring 1000 or more appear only under `Any verdict`. Search `verdict:highly_malicious` or `score:[1000 TO *]` to find them.',
         },
       },
     ],
@@ -318,9 +318,9 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout',
         bullets: [
-          'Page header: title `Clean file`, subtitle `Strip active content and rebuild files by policy.`, and a `Manage policies` button (to `/manage/policies`).',
-          '`File sanitization` panel: the `Policy` select; a `<name> — <description>` line with `Inspect rules` (only when the server returned a description); the drop zone; the `File password (optional)` box; the action row with a status sentence, `Clear` and `Clean & rebuild`; and the four-stage strip `Inspect`, `Sanitise`, `Rebuild`, `Deliver` (shows `<n> ms` on `Deliver` after a run).',
-          'Outcome report, after a successful response: the outcome summary card with download buttons and two rows of metrics, then the report tabs `Summary` (with a count badge), `XML report` and `JSON report`.',
+          'Page header: title `Clean file` and a `Policies` button (to `/manage/policies`).',
+          'File panel: the drop zone; the `Policy` select, with the description of the policy as its tooltip; the `File password (optional)` box; and the action row with `Clear` and `Clean file`.',
+          'Outcome report, after a successful response: the outcome card with `Download clean file`, then the report tabs `What changed`, `XML report` and `JSON report`.',
         ],
       },
       {
@@ -331,7 +331,7 @@ export const PAGES: DocPage[] = [
           rows: [
             {
               cells: [
-                '`Manage policies`',
+                '`Policies`',
                 'Link button',
                 'Opens `/manage/policies`.',
               ],
@@ -341,22 +341,15 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Policy`',
-                'Every policy from the server, built-ins first, then by name. Default `default` (or the first policy if there is no `default`). If the list fails or is empty: `default`, `strict`, `permissive`.',
-                'Sent as the `policy` query parameter. Changing it does not clear an existing result.',
-              ],
-            },
-            {
-              cells: [
-                '`Inspect rules`',
-                'Link',
-                'Opens `/manage/policies?policy=<selected>`.',
+                'Every policy from the server, built-ins first, then by name. Default `default`, or the policy in the address (`/clean?policy=<name>`); if the server does not have it, the first policy. If the list fails or is empty: `default`, `strict`, `permissive`.',
+                'Sent as the `policy` query parameter. Changing it clears an existing result.',
               ],
             },
             {
               cells: [
                 'Drop zone',
-                'Click, Enter/Space or drag and drop. Text: `Drop a file here, or click to browse`.',
-                'Single file; only the first dropped file is used. The browse dialog is filtered to 66 extensions; drag and drop is not filtered. Choosing a file clears any previous result.',
+                'Click, Enter/Space or drag and drop. Text: `Drop a file here, or click to choose one`.',
+                'Single file; only the first dropped file is used. The browse dialog is filtered to 76 extensions; drag and drop is not filtered. Choosing a file clears any previous result.',
               ],
             },
             {
@@ -377,12 +370,12 @@ export const PAGES: DocPage[] = [
               cells: [
                 '`Clear`',
                 'Shown only when a file is selected; disabled while processing',
-                'Clears the file, result, strip and elapsed time. The policy and password are kept.',
+                'Clears the file and the result. The policy and password are kept.',
               ],
             },
             {
               cells: [
-                '`Clean & rebuild` / `Rebuilding…`',
+                '`Clean file` / `Cleaning…`',
                 'Disabled with no file or while processing',
                 'Sends `POST /api/v4/cdr/protect/?policy=<name>&format=json` as `multipart/form-data` with a `bin` part and optional `password`.',
               ],
@@ -396,23 +389,16 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                '`Blocked — download disabled` / `Unsupported — not rebuilt`',
-                'Badges, not buttons',
-                'Shown for `Disallowed` and `Unsupported` outcomes.',
-              ],
-            },
-            {
-              cells: [
-                '`XML report` / `JSON report` (card buttons)',
-                'XML shown when an XML report is present; JSON always shown with a result',
-                'Save `<original name>.analysis-report.xml` or `.json`.',
-              ],
-            },
-            {
-              cells: [
-                '`Summary` / `XML report` / `JSON report` tabs',
-                '`Summary` is selected after each run',
+                '`What changed` / `XML report` / `JSON report` tabs',
+                '`What changed` is selected after each run',
                 'Switch the report panel.',
+              ],
+            },
+            {
+              cells: [
+                '`Download` (`XML report` and `JSON report` tabs)',
+                '—',
+                'Save `<original name>.analysis-report.xml` or `.json`.',
               ],
             },
             {
@@ -429,77 +415,33 @@ export const PAGES: DocPage[] = [
         id: 'outcomes',
         heading: 'Outcomes',
         table: {
-          headers: ['Outcome', 'Label and headline', 'Colour', 'Clean file returned'],
+          headers: ['Outcome', 'Label', 'Colour', 'Clean file returned'],
           rows: [
-            { cells: ['`sanitised`', '`Sanitised` · `Active content removed and file rebuilt`', 'Teal', 'Yes'] },
-            { cells: ['`clean`', '`Clean` · `File verified structurally clean`', 'Green', 'Yes'] },
-            { cells: ['`disallowed`', '`Disallowed` · `File blocked by active CDR policy`', 'Red', 'No'] },
-            {
-              cells: [
-                '`unsupported` (and any other value)',
-                '`Unsupported` · `Format not supported for structural reconstruction`',
-                'Amber',
-                'No',
-              ],
-            },
+            { cells: ['`sanitised`', '`Cleaned`', 'Teal', 'Yes'] },
+            { cells: ['`clean`', '`Nothing to take out`', 'Green', 'Yes'] },
+            { cells: ['`disallowed`', '`Blocked by the policy`', 'Red', 'No'] },
+            { cells: ['`unsupported` (and any other value)', '`Gantry cannot clean this kind of file`', 'Amber', 'No'] },
           ],
         },
       },
       {
         id: 'metrics',
-        heading: 'Outcome summary metrics',
-        paragraphs: [
-          'Under the headline is the line `Policy <name> · Engine <engine> · <n> sanitised, <n> allowed, <n> remedies, <n> issues`, followed by eight metric cells.',
-        ],
+        heading: 'Outcome card',
         table: {
-          headers: ['Cell', 'Content'],
+          headers: ['Field', 'Content'],
           rows: [
+            { cells: ['`Name`', 'The name of the rebuilt file. If there is none, the original name.'] },
             {
               cells: [
-                '`Size (original → rebuilt)`',
-                '`<original> → <rebuilt>` and `Delta: +<n>`, `-<n>` or `0 B`, in 1024-based units.',
+                '`Size`',
+                '`<original> → <rebuilt>` in 1024-based units. If there is no rebuilt file, only the original size.',
               ],
             },
+            { cells: ['`SHA-256 before`', 'The hash of the original file, with a copy button.'] },
             {
               cells: [
-                '`Rebuilt output & MIME`',
-                'The rebuilt file name, or `None (blocked by policy)` / `Not rebuilt (unsupported)`, with the MIME type underneath (default `application/octet-stream`).',
-              ],
-            },
-            {
-              cells: [
-                '`Original SHA-256`',
-                'First 22 characters and `…`, a copy button, and `Elapsed: <n> ms`.',
-              ],
-            },
-            {
-              cells: [
-                '`Rebuilt SHA-256`',
-                'Truncated hash (copy button for Sanitised or Clean only), or `None (blocked)` / `Not rebuilt (unsupported)`. Sub-line: `Digest changed (reconstructed)`, `Digest identical (clean)`, `No output emitted (disallowed)`, `Not rebuilt (unsupported)` or `No output emitted`.',
-              ],
-            },
-            {
-              cells: [
-                '`Result code`',
-                '`<code> · <label>`, for example `48 · Sanitised` (see the table below).',
-              ],
-            },
-            {
-              cells: [
-                '`Complexity`',
-                '`log10(object count)` to two decimal places, capped at 10.00, or `—`.',
-              ],
-            },
-            {
-              cells: [
-                '`Applied policy`',
-                'Policy name and source: `(Default)`, `(Named)`, `(Dynamic)` or `(Fallback)`. `Fallback` means no `default` policy was stored and the engine’s built-in preset was used.',
-              ],
-            },
-            {
-              cells: [
-                '`Detection method`',
-                'How the file type was detected, in title case (for example `Content Heuristic`), with the detected type in brackets.',
+                '`SHA-256 after`',
+                'The hash of the rebuilt file, with a copy button. Only when there is a rebuilt file.',
               ],
             },
           ],
@@ -508,6 +450,7 @@ export const PAGES: DocPage[] = [
       {
         id: 'result-codes',
         heading: 'Result codes',
+        paragraphs: ['The XML and JSON reports have a result code. Possible codes:'],
         table: {
           headers: ['Code', 'Label'],
           rows: [
@@ -536,47 +479,21 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'summary-tab',
-        heading: 'Summary tab',
+        heading: 'What changed tab',
         paragraphs: [
-          'The tab badge is the total number of report items plus archive members. Panels appear in this order: `Archive manifest` (only when the report has one: `Rebuilt entries` and `Failed or disallowed entries`), `Archive members` (only when there are members; columns `Member path`, `Engine / type`, `Outcome`, `Size (orig → clean)`, `Sanitised / issues`), then five item tables that are always shown.',
-          'Each item table has the columns `ID` (`#<item_id>`), `Code`, `Severity`, `Location`, `Description`, `Count` (`×<n>`) and `Action`. Item IDs are the permanent catalogue IDs shown on the Policies page; when reading a table, rely on the code rather than the number.',
+          'Panels appear in this order, each only when it has something to list: `Archive manifest` (`Rebuilt entries` and `Failed or disallowed entries`), `Files in the archive` (columns `Name`, `Type`, `Result`, `Size`, `Findings`), then up to four item tables.',
+          'Each item table has the columns `What` (the description, followed by `(<n> times)` if there is more than one), `Where`, `Risk` and `Code`. `All codes` on the Policies page explains every code.',
         ],
         table: {
-          headers: ['Table', 'Contains', 'Empty text'],
+          headers: ['Table', 'Contains'],
           rows: [
+            { cells: ['`Taken out`', 'What was removed, such as macros, scripts and external references.'] },
+            { cells: ['`Left in, because the policy allows it`', 'What the policy explicitly permits.'] },
+            { cells: ['`Repaired`', 'Repairs to the structure of the file.'] },
             {
               cells: [
-                '`Sanitisation items`',
-                'Active threats, macros, scripts or external references removed.',
-                '`No active threat elements required sanitisation.`',
-              ],
-            },
-            {
-              cells: [
-                '`Allowed items`',
-                'Constructs explicitly permitted by the policy.',
-                '`No policy-allowed constructs recorded.`',
-              ],
-            },
-            {
-              cells: [
-                '`Remedy items`',
-                'Structural repairs, metadata stripping or format normalisations.',
-                '`No structural remedies were required.`',
-              ],
-            },
-            {
-              cells: [
-                '`Issue items`',
-                'Policy violations, malformed structures or blocked elements.',
-                '`No policy violations or structural issues recorded.`',
-              ],
-            },
-            {
-              cells: [
-                '`Content items`',
-                'Structural content elements inspected inside the file.',
-                '`No additional structural content items reported.`',
+                '`Why it is blocked`',
+                'What the policy does not allow, malformed structures, and limits that were hit.',
               ],
             },
           ],
@@ -586,33 +503,16 @@ export const PAGES: DocPage[] = [
         id: 'xml-json-tabs',
         heading: 'XML report and JSON report tabs',
         bullets: [
-          '`XML report`: panel `XML analysis report` with `Copy XML` and the raw XML. If none was returned the block shows `<!-- No XML report returned -->`.',
-          '`JSON report`: panel `JSON analysis report` with `Copy JSON` and the pretty-printed report object.',
+          '`XML report`: the raw XML, with `Copy XML` and `Download`. If none was returned the block shows `<!-- No XML report returned -->`.',
+          '`JSON report`: the pretty-printed report object, with `Copy JSON` and `Download`.',
         ],
       },
       {
         id: 'encrypted-prompt',
         heading: 'Encrypted-file prompt',
         paragraphs: [
-          'If the outcome is `disallowed` and an issue has the code `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`, or a description containing "password" or "encrypted", the password box is highlighted and its help text changes to `File is encrypted — enter password and re-run to decrypt & disarm in memory.`',
+          'If the outcome is `disallowed` and an issue has the code `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`, or a description containing "password" or "encrypted", `The file is locked. Enter its password and try again.` appears under the password box.',
         ],
-      },
-      {
-        id: 'strip-states',
-        heading: 'Pipeline strip',
-        paragraphs: [
-          'The strip is drawn by the browser and does not report server progress. Elapsed time is the server’s processing time, or the time measured by the browser if the server did not report one.',
-        ],
-        table: {
-          headers: ['Situation', 'Strip behaviour'],
-          rows: [
-            { cells: ['During a run', '`Inspect` active at once, `Sanitise` after 120 ms, `Rebuild` after 280 ms, until the response arrives.'] },
-            { cells: ['Sanitised or Clean', 'All four stages show a tick.'] },
-            { cells: ['Disallowed', '`Inspect` ticked, `Sanitise` shows a red block icon, the rest stay idle.'] },
-            { cells: ['Unsupported', 'Only `Inspect` is ticked.'] },
-            { cells: ['Request error', 'The strip resets to idle.'] },
-          ],
-        },
       },
       {
         id: 'flow-sanitise',
@@ -620,33 +520,33 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Open the page and pick a policy',
-            body: 'Open Sanitize & transfer → Clean file and choose a `Policy`. Optionally click `Inspect rules`.',
+            body: 'Open Sanitize & transfer → Clean file and choose a `Policy`.',
             actionLabel: 'Open Clean file',
             actionTo: '/clean',
           },
           {
             title: 'Choose the file',
-            body: 'Drop it or click to browse. The action row reads `Ready to apply <policy> policy to <file>.`',
+            body: 'Drop it on the drop zone, or click to choose one.',
           },
           {
             title: 'Run',
-            body: 'Click `Clean & rebuild`. The button shows `Rebuilding…`.',
+            body: 'Click `Clean file`. The button shows `Cleaning…`.',
           },
           {
-            title: 'Sanitised result',
+            title: 'Cleaned',
             body: 'Green toast `Rebuilt "<sanitized filename>". Taken out: <n>`. Click `Download clean file`.',
           },
           {
-            title: 'Clean result',
-            body: 'Green toast `Verified "<original filename>" clean — ready for delivery`. `Download clean file` is available.',
+            title: 'Nothing to take out',
+            body: 'Green toast `Nothing to take out of "<original filename>"`. `Download clean file` is available.',
           },
           {
-            title: 'Disallowed result',
-            body: 'Red toast `File disallowed by "<policy>" CDR policy`. No file is returned. Read `Issue items` for the cause (policy rule, `9001 SYS-TOOLARGE` for files over `Max Input Size`, or other engine limits `9003`–`9005`). Choose a less restrictive policy and run again.',
+            title: 'Blocked by the policy',
+            body: 'Red toast `The policy "<policy>" does not allow this file`. No file is returned. Read `Why it is blocked` for the cause (policy rule, `9001 SYS-TOOLARGE` for files over `Max Input Size`, or other engine limits `9003`–`9005`). Choose a less restrictive policy and run again.',
           },
           {
-            title: 'Unsupported result',
-            body: 'Toast `Format is not supported by structural CDR`. No file is returned. Use Submit to analyse the file instead.',
+            title: 'A kind that Gantry cannot clean',
+            body: 'Toast `Gantry cannot clean this kind of file`. No file is returned. Use Submit to analyse the file instead.',
             actionLabel: 'Open Submit',
             actionTo: '/submit',
           },
@@ -658,7 +558,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Run without a password',
-            body: 'The result is `Disallowed` with `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`, and the password box is highlighted.',
+            body: 'The result is `Blocked by the policy` with `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`, and under the password box it says that the file is locked.',
           },
           {
             title: 'Type the password',
@@ -666,7 +566,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Run again',
-            body: 'Click `Clean & rebuild`. The right password gives `Sanitised` or `Clean`; a wrong one leaves it `Disallowed`.',
+            body: 'Click `Clean file`. The right password gives `Cleaned` or `Nothing to take out`; a wrong one leaves it `Blocked by the policy`.',
           },
         ],
       },
@@ -680,7 +580,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Review the members',
-            body: 'The `Summary` tab adds `Archive manifest` and `Archive members`. Renamed members show `Path normalised: <original>`; blocked members are listed under `Failed or disallowed entries` with a reason.',
+            body: 'The `What changed` tab adds `Archive manifest` and `Files in the archive`. Renamed members show `Path normalised: <original>`; blocked members are listed under `Failed or disallowed entries` with a reason.',
           },
           {
             title: 'Download the rebuilt archive',
@@ -692,7 +592,7 @@ export const PAGES: DocPage[] = [
         id: 'errors',
         heading: 'Request failures',
         paragraphs: [
-          'On any request error the strip resets and a red toast shows the server message, or `CDR rebuild request failed`.',
+          'On any request error a red toast shows the server message, or `The file could not be cleaned`.',
         ],
         table: {
           headers: ['Cause', 'Status and message'],
@@ -713,9 +613,9 @@ export const PAGES: DocPage[] = [
         table: {
           headers: ['State', 'What you see'],
           rows: [
-            { cells: ['Initial', 'Empty drop zone, `Select a file to rebuild with the active policy.`, `Clean & rebuild` disabled, no report.'] },
-            { cells: ['File selected', 'File name and size, `Ready to apply …`, `Clear` visible, `Clean & rebuild` enabled.'] },
-            { cells: ['Processing', '`Rebuilding…` with a spinner; `Clean & rebuild` and `Clear` disabled.'] },
+            { cells: ['Initial', 'Empty drop zone, `Clean file` disabled, no report.'] },
+            { cells: ['File selected', 'File name and size, `Clear` visible, `Clean file` enabled.'] },
+            { cells: ['Processing', '`Cleaning…` with a spinner; `Clean file` and `Clear` disabled.'] },
             { cells: ['Result', 'Outcome report and a toast (toasts close after 4.5 seconds).'] },
             { cells: ['Policy list unavailable', 'Silent. The select offers `default`, `strict` and `permissive`; if one of those does not exist on the server, running returns 404.'] },
             { cells: ['Permission denied', 'Not applicable to signed-in users. An API key without `W` gets 403.'] },
@@ -741,7 +641,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Submit (/submit)',
     summary:
-      'Every control on the Submit page: intake tabs, submission parameters, scan flags, service selection, and what happens on success and failure.',
+      'Every control on the Submit page: intake tabs, parameters, scan flags, services, and what happens on success and failure.',
     primaryAction: { label: 'Open Submit', to: '/submit' },
     sections: [
       {
@@ -756,11 +656,10 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout',
         bullets: [
-          'Title `Submit`, subtitle "Upload files or submit a URL, SHA-256 hash, or snippet."',
-          'Left column: the intake panel with tabs `File upload` (default) and `URL, hash, or text`, then the `Submission parameters` panel.',
-          'Right column: the `Service selection` panel, then the `Start analysis` button.',
-          '`File upload` tab: drop zone "Drop files here for analysis" with `Choose files` (multi-select) and a `Queued files` list with a remove (bin) button per file. A file with the same name and size as a queued file is not added again.',
-          '`URL, hash, or text` tab: a five-row `URL, SHA-256 hash, or raw snippet` text area and an `Artifact filename (optional)` field.',
+          'Title `Submit`. From top to bottom: the intake panel with tabs `File upload` (default) and `URL, hash, or text`; the panel with the parameters and `More options`, which is closed at first; and the `Start analysis` button.',
+          '`File upload` tab: drop zone "Drop files here" with `Choose files` (multi-select) and a `Queued files` list with a remove (bin) button per file. A file with the same name and size as a queued file is not added again.',
+          '`URL, hash, or text` tab: a five-row `URL, SHA-256, or text` area and a `Name (optional)` field.',
+          'Parameters: `Description (optional)`, `File password (optional)` (file mode only), `Classification` and `Days to keep it`. Under `More options`: `Archives in archives to open`, three checkboxes and `Services`.',
         ],
       },
       {
@@ -792,14 +691,14 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                '`URL, SHA-256 hash, or raw snippet`',
+                '`URL, SHA-256, or text`',
                 'Empty',
                 'Trimmed and classified in the browser (see below). Blank: toast "Enter a URL, SHA256 hash, or raw text snippet."',
               ],
             },
             {
               cells: [
-                '`Artifact filename (optional)`',
+                '`Name (optional)`',
                 'Empty',
                 'Sent as `name`. If blank: the first 16 characters of the hash, `url-target`, or `snippet.txt`. The extension can affect file-type identification.',
               ],
@@ -850,14 +749,14 @@ export const PAGES: DocPage[] = [
           rows: [
             {
               cells: [
-                '`Description`',
-                'Empty; placeholder `Optional case number, ticket ID, or triage context`',
+                '`Description (optional)`',
+                'Empty',
                 'Sent as `description` (maximum 4096 bytes). If blank: `Inspection of <file names>` or `Inspection of <name or first 60 characters>`.',
               ],
             },
             {
               cells: [
-                '`File / archive password (optional)`',
+                '`File password (optional)`',
                 'Empty; `Show`/`Hide` button; file mode only',
                 'Sent as a separate `password` part and used in memory to decrypt PDF, ZIP or 7z files. Passwords over 256 characters are dropped without an error.',
               ],
@@ -871,35 +770,35 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                '`TTL (days)`',
+                '`Days to keep it`',
                 '`30`; field min 1, max 365',
-                'Sent as `ttl`. Typing `0` or clearing the field resets it to `30`; the server clamps to 1–365.',
+                'Sent as `ttl`. Typing `0` or clearing the field resets it to `30`. The browser does not send the form with a value outside 1–365.',
               ],
             },
             {
               cells: [
-                '`Max extraction depth`',
+                '`Archives in archives to open` (under `More options`)',
                 '`5`; field min 0, max 10',
                 'Sent as `max_depth`. Negative values become `0`; the server clamps to 1–10, so `0` becomes `1`.',
               ],
             },
             {
               cells: [
-                '`Deep scan`',
+                '`Scan files on the safelist too` (under `More options`)',
                 'Off',
                 'Sent as `deep_scan`. Stops a safelisted file from being dropped at the filter stage, so every service still runs. Part of the result cache key.',
               ],
             },
             {
               cells: [
-                '`Ignore cache`',
+                '`Scan again, even if the result is known` (under `More options`)',
                 'Off',
                 'Sent as `ignore_cache`. Re-runs services instead of reusing cached results for the same file.',
               ],
             },
             {
               cells: [
-                '`Generate alert`',
+                '`Raise an alert if it is malicious` (under `More options`)',
                 'On',
                 'Sent as `generate_alert`. When on, an alert is created whatever the score. When off, an alert is still created if the score reaches the alert threshold (default 500).',
               ],
@@ -914,9 +813,9 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'services',
-        heading: 'Service selection',
+        heading: 'Services',
         paragraphs: [
-          'Services are grouped by category (uncategorised services under `General`), groups sorted alphabetically. The header shows `<selected>/<total>`. Each service row has a checkbox, the service name and its stage.',
+          '`Services` is under `More options`. Services are grouped by category (uncategorised services under `General`), groups sorted alphabetically. Each service has a checkbox and its name.',
         ],
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
@@ -949,11 +848,11 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Fill in the parameters',
-            body: 'Optionally add a `Description` and a password for encrypted files. Set classification, TTL and depth, and the three checkboxes.',
+            body: 'Optionally add a description and a password for encrypted files. Set `Classification` and `Days to keep it`. `More options` has the depth and the three checkboxes.',
           },
           {
             title: 'Adjust services',
-            body: 'Change `Service selection` if needed.',
+            body: 'Change the `Services` under `More options` if needed.',
           },
           {
             title: 'Click Start analysis',
@@ -970,8 +869,8 @@ export const PAGES: DocPage[] = [
             body: 'Paste a single `http(s)://…` URL with no spaces or other text.',
           },
           {
-            title: 'Name the artefact',
-            body: 'Optionally set `Artifact filename (optional)`, for example `invoice.url`. Default `url-target`.',
+            title: 'Name it',
+            body: 'Optionally set `Name (optional)`, for example `invoice.url`. Default `url-target`.',
           },
           {
             title: 'Start the analysis',
@@ -989,7 +888,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Choose cache behaviour',
-            body: 'Tick `Ignore cache` to force services to run again.',
+            body: 'Tick `Scan again, even if the result is known` under `More options` to force services to run again.',
           },
           {
             title: 'Start',
@@ -1011,7 +910,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Start the snippet analysis',
-            body: 'Click `Start analysis`. The text is analysed as `snippet.txt` or your filename.',
+            body: 'Click `Start analysis`. The text is analysed as `snippet.txt` or the name you entered.',
           },
         ],
       },
@@ -1019,7 +918,7 @@ export const PAGES: DocPage[] = [
         id: 'flow-services',
         heading: 'Flow: run only selected services',
         steps: [
-          { title: 'Clear the selection', body: 'In `Service selection`, click `None`.' },
+          { title: 'Clear the selection', body: 'Open `More options` and click `None` next to `Services`.' },
           { title: 'Tick what you want', body: 'Tick services, or click a category header to select the whole category.' },
           { title: 'Submit with the selection', body: 'Click `Start analysis`. If nothing is ticked, every enabled service runs.' },
         ],
@@ -1030,7 +929,13 @@ export const PAGES: DocPage[] = [
         table: {
           headers: ['State', 'What you see'],
           rows: [
-            { cells: ['Loading services', '"Loading pipeline services…" in the service panel.'] },
+            { cells: ['Loading services', '"Loading services…" under `Services`.'] },
+            {
+              cells: [
+                'Services failed to load',
+                '"The list of services could not be loaded. You can submit anyway: every service that is on will run."',
+              ],
+            },
             { cells: ['Empty queue', 'No `Queued files` list.'] },
             { cells: ['Submitting', '`Starting analysis…` with a spinner; button disabled.'] },
             { cells: ['Error', 'Error toast; the form keeps its values.'] },
@@ -1042,7 +947,7 @@ export const PAGES: DocPage[] = [
         id: 'api',
         heading: 'Related API endpoints',
         bullets: [
-          '`GET /api/v4/service/all/`: service list for the selection panel (any signed-in user).',
+          '`GET /api/v4/service/all/`: service list for the checkboxes (any signed-in user).',
           '`POST /api/v4/submit/`: multipart (files, with a `json` params part and optional `password`) or JSON (`sha256`, `url` or `content`). Also accepts an `X-File-Password` header. Any signed-in user; API keys need `W`; 100 MiB body limit.',
         ],
       },
@@ -1066,26 +971,30 @@ export const PAGES: DocPage[] = [
         bullets: [
           'Listing: any signed-in user. Only submissions you are cleared for are returned.',
           '`Resubmit`: any signed-in user cleared for the submission.',
-          '`Delete`: an administrator or the user who made the submission. Others get `Only administrators or the submission owner may delete a submission` (403). The bin button is shown to everyone.',
+          '`Delete`: an administrator or the user who made the submission. Others get `Only administrators or the submission owner may delete a submission` (403). The bin button is shown only to them.',
         ],
       },
       {
         id: 'layout',
         heading: 'Layout',
         paragraphs: [
-          'Header: title `Submissions`, the total as `<n> submissions`, a `Refresh` button and a `Submit file` link to `/submit`. Below it, the filter bar (search field and verdict buttons), the table and the pagination footer `Page <current> of <total pages> (<n> total)` with `Prev` and `Next`. Each page holds 20 rows, newest first; there are no sort controls.',
+          'Header: title `Submissions`, a `Refresh` button and a `Submit file` link to `/submit`. Below it, the filter bar (search field and verdict buttons), the table and the pagination footer `Page <current> of <total pages>, <n> submissions` with `Prev` and `Next`. Each page holds 20 rows, newest first; there are no sort controls.',
+          'The query and the verdict filter are kept in the address, for example `/submissions?q=invoice&verdict=malicious`, so a link opens the same list and a reload keeps it.',
         ],
         table: {
           headers: ['Column', 'Content'],
           rows: [
-            { cells: ['`Verdict`', 'Verdict badge without the score.'] },
-            { cells: ['`Score`', 'Score pill (`max_score`).'] },
-            { cells: ['`Description / sample`', 'Description, else first file name, else SID. Below it: the SID and `· <submitter>`.'] },
-            { cells: ['`Files`', 'Number of files.'] },
+            { cells: ['`Verdict`', 'Verdict with the score.'] },
+            {
+              cells: [
+                '`Name`',
+                'Description, else first file name, else SID. After it: `Analysing` while the scan runs, `Error` if it failed, or `1 service failed` / `<n> services failed`.',
+              ],
+            },
+            { cells: ['`Submitter`', 'The user who made the submission.'] },
             { cells: ['`Classification`', 'Classification badge.'] },
-            { cells: ['`State`', '`Analyzing`, `Error`, `Completed` or `Completed (<n> err)`.'] },
             { cells: ['`Submitted`', 'Relative time; hover for the full timestamp.'] },
-            { cells: ['`Actions`', '`Resubmit` (circular-arrow icon) and `Delete submission` (bin icon).'] },
+            { cells: ['Actions (no visible heading)', '`Resubmit` (circular-arrow icon) and `Delete submission` (bin icon).'] },
           ],
         },
       },
@@ -1100,7 +1009,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Search field (Enter to apply)',
-                'Empty (`*`); placeholder `Filter by filename, SID, hash, submitter…`',
+                'Empty; placeholder `Name, hash, or submitter`',
                 'Returns to page 1 and runs the query. A plain word matches anywhere in the stored record; field queries use the submission index fields. Bad syntax: error toast (for example `unexpected token at position …`). Limits: 4096 bytes, 256 tokens.',
               ],
             },
@@ -1108,12 +1017,12 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Verdict filter',
                 '`All` (default), `Malicious`, `Suspicious`, `Info`, `Safe`',
-                'Filters only the 20 rows already loaded, in the browser. `Malicious` includes Critical. The total and page count do not change. To filter the whole list, use a field query such as `max_score:>=500`.',
+                'Returns to page 1 and shows only submissions with that verdict, together with the text of the search field. `Malicious` includes Critical.',
               ],
             },
             { cells: ['Row', 'Click', 'Opens `/submission/<sid>`.'] },
             { cells: ['`Resubmit`', 'Icon button', 'Sends `POST /api/v4/submission/<sid>/resubmit/` with no confirmation.'] },
-            { cells: ['`Delete submission`', 'Icon button', 'Opens the `Delete Submission` confirmation.'] },
+            { cells: ['`Delete submission`', 'Icon button', 'Opens the `Delete submission` confirmation.'] },
             { cells: ['`Prev` / `Next`', 'Disabled on the first or last page', 'Moves by 20 rows.'] },
           ],
         },
@@ -1131,7 +1040,7 @@ export const PAGES: DocPage[] = [
             actionLabel: 'Open Submissions',
             actionTo: '/submissions',
           },
-          { title: 'Narrow the page', body: 'Optionally click a verdict button to narrow the rows on the current page.' },
+          { title: 'Narrow the list', body: 'Optionally click a verdict button to show only submissions with that verdict.' },
           { title: 'Page through', body: 'Use `Next` and `Prev`.' },
         ],
       },
@@ -1155,7 +1064,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Click the bin icon',
-            body: 'The `Delete Submission` dialog asks: "Permanently delete submission `<sid>` with its results and files? Files that another submission, a transfer, or an external share uses are kept. So are files that raised an alert, unless an administrator deletes them. This cannot be undone."',
+            body: 'The `Delete submission` dialog asks: "Permanently delete submission `<sid>` with its results and files? Files that another submission, a transfer, or an external share uses are kept. This cannot be undone." For a user who is not an administrator it also says "So are files that raised an alert."',
           },
           {
             title: 'Confirm or cancel',
@@ -1167,7 +1076,7 @@ export const PAGES: DocPage[] = [
         id: 'live',
         heading: 'Live updates',
         paragraphs: [
-          'The list reloads on every frame from the global event stream, including the 5-second heartbeat, so `Analyzing` rows change to `Completed` without a manual refresh.',
+          'The list reloads when something happens to a submission, at most once every 2 seconds. `Analysing` goes away from a row when its scan is done, without a manual refresh.',
         ],
       },
       {
@@ -1204,7 +1113,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Submission detail (/submission/:sid)',
     summary:
-      'The investigation workspace for one submission: header actions, detection summary, file tree, file inspector tabs, downloads, CDR preview and badlist/safelist actions.',
+      'The investigation workspace for one submission: header actions, detection summary, files, file inspector tabs, downloads, clean copies and badlist/safelist actions.',
     primaryAction: { label: 'Open Submissions', to: '/submissions' },
     sections: [
       {
@@ -1222,11 +1131,11 @@ export const PAGES: DocPage[] = [
                 "Any signed-in user cleared for the submission. Uncleared users get `Submission '<sid>' not found` rather than 403.",
               ],
             },
-            { cells: ['`Resubmit`', 'Any signed-in user cleared for the submission.'] },
-            { cells: ['`Delete`', 'Administrators or the original submitter.'] },
+            { cells: ['`Scan again`', 'Any signed-in user cleared for the submission.'] },
+            { cells: ['`Delete`', 'Administrators or the original submitter. The button is hidden from other users.'] },
             {
               cells: [
-                '`Badlist` / `Safelist`',
+                '`Add to badlist` / `Add to safelist`',
                 'Administrators only (API keys need `E` or `C`). The buttons are hidden from other users.',
               ],
             },
@@ -1247,15 +1156,14 @@ export const PAGES: DocPage[] = [
             },
             { cells: ['Title', 'Description, else first file name, else SID.'] },
             { cells: ['Classification badge', 'Classification of the submission.'] },
-            { cells: ['State badge', '`Analyzing` (with spinner), `Error`, `Completed (N err)` or `Completed`.'] },
             {
               cells: [
-                'Live indicator',
-                'While analysing only: `WS <status> (<count>)`, where status is `connecting`, `open`, `reconnecting` or `closed` and count is the number of events received.',
+                'State',
+                '`Analysing` (with spinner), `Error`, or `1 service failed` / `<n> services failed`. Nothing for a submission that is done.',
               ],
             },
-            { cells: ['Metadata row', '`SID` (with copy button), `Submitter`, `Submitted`, `Completed`, `Files`.'] },
-            { cells: ['Action buttons', '`Resubmit`, `JSON`, `Ontology`, `Delete`.'] },
+            { cells: ['Details', 'When it was submitted, `by <submitter>`, and the SID with a copy button.'] },
+            { cells: ['Action buttons', '`Scan again`, `Export`, and `Delete` (administrators and the submitter only).'] },
             {
               cells: [
                 'Progress bar',
@@ -1274,21 +1182,28 @@ export const PAGES: DocPage[] = [
             { cells: ['SID copy', 'Copies the SID; tooltip `Copied!` for 1.6 seconds.', 'Needs clipboard permission.'] },
             {
               cells: [
-                '`Resubmit`',
+                '`Scan again`',
                 'Creates a new submission with the same root files and parameters, linked by `psid`. No confirmation. Toast `Resubmitted as <new sid>`, then opens it.',
                 "Toast, for example `Submission '<sid>' not found`, `submission '<sid>' has no root files to resubmit`, `blob for root file '<sha>' is no longer present in filestore`, or `Resubmit failed`.",
               ],
             },
             {
               cells: [
-                '`JSON`',
+                '`Export` → `All results (JSON)`',
                 'Saves the response already loaded on the page as `gantry-submission-<sid>.json`. No server call.',
                 'None.',
               ],
             },
             {
               cells: [
-                '`Ontology`',
+                '`Export` → `Threat intelligence (STIX 2.1)`',
+                'Saves `gantry-<sid>.stix.json` for threat intelligence platforms.',
+                'Shown by the browser, because this is a plain link.',
+              ],
+            },
+            {
+              cells: [
+                '`Export` → `Ontology`',
                 'Fetches and saves `gantry-ontology-<sid>.json`; toast `Exported ontology JSON`. Records you are not cleared for are filtered out.',
                 'Toast with the server message, or `Ontology export failed`.',
               ],
@@ -1296,7 +1211,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Delete`',
-                'Opens `Delete Submission` with `Cancel` and `Delete submission`. Stops a running analysis and removes the submission, its alert, its results and its files. Toast `Deleted submission <sid>. Files deleted: <n>.`, then opens `/submissions`.',
+                'Opens `Delete submission` with `Cancel` and `Delete submission`. Stops a running analysis and removes the submission, its alert, its results and its files. Toast `Deleted submission <sid>. Files deleted: <n>.`, then opens `/submissions`.',
                 '403 `Only administrators or the submission owner may delete a submission`, or `Delete failed`.',
               ],
             },
@@ -1307,7 +1222,7 @@ export const PAGES: DocPage[] = [
         id: 'detection-summary',
         heading: 'Detection summary',
         paragraphs: [
-          'Hidden when the submission has no ATT&CK IDs, heuristics or tags. Clicking a chip toggles a highlight; several chips can be active at once. Highlighted files in the tree and matching result sections in the inspector get an accent border and background. `Clear highlight` appears when at least one chip is selected.',
+          'Hidden when the submission has no ATT&CK IDs, heuristics or tags. Clicking a chip toggles a highlight; several chips can be active at once. Highlighted files in the tree and matching result sections in the inspector get an accent background. `Clear highlight` appears when at least one chip is selected.',
         ],
         table: {
           headers: ['Group', 'Display and limits'],
@@ -1316,12 +1231,12 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Heuristics`',
-                'De-duplicated by heuristic ID (highest score kept), sorted by score. Only the first 14 are shown and there is no control to see more. Chip text `+<score> <heur_id> · <name>`.',
+                'De-duplicated by heuristic ID (highest score kept), sorted by score. The first 14 are shown; `Show all N` / `Show fewer` appears when there are more. Chip text `+<score> <heur_id> <name>`.',
               ],
             },
             {
               cells: [
-                '`Extracted IOCs`',
+                '`Indicators`',
                 '`<tag type>: <value>`, capped at 60. The first 14 are shown; `Show all N` / `Show fewer` appears when there are more.',
               ],
             },
@@ -1330,38 +1245,56 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'file-tree',
-        heading: 'File tree',
+        heading: 'Files',
         paragraphs: [
-          'Heading `File tree` with `N file(s)`. Each row shows a chevron (only when the node has children; every node starts expanded), an icon (code icon for `code/` and `executable/` types), the first name (hover for all names joined with ` | `), `<file type> · <size>` and a score pill. Children are indented 14 px per level. Clicking a row selects the file in the inspector; the URL does not change. If the server returns no tree, root files are listed with the submission’s `max_score`.',
+          'Heading `Files`, and a tree of the root files and everything that was unpacked from them. Each row shows a chevron (only when the node has children; every node starts expanded), an icon (code icon for `code/` and `executable/` types), the first name (hover for all names joined with ` | `), `<file type>, <size>` and the score, unless it is 0. Children are indented 14 px per level. Clicking a row selects the file in the inspector; the URL does not change. If the server returns no tree, root files are listed with the submission’s `max_score`.',
         ],
       },
       {
         id: 'inspector-header',
-        heading: 'File inspector header and hash ledger',
+        heading: 'File inspector header and hashes',
         paragraphs: [
-          'With no file selected the pane reads "Select a file in the File Tree to inspect analysis results, hex bytes, and strings." Otherwise the header shows the file name, a verdict badge for the sum of all service scores on that file (which can differ from the tree’s score pill), the file type, the libmagic description and the action buttons. The ledger lists `SHA256`, `SHA1`, `MD5` and `SSDEEP` (each with a copy button when known), `Size` as `<human size> (<bytes> B)`, and `Entropy` as a bar with `<value> / 8.0` (green below 4.0, amber from 4.0, accent from 6.5, red from 7.2).',
+          'With no file selected the pane reads "Select a file." Otherwise the header shows the file name, a verdict for the sum of all service scores on that file (which can differ from the score in the tree), the libmagic description (or the file type) with the size, and the action buttons. Below are `SHA-256`, `SHA-1`, `MD5` and `ssdeep`, when known, each with a copy button.',
         ],
         table: {
           headers: ['Control', 'Behaviour', 'Notes'],
           rows: [
             {
               cells: [
-                '`Raw`',
-                'Downloads the original bytes as `application/octet-stream`. PNG, JPEG, GIF, WebP and BMP open inline.',
-                'Handle on an isolated machine. Downloads of restricted-classification files are audit-logged. Errors appear as raw JSON in the browser because this is a plain link.',
+                '`Clean file`',
+                'Opens the CDR modal. Always uses the `default` policy (or the built-in default preset).',
+                'Use the Clean file page to choose a different policy.',
               ],
             },
-            { cells: ['`ZIP`', 'ZipCrypto-encrypted ZIP with password `infected`.', 'Errors as for `Raw`.'] },
-            { cells: ['`CaRT`', 'CaRT v1 container (`<name>.cart`).', 'Errors as for `Raw`.'] },
             {
               cells: [
-                '`CDR Disarm`',
-                'Opens the CDR modal. Always uses the `default` policy (or the built-in default preset).',
-                'Use Clean file to choose a different policy.',
+                '`Download` → `ZIP with the password “infected”`',
+                'ZipCrypto-encrypted ZIP with password `infected`.',
+                'Errors appear as raw JSON in the browser because this is a plain link.',
               ],
             },
-            { cells: ['`Badlist` / `Safelist`', 'Opens `Add File to Badlist` / `Add File to Safelist`.', 'Saving is admin-only.'] },
-            { cells: ['Hash copy buttons', 'Copy SHA256, SHA1, MD5 or SSDEEP.', '—'] },
+            {
+              cells: [
+                '`Download` → `CaRT, which cannot be run`',
+                'CaRT v1 container (`<name>.cart`).',
+                'Errors as for the ZIP.',
+              ],
+            },
+            {
+              cells: [
+                '`Download` → `As it is`',
+                'Downloads the original bytes as `application/octet-stream`. PNG, JPEG, GIF, WebP and BMP open inline.',
+                'Handle on an isolated machine. Downloads of restricted-classification files are audit-logged. Errors as for the ZIP.',
+              ],
+            },
+            {
+              cells: [
+                '`Add to badlist` / `Add to safelist`',
+                'Opens `Add File to Badlist` / `Add File to Safelist`.',
+                'Shown only to administrators.',
+              ],
+            },
+            { cells: ['Hash copy buttons', 'Copy SHA-256, SHA-1, MD5 or ssdeep.', '—'] },
           ],
         },
       },
@@ -1409,8 +1342,8 @@ export const PAGES: DocPage[] = [
         id: 'result-sections',
         heading: 'Result sections',
         paragraphs: [
-          'Each section has a collapsible header with the heuristic verdict badge, title and body format; sections marked `auto_collapse` start collapsed. Below the body are chips for the heuristic (clickable to highlight), signatures (`×N` when hit more than once, not clickable), `ATT&CK <id>` (clickable) and `<type>: <value>` tags (clickable). Subsections nest beneath with a thin left rule.',
-          'Body formats: `TEXT`, `MEMORY_DUMP` / `HEX` (monospace with `Copy`), `KEY_VALUE`, `ORDERED_KEY_VALUE`, `TABLE`, `JSON` (expandable tree), `GRAPH_DATA`, `PROCESS_TREE`, `URL` (defanged as `hxxp://` / `hxxps://`, never clickable, with a copy button for the original; non-HTTP schemes are flagged "Non-HTTP indicator scheme blocked from navigation"), `TIMELINE`, `IMAGE`, `MULTI` and `DIVIDER`. Unknown or unparseable bodies show as preformatted text.',
+          'Each section has a collapsible header with the heuristic verdict badge and title; sections marked `auto_collapse` start collapsed. Below the body are chips for the heuristic (clickable to highlight), signatures (`×N` when hit more than once, not clickable), `ATT&CK <id>` (clickable) and `<type>: <value>` tags (clickable). Subsections nest beneath with a thin left rule.',
+          'Body formats: `TEXT`, `MEMORY_DUMP` / `HEX` (monospace with `Copy`), `KEY_VALUE`, `ORDERED_KEY_VALUE`, `TABLE`, `JSON` (expandable tree), `GRAPH_DATA`, `PROCESS_TREE`, `URL` (defanged as `hxxp://` / `hxxps://`, never clickable, with a copy button for the original; other schemes are flagged `Blocked Scheme`), `TIMELINE`, `IMAGE`, `MULTI` and `DIVIDER`. Unknown or unparseable bodies show as preformatted text.',
         ],
       },
       {
@@ -1422,7 +1355,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Service card header', 'Expanded unless the card is empty', 'Collapses or expands the card.'] },
             { cells: ['Section header', 'Expanded unless `auto_collapse`', 'Collapses or expands the section.'] },
             { cells: ['Heuristic / ATT&CK / tag chip', 'Off', 'Toggles the same highlight as the detection summary.'] },
-            { cells: ['Extracted file name', '—', 'Selects that file. If it is not in the submission’s file map, the inspector shows the SHA-256 with an empty ledger.'] },
+            { cells: ['Extracted file name', '—', 'Selects that file. If it is not in the submission’s file map, the inspector shows only its SHA-256.'] },
             { cells: ['Supplementary `Download`', '—', 'Downloads the artefact (raw encoding).'] },
             { cells: ['`Previous 2 KB`', 'Disabled at offset 0 or while loading', 'Moves back 2048 bytes.'] },
             { cells: ['`Next 2 KB`', 'Disabled while loading or at the end', 'Moves forward 2048 bytes. Failure: toast `Failed to load hex dump` or the server message.'] },
@@ -1458,7 +1391,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 '`Confirm badlist` / `Confirm safelist`',
                 'Shows `Saving…`',
-                'Adds an enabled file entry with SHA-256, SHA-1, MD5 and SSDEEP; your username is recorded as the source. Toast `Added <first 12 chars>… to <badlist/safelist>`. Non-admins: `Administrator privileges required`. Validation errors appear as a toast.',
+                'Adds an enabled file entry with SHA-256, SHA-1, MD5 and ssdeep; your username is recorded as the source. Toast `Added <first 12 chars>… to <badlist/safelist>`. Non-admins: `Administrator privileges required`. Validation errors appear as a toast.',
               ],
             },
           ],
@@ -1493,12 +1426,12 @@ export const PAGES: DocPage[] = [
           { title: 'Read the score', body: 'Check the score block and verdict label.' },
           {
             title: 'Highlight indicators',
-            body: 'In `Detection summary`, select ATT&CK techniques, heuristics or IOCs to highlight the files and sections that produced them. `Clear highlight` resets.',
+            body: 'In `Detection summary`, select ATT&CK techniques, heuristics or indicators to highlight the files and sections that produced them. `Clear highlight` resets.',
           },
-          { title: 'Choose a file', body: 'In `File tree`, click the file to examine; use the chevrons to collapse nodes.' },
+          { title: 'Choose a file', body: 'Under `Files`, click the file to examine; use the chevrons to collapse nodes.' },
           {
             title: 'Review the results',
-            body: 'Check the hash ledger and entropy, then expand service cards and sections on `Analysis Results`. Click an extracted file’s name to jump to it.',
+            body: 'Check the description and hashes, then expand service cards and sections on `Analysis Results`. Click an extracted file’s name to jump to it.',
           },
         ],
       },
@@ -1508,7 +1441,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Open an analysing submission',
-            body: 'The state badge reads `Analyzing`. The page opens a WebSocket to `/api/v4/ws/submission/<sid>` and shows `WS <status> (<events>)`.',
+            body: 'The header says `Analysing`. The page opens a WebSocket to `/api/v4/ws/submission/<sid>` in the background.',
           },
           {
             title: 'Watch it update',
@@ -1544,11 +1477,11 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Download the sample',
-            body: 'Select the file and click `Raw`, `ZIP` (password `infected`) or `CaRT`. Failure: the browser shows the JSON error, for example a 404 when the blob has expired.',
+            body: 'Select the file, open `Download` and choose `ZIP with the password “infected”`, `CaRT, which cannot be run` or `As it is`. Failure: the browser shows the JSON error, for example a 404 when the blob has expired.',
           },
           {
-            title: 'Preview CDR',
-            body: 'Click `CDR Disarm` and wait for the preview. Read the banner, ledger and table.',
+            title: 'Preview the clean copy',
+            body: 'Click `Clean file` and wait for the preview. Read the banner, ledger and table.',
           },
           {
             title: 'Download the clean copy',
@@ -1560,23 +1493,23 @@ export const PAGES: DocPage[] = [
         id: 'flow-lists',
         heading: 'Flow: add a file to the badlist or safelist (administrators)',
         steps: [
-          { title: 'Open the modal', body: 'Select the file and click `Badlist` or `Safelist`.' },
+          { title: 'Open the modal', body: 'Select the file and click `Add to badlist` or `Add to safelist`.' },
           { title: 'Give a reason', body: 'Optionally enter an `Analyst Reason`.' },
           {
             title: 'Confirm',
-            body: 'Click `Confirm badlist` / `Confirm safelist`. Success: toast and the entry is enabled immediately. Non-admins: toast `Administrator privileges required`. Existing scores are not changed; resubmit to re-score.',
+            body: 'Click `Confirm badlist` / `Confirm safelist`. Success: toast and the entry is enabled immediately. Existing scores are not changed; use `Scan again` to re-score.',
           },
         ],
       },
       {
         id: 'flow-export-delete',
-        heading: 'Flow: resubmit, export or delete',
+        heading: 'Flow: scan again, export or delete',
         steps: [
-          { title: 'Resubmit', body: 'Click `Resubmit`. The new submission opens in `Analyzing`. Failure: toast, for example when the original blob has expired.' },
-          { title: 'Export', body: 'Click `JSON` to save the page’s data, or `Ontology` to fetch and save ontology records.' },
+          { title: 'Scan again', body: 'Click `Scan again`. The new submission opens and says `Analysing`. Failure: toast, for example when the original blob has expired.' },
+          { title: 'Export', body: 'Open `Export` and choose `All results (JSON)` to save the page’s data, `Threat intelligence (STIX 2.1)`, or `Ontology`.' },
           {
             title: 'Delete',
-            body: 'Click `Delete`, then `Delete submission`. Success: toast `Deleted <sid>` and the list opens. Failure: `Only administrators or the submission owner may delete a submission` or `Delete failed`.',
+            body: 'Click `Delete`, then `Delete submission`. Success: toast `Deleted submission <sid>. Files deleted: <n>.` and the list opens. Failure: `Only administrators or the submission owner may delete a submission` or `Delete failed`.',
           },
         ],
       },
@@ -1588,10 +1521,10 @@ export const PAGES: DocPage[] = [
           rows: [
             { cells: ['Loading', 'Spinner with "Loading submission <sid>…".'] },
             { cells: ['Error / not found', 'Red panel with the error text (or "Submission not found") and `Back to submissions`.'] },
-            { cells: ['Permission denied', 'The not-found panel (the server returns 404). Admin-only and owner-only actions fail with a toast.'] },
-            { cells: ['Analysing', '`Analyzing` badge, `WS …` indicator, pulsing bar, 3-second polling.'] },
+            { cells: ['Permission denied', 'The not-found panel (the server returns 404). Admin-only and owner-only buttons are hidden.'] },
+            { cells: ['Analysing', '`Analysing`, pulsing bar, 3-second polling.'] },
             { cells: ['No detections', '`Detection summary` is hidden.'] },
-            { cells: ['No file selected', '"Select a file in the File Tree to inspect analysis results, hex bytes, and strings."'] },
+            { cells: ['No file selected', '"Select a file."'] },
           ],
         },
       },
@@ -1602,7 +1535,7 @@ export const PAGES: DocPage[] = [
           '`GET /api/v4/submission/full/{sid}/`: full submission, file tree, files, results, errors and summary (any signed-in user, classification-filtered).',
           '`POST /api/v4/submission/{sid}/resubmit/`: resubmit (any signed-in user cleared for it).',
           '`DELETE /api/v4/submission/{sid}/`: delete (administrator or the submitter).',
-          '`GET /api/v4/ontology/submission/{sid}/`: ontology export.',
+          '`GET /api/v4/ontology/submission/{sid}/`: ontology export; `GET /api/v4/intel/stix/submission/{sid}`: STIX 2.1 export.',
           '`GET /api/v4/file/hex/{sha256}/?offset=&length=`: hex dump (length up to 65,536; default 4096).',
           '`GET /api/v4/file/strings/{sha256}/?min_len=&limit=`: strings (`min_len` 2–128, `limit` 1–5000).',
           '`GET /api/v4/file/download/{sha256}/?encoding=raw|zip|cart&name=`: download.',
@@ -1617,7 +1550,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'warn',
           title: 'Display limits',
-          body: '`Badlist` and `Safelist` are shown only to administrators. The inspector’s verdict badge sums service scores and can differ from the file’s score in the tree. The progress bar does not show real progress.',
+          body: 'The inspector’s verdict sums service scores and can differ from the file’s score in the tree. The progress bar does not show real progress.',
         },
       },
     ],

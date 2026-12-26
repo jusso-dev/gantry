@@ -1,136 +1,117 @@
 # System status
 
-> Route: `/status` · Source: `frontend/src/pages/StatusPage.tsx` · Access: any signed-in user can open the page; SIEM sink management, Microsoft Defender for Endpoint (MDE) status, full telemetry and the security audit log are administrator-only
+> Route: `/status` · Source: `frontend/src/pages/StatusPage.tsx` · Access: any signed-in user can open the page; SIEM sinks and tests of the antivirus engines are for administrators, and the security audit log is for administrators and auditors
 
 ![System status, ICAP telemetry, SIEM sinks and audit log](../../assets/screenshots/06-siem-status.png)
 
 ## Purpose and access
 
-The System status page shows runtime health (version, uptime, queue, storage, parser sandbox), ICAP server counters, MDE integration status, datastore collection counts, SIEM output sinks, fast-path ingress and MCP endpoint references, per-service health and, for administrators, the security audit log. Administrators also add, test and delete SIEM sinks here.
+The System status page shows the version, uptime, storage and queue of the server, the web and mail gateways, the antivirus engines and threat intelligence services, the SIEM sinks that results go to, the addresses for programs, and the security audit log. Administrators also test engines here, and add, test and delete SIEM sinks.
 
-It is reached from **System → Status** in the nav, and from the **Live / Syncing / Offline · Stream** indicator at the bottom of the side rail.
+It is reached from **System → Status** in the nav, and from **Not updating** at the bottom of the side rail, which is there while live updates are cut off.
 
 | Section | Non-administrator | Administrator |
 | --- | --- | --- |
-| Telemetry strip | **Status**, **Version**, **Uptime** populated. **Queue depth**, **Storage size** and **Parser sandbox** show fallback values because the server omits those fields for non-admins (`crates/gantry-server/src/routes/system.rs:684-692`): `0`, `0 B`, and `IN-PROCESS` / `Sandbox disabled`. | All values. |
-| ICAP server & OpenAPI | Visible (`GET /api/v4/system/icap/` accepts any signed-in user). | Visible. |
-| Microsoft Defender for Endpoint (MDE) | Section is rendered, but `GET /api/v4/system/mde/` is admin-only and the 403 is silently ignored (`StatusPage.tsx:196-203`), so every layer shows the "not configured" fallback text even when MDE is configured. | Live status. |
-| Collection inventory | Counts limited to items within your clearance; `users` and `sessions` forced to `0` (`system.rs:678-683`). | Full counts. |
-| SIEM / Sentinel output sinks | Header shows `Read-only · Admin required to manage sinks`. `GET /api/v4/system/sinks/` is admin-only; the 403 is swallowed (`StatusPage.tsx:163-173`), so the table always shows the empty-state text. | List, **Add sink**, **Test**, **Delete**. |
-| Fast-path ingress & MCP endpoints | Visible. | Visible. |
-| Service health | Names, stage and status only; **Runs** and **Errors** show `0` because the server omits stats for non-admins (`system.rs:628-647`). | Full. |
-| Security audit log | Not rendered. | Visible. |
+| Server | **Version** and **Running for**. **Storage** is empty, and **Files waiting** and **Sandbox** are missing, because the server omits those fields for non-admins (`crates/gantry-server/src/routes/system.rs:684-692`). | All values. |
+| Web gateway (ICAP) | Visible, if it runs (`GET /api/v4/system/icap/` accepts any signed-in user). | Visible, if it runs. |
+| Mail gateway | Visible, if it runs. | Visible, if it runs. |
+| Antivirus and threat intelligence | Names, and **Active**, **Unavailable** or **Not configured**. | Details, **Test**, and the settings of what is not set up. |
+| Results go to | Not rendered. | Table, **Add sink**, **Test**, **Delete**. |
+| Addresses for programs | Visible. | Visible. |
+| Security audit log | Only for auditors. | Visible. |
 
-The page auto-refreshes every 10 seconds (`StatusPage.tsx:237-241`), re-requesting status, sinks, ICAP, MDE and (administrators) the audit log.
+The page refreshes itself every 10 seconds (`StatusPage.tsx:313-317`), re-requesting status, sinks, ICAP, the mail gateway and the antivirus engines. The audit log looks for new entries by itself.
 
 ## Layout
 
 ### Header
 
 - Heading: **System status**
-- Subheading: `Runtime health, datastore inventory, SIEM sinks, and endpoints.`
-- **Refresh** button (icon spins while the status call is loading). Refreshes every section.
+- **Refresh** button (icon spins while the status call is loading). Refreshes every section but the audit log, which has its own.
 
-### Telemetry strip (six cells, left to right)
+If entries are missing from the audit log, an alert below the header says how many, and that the server log says what is missing. If the audit log cannot be written to, it says "The audit log cannot be written to, so no files are released. Check that the server's disk is not full."
 
-| Cell | Value |
+### Server
+
+| Field | Value |
 | --- | --- |
-| **Status** | `status` from the server in upper case (the server always sends `online`); `ONLINE` before data arrives. |
-| **Version** | `v{version}`; `v0.1.0` before data arrives. |
-| **Uptime** | Formatted as `{d}d {h}h {m}m`, with seconds only when under an hour (for example `3m 12s`); `0s` if unknown. |
-| **Queue depth** | Dispatcher queue depth. |
-| **Storage size** | File store size (`B`, `KB`, `MB`, `GB`, `TB`). |
-| **Parser sandbox** | Badge derived from the server's `sandbox_mode` string (tooltip shows the raw string): `SECCOMP-BPF` with `CDR + 5 parsers isolated` (Linux x86_64/aarch64 with sandbox on), `RLIMITS` with `OS rlimits + cleared env` (sandbox on, other platforms), or `IN-PROCESS` with `Sandbox disabled`. Green dot when out-of-process, amber otherwise. |
+| **Version** | Version of the server. |
+| **Running for** | Formatted as `{d}d {h}h {m}m`, with seconds only when under an hour (for example `3m 12s`). |
+| **Storage** | File store size (`B`, `KB`, `MB`, `GB`, `TB`). |
+| **Files waiting** | Dispatcher queue depth. Only shown when files are waiting. |
+| **Sandbox** | **On**, or in red **Off: files are opened in the server itself** (tooltip: the server's `sandbox_mode`). |
 
-### ICAP server (RFC 3507) & OpenAPI 3.1
+### Web gateway (ICAP)
 
-Header: **ICAP server (RFC 3507) & OpenAPI 3.1**, a status badge **ICAP Active** (ICAP enabled) or **ICAP Standby**, and three links opening in a new tab:
+Only shown if the gateway runs (`GANTRY_ICAP_BIND`, for example `0.0.0.0:1344`).
 
-| Link | Target | Notes |
-| --- | --- | --- |
-| **OpenAPI 3.1 JSON** | `/api/v4/openapi.json` | Unauthenticated. |
-| **Prometheus /metrics** (tooltip `Prometheus metrics scrape endpoint`) | `/metrics` | Admin-only unless `GANTRY_METRICS_PUBLIC=true` (`system.rs:177-185`). Non-administrators get an error response. |
-| **Readiness /readyz** (tooltip `Kubernetes readiness probe endpoint`) | `/readyz` | Unauthenticated; returns `{"status":"ready"…}` (200) or `not_ready` (503). |
+The line below the heading says whether uploads are checked: `Uploads must satisfy the "{policy}" transfer policy for {marking}. {n} blocked.`, or in red "Uploads are not checked for protective markings, caveats, dirty words, or DLP, so ICAP will not stop marked files leaving. Set --icap-upload-policy to check them."
 
-Counter tiles:
-
-| Tile | Value | Caption |
-| --- | --- | --- |
-| **ICAP bind** | Bind address, or `—` when disabled (set with `GANTRY_ICAP_BIND`, for example `0.0.0.0:1344`) | `Policy: {default_policy}` (`GANTRY_ICAP_POLICY`, default `default`) |
-| **ICAP requests** | Total ICAP requests | `Errors: {n}` |
-| **Clean** | Count | `204 / Verified` |
-| **Sanitised** | Count | `200 / Rebuilt` |
-| **Disallowed** | Count (red when above 0) | `403 / Blocked` |
-| **OpenAPI spec** | Copy button (copies the absolute URL) and link `/api/v4/openapi.json` | `REST v4 & CDR Schema` |
-
-### Microsoft Defender for Endpoint (MDE)
-
-Header **Microsoft Defender for Endpoint (MDE)**, description `On-prem mdatp/MpCmdRun engine, geo-pinned cloud reputation, and closed-loop indicator blocking.`, and an overall badge **Active** (local engine healthy, cloud configured, or at least one enabled indicator sink) or **Standby (unconfigured)**.
-
-| Column | Status text | Detail line |
-| --- | --- | --- |
-| **Layer 1 · Local AV engine** | `Healthy`, `Degraded` (configured but unhealthy) or `Not configured` | `Defs {definitions_version} · Engine {engine_version}`, else the error text, else `Set GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` |
-| **Layer 2 · Cloud reputation & fleet** | `Configured` or `Not configured` | Cloud API URL, default `https://au.api.security.microsoft.com` |
-| **Layer 3 · Indicator push sinks** | `{enabled} active`, plus ` / {total} total` when some are disabled | `Auto-blocks detected SHA-256 hashes across tenant endpoints (TLP:RED safe).` |
-
-### Collection inventory
-
-Header **Collection inventory** with `{n} collections`. One tile per key in `counts`, in server order: `submissions`, `files`, `results`, `errors`, `alerts`, `workflows`, `services`, `heuristics`, `signatures`, `badlist`, `safelist`, `users`, `sessions`, `ontologies` (`crates/gantry-store/src/datastore.rs:88-103`). Empty state: `No collection metrics reported yet.`
+| Field | Value |
+| --- | --- |
+| **Address** | Bind address |
+| **CDR policy** | `GANTRY_ICAP_POLICY`, default `default` |
+| **Requests** | Total ICAP requests |
+| **Cleaned** | Files that were passed on cleaned |
+| **Blocked** | Files that the policy does not allow, and how many of them `with malware` |
+| **Not scanned** | `{n}: check the antivirus engines`. Only shown when there are any. |
+| **Errors** | Only shown when there are any. |
 
 ### Mail gateway
 
 Only shown if the gateway runs (`--smtp-bind`). Its address and mail server, whether mail arrives and is passed on encrypted, and since the last start: **Delivered unchanged**, **Delivered, something removed**, **Held**, and **Errors**.
 
-### SIEM / Sentinel output sinks
+### Antivirus and threat intelligence
 
-Header **SIEM / Sentinel output sinks**, description `Forward verdicts and alerts to Sentinel, Syslog, Elastic, or webhooks.` Right side: **Add sink** (administrators) or `Read-only · Admin required to manage sinks`.
+One row for each engine or service that is set up: its name, what is known about it (for example the version and age of its definitions), and **Test** (administrators). **Does not answer** in red means that it cannot be reached; **Does not answer, so files are held** that Gantry lets nothing through until it answers. After a test, the row says **Works** or **Failed**, how long it took, and the answer.
+
+Below, **Not set up** opens the list of the others, for administrators with the environment variables that set them up:
+
+| Engine | Settings |
+| --- | --- |
+| **ClamAV (clamd INSTREAM)** | `GANTRY_CLAMD_ADDR` (+ `GANTRY_CLAMAV_FAIL_CLOSED=true`) |
+| **Microsoft Defender Local (mdatp / MpCmdRun)** | `GANTRY_MDE_LOCAL_CMD` (+ `GANTRY_MDE_LOCAL_FAIL_CLOSED=true`) |
+| **Microsoft Defender Cloud API (Entra ID)** | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
+| **OPSWAT MetaDefender Core (On-Prem Multi-AV)** | `GANTRY_METADEFENDER_CORE_URL` (+ `GANTRY_METADEFENDER_CORE_API_KEY`) |
+| **Commercial ICAP Multi-AV Pool** | `GANTRY_ICAP_AV_ENDPOINTS` (e.g. `eset=icap://host:1344/avscan`) |
+| **OPSWAT MetaDefender Cloud v4** | `GANTRY_METADEFENDER_API_KEY` |
+| **VirusTotal v3** | `GANTRY_VT_API_KEY` |
+
+**Built-in YARA Scanner** is always active.
+
+### Results go to (administrators only)
+
+The SIEM sinks. Header **Results go to** with **Add sink**.
 
 | Column | Content |
 | --- | --- |
-| **Sink** | Dot (green `Enabled` / grey `Disabled` tooltip), sink name, and `Last error: {message}` in red when the last delivery failed. |
-| **Type** | Badge: `CEF Syslog`, `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators`, or `Generic Webhook`. |
-| **Target** | Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`; secrets redacted). Truncated; full value in tooltip. |
-| **Min score** | `≥ {min_score}` |
-| **Sent / errors** | `{sent} / {errors}` (errors red when above 0), plus relative time of the last send (for example `2 minutes ago`) when present. `{n} waiting`: events that could not be delivered yet; Gantry keeps sending them until they arrive. `{n} withheld (marking)`: events that were not sent because their marking may not leave Gantry. |
-| **Actions** | Administrators: **Test** (tooltip `Send synthetic test event to this sink`) and **Delete** (tooltip `Delete sink`). Others: `Read-only`. |
+| **Name** | Sink name, and below it the type: **CEF Syslog**, **Splunk**, **Sentinel Webhook**, **Elastic ECS**, **MDE Indicators**, or **Generic Webhook**. **Paused** if the sink is disabled. The error in red when the last delivery failed. |
+| **Address** | Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`; secrets redacted). Full value in tooltip. |
+| **What is sent** | `Results from a score of {min_score}`, or `All results`, followed by `, audit log` if the sink gets that too. |
+| **Sent** | How many events were sent. Below it, when there are any: `{n} failed`; `{n} waiting`, events that could not be delivered yet and that Gantry keeps sending until they arrive; `{n} kept back for their marking`, events that were not sent because their marking may not leave Gantry. |
+| Actions (no visible heading) | **Delete** and **Test**. |
 
-There is no sort, filter or pagination. Sinks created from environment variables appear with IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec`, `env-mde-indicators`.
+There is no sort, filter or pagination. Sinks created from environment variables appear with IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec`, `env-mde-indicators` in the API.
 
-Empty state:
+Empty state: "Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic."
 
-> No SIEM output sinks configured yet.
-> Click **Add sink** above or configure via `GANTRY_SYSLOG_ADDR`, `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_ELASTIC_URL`, or `GANTRY_WEBHOOK_URL`.
+### Addresses for programs
 
-### Fast-path ingress & MCP endpoints
+Each with a copy button:
 
-Header **Fast-path ingress & MCP endpoints** with a static badge `TLP:RED Outbound Guard Active` (always shown; it is not driven by configuration).
+| Text | Address | Notes |
+| --- | --- | --- |
+| **Scan a file and wait for the verdict** | `{origin}/api/v4/ingest/` | |
+| **Tools for an AI assistant (MCP)** | `{origin}/api/v4/mcp` | |
+| **Description of the API (OpenAPI)** | `{origin}/api/v4/openapi.json` | Unauthenticated. |
+| **Metrics (Prometheus)** | `{origin}/metrics` | Admin-only unless `GANTRY_METRICS_PUBLIC=true` (`system.rs:177-185`). |
+| **Whether the server is ready** | `{origin}/readyz` | Unauthenticated; returns `{"status":"ready"…}` (200) or `not_ready` (503). |
 
-| Panel | Content |
-| --- | --- |
-| **Synchronous scan ingress** | **Copy URL** button, `POST {origin}/api/v4/ingest/`, and the description `Strelka-inspired synchronous endpoint … (persist=malicious|always|never).` The server's accepted values are `malicious_only` (alias `malicious`), `always`, `never` (`crates/gantry-server/src/routes/ingest.rs:232-240`). |
-| **Model Context Protocol (MCP)** | **Copy URL** button, `POST {origin}/api/v4/mcp`, and a description of the JSON-RPC 2.0 methods `initialize`, `tools/list`, `tools/call`. |
-
-Below, four static reference cards for external engines: **ClamAV (`clamd` INSTREAM)** (`GANTRY_CLAMD_ADDR` or `ClamAV` service config `addr`), **OPSWAT MetaDefender Cloud v4** (`GANTRY_METADEFENDER_API_KEY` or `MetaDefender` service `api_key`), **VirusTotal v3** (`GANTRY_VT_API_KEY` or `VirusTotal` service `api_key`), **CAPEv2 Sandbox** (`GANTRY_CAPE_URL` / `GANTRY_CAPE_TOKEN`). These are text only; configure the services on the [Services](services.md) page or with environment variables.
-
-Copy buttons show a tick and `Copied` for 1.6 seconds; clipboard failures are silently ignored.
-
-### Service health
-
-Header **Service health** with `{n} services`.
-
-| Column | Content |
-| --- | --- |
-| **Service** | Name |
-| **Stage** | `FILTER`, `EXTRACT`, `CORE`, `SECONDARY` or `POST` |
-| **Status** | `Enabled` / `Disabled` |
-| **Runs** | Run count (administrators only; `0` otherwise) |
-| **Errors** | Error count, red when above 0 |
-
-Rows are in server order (alphabetical by service name). Empty state: `No service telemetry reported yet.`
+Copy buttons show a tick for 1.6 seconds; clipboard failures are silently ignored.
 
 ### Security audit log (administrators and auditors)
 
-Header **Security audit log** with how many entries there are, a filter field (placeholder `Action starts with, e.g. auth`) and a **Refresh** button.
+Header **Security audit log** with how many entries there are, a filter field (placeholder `Action starts with, e.g. auth`) and a **Refresh** button. An auditor also needs the highest clearance, because entries can name files of any classification.
 
 | Column | Content |
 | --- | --- |
@@ -150,22 +131,19 @@ A click on a row shows its details: the time with the time zone, the entry numbe
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Refresh** (header) | Button | — | Status failure: toast with server message or `Failed to fetch system status`. Failures of sinks, ICAP and MDE calls are silent. | Calls `GET /api/v4/system/status/`, `/system/sinks/`, `/system/icap/`, `/system/mde/` and (admins) `/system/audit/?limit=50`. |
-| **OpenAPI 3.1 JSON**, `/api/v4/openapi.json` | Links | — | — | Opens the spec in a new tab. |
-| **Prometheus /metrics** | Link | — | Non-admins receive `Administrator privileges required` unless metrics are public. | Opens `/metrics` in a new tab. |
-| **Readiness /readyz** | Link | — | — | Opens `/readyz` in a new tab. |
-| OpenAPI copy button | Icon button | — | — | Copies `{origin}/api/v4/openapi.json`. |
-| **Copy URL** (ingress) | Button | — | — | Copies `{origin}/api/v4/ingest/`. |
-| **Copy URL** (MCP) | Button | — | — | Copies `{origin}/api/v4/mcp`. |
+| **Refresh** (header) | Button | — | Status failure: toast with server message or `Failed to fetch system status`. Failures of the other calls are silent. | Calls `GET /api/v4/system/status/`, `/system/icap/`, `/system/smtp/`, `/av/health` and (admins) `/system/sinks/`. |
+| **Test** (engine) | Button (admins) | `Testing…` meanwhile | Failure: toast `{name}: {message}`, and the row says **Failed**. | `POST /api/v4/av/test`. Success: toast `{name}: {message}`, and the row says **Works**. |
+| **Not set up** | Fold-out | Closed | — | Lists the engines and services that are not set up. |
+| Copy buttons | Icon buttons | — | — | Copy the address next to them. |
 | **Add sink** | Button (admins) | — | — | Opens the Add sink dialog. |
-| **Test** | Button (admins) | Shows a spinner while testing; Test and Delete on that row are disabled meanwhile. | — | `POST /api/v4/system/sinks/{id}/test/`. Delivers one synthetic event. Success toast: the server message `Successfully delivered test event to {name} ({target})`. Delivery failure: error toast with the delivery error (the server returns HTTP 200 with `success: false`). Unknown ID: `sink '{id}' not found`. The row's counters reload afterwards. |
-| **Delete** | Button (admins) | Spinner while deleting. | Asks first (**Delete this sink?**). Failure toast: server message (for example `Sink '{id}' not found`) or `Failed to remove sink {name}`. | `DELETE /api/v4/system/sinks/{id}/`. Removes it from memory and from the persisted `siem_sinks` table. Success toast `Removed sink "{name}"`. Audit action `siem.sink.delete`. |
+| **Test** (sink) | Button (admins) | `Testing…` meanwhile; Test and Delete on that row are disabled meanwhile. | — | `POST /api/v4/system/sinks/{id}/test/`. Delivers one synthetic event. Success toast: the server message `Successfully delivered test event to {name} ({target})`. Delivery failure: error toast with the delivery error (the server returns HTTP 200 with `success: false`). Unknown ID: `sink '{id}' not found`. The row's numbers reload afterwards. |
+| **Delete** | Button (admins) | `Deleting…` meanwhile | Asks first (**Delete this sink?**). Failure toast: server message (for example `Sink '{id}' not found`) or `Failed to remove sink {name}`. | `DELETE /api/v4/system/sinks/{id}/`. Removes it from memory and from the persisted `siem_sinks` table. Success toast `Removed sink "{name}"`. Audit action `siem.sink.delete`. |
 | Audit action filter | Text input | Empty (all actions) | Applies after a short pause, or at once with Enter. Finds actions that start with the text. | `GET /api/v4/system/audit/?limit=50&offset=&action={text}*` |
 | **Refresh** (audit) | Button | Disabled while loading | Failure shows the message inline in the section (or `Unable to load security audit log`). | Reloads the audit log with the current filter. |
 
 ### Add SIEM sink dialog
 
-Title **Add SIEM / Telemetry Output Sink**, subtitle `Route Gantry alerts & verdicts to external SIEM, Syslog, Elastic, or SOAR destinations`. Footer: **Cancel** and **Create sink** (`Saving…` with spinner while busy). Closing the dialog (Cancel, X, backdrop, Escape) resets every field to its default.
+Title **Add SIEM / Telemetry Output Sink**, subtitle `Send verdicts, alerts, and, if chosen, the audit log to a SIEM, syslog, Elastic, or SOAR`. Footer: **Cancel** and **Create sink** (`Saving…` with spinner while busy). Closing the dialog resets every field to its default. Once something was entered, a click on the backdrop does nothing, and X and Escape ask first (**Close without saving?**).
 
 Common fields:
 
@@ -173,7 +151,8 @@ Common fields:
 | --- | --- | --- | --- | --- |
 | **Sink Type** | Six option tiles | `CEF Syslog` (`RFC 5424 + CEF v0 (Sentinel / QRadar / Splunk)`), `Splunk` (`HTTP Event Collector (HEC)`), `Sentinel Webhook` (`Azure Monitor DCE/DCR JSON ingestion`), `Elastic ECS` (`ECS 8.11 Elasticsearch _bulk or NDJSON file`), `Generic Webhook` (`JSON POST for SOAR / Slack / Teams / Logic Apps`), `MDE Indicators` (`Closed-loop SHA-256 block/audit push to Microsoft Defender`). Default `CEF Syslog`. | — | Sets `kind`: `cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`. Switching type keeps already-typed values in shared fields. |
 | **Display Name** | Text (required) | Empty. Placeholder varies by type: `e.g. Microsoft Sentinel AMA Syslog`, `e.g. SOC Splunk`, `e.g. Azure Monitor Sentinel DCR`, `e.g. SOC Elastic ECS Cluster`, `e.g. AU Government MDE Auto-Block`, `e.g. SOAR Triage Webhook`. | Browser `required`; client toast `Sink name is required`; server `Sink 'name' is required`. | `name` |
-| **Minimum Score Threshold** | Number, `min=0`, `max=10000` | `500`. Hint: `0 = all scans · 100 = suspicious and above · 500 = malicious and above` | Negative values clamp to `0`; blank becomes `0`. The max is a browser hint only. | `min_score`. Events below the threshold are not sent. For MDE, a value of `0` is sent as `500` (`StatusPage.tsx:339`). |
+| **Minimum Score Threshold** | Number, `min=0`, `max=10000` | `500`. Hint: `0 = all scans · 100 = suspicious and above · 500 = malicious and above` | Negative values clamp to `0`; blank becomes `0`. The max is a browser hint only. | `min_score`. Events below the threshold are not sent. For MDE, a value of `0` is sent as `500` (`StatusPage.tsx:437`). |
+| **Also send the audit log** | Checkbox, not for **MDE Indicators** | Off. Help: "Sends every entry, whatever the minimum score, including sign-ins, changes to settings, and transfer reviews. Account names and the addresses that people sign in from are sent. File names are not. To change this later, delete the sink and add it again." | — | `audit_events` |
 
 All sinks are created with `enabled: true`. There is no edit or enable/disable control; to change a sink, delete it and add it again.
 
@@ -182,7 +161,7 @@ Fields for **CEF Syslog**:
 | Control | Type | Values / default | Validation and errors | Effect |
 | --- | --- | --- | --- | --- |
 | **Protocol** | Select | `TLS` (default), `TCP`, `UDP` | — | `protocol`. The dialog warns that `TCP` and `UDP` are not encrypted. |
-| **Syslog Host / IP** | Text (required) | `127.0.0.1`; placeholder `10.0.10.25` | Client: `Syslog host is required`. Server: `cef_syslog host contains forbidden characters` (whitespace, `/`, `\`, `@`, `?`, `#`), and the outbound host checks (`SIEM sink host '{host}' is blocked (cloud metadata / link-local address)` or `… (cloud metadata / non-global special-purpose IP)`). Loopback and private (RFC 1918) addresses are allowed. | `host`; also `target` = `{protocol}://{host}:{port}` |
+| **Syslog Host / IP** | Text (required) | Empty; placeholder `10.0.10.25` | Client: `Syslog host is required`. Server: `cef_syslog host contains forbidden characters` (whitespace, `/`, `\`, `@`, `?`, `#`), and the outbound host checks (`SIEM sink host '{host}' is blocked (cloud metadata / link-local address)` or `… (cloud metadata / non-global special-purpose IP)`). Loopback and private (RFC 1918) addresses are allowed. | `host`; also `target` = `{protocol}://{host}:{port}` |
 | **Port** | Number, `min=1`, `max=65535` (required) | `6514` for TLS, otherwise `514` | Out-of-range values are clamped to 1–65535; blank becomes the default. Follows the protocol until you change it. | `port` |
 | **CA Certificate (PEM)** | Text area (required), TLS only | Empty; placeholder `-----BEGIN CERTIFICATE-----` | Server, when delivering: `invalid syslog TLS ca_cert_pem: …`. Select **Test** to check it. | `ca_cert_pem`. The authority that issued the collector's certificate. Nothing is sent to a collector that cannot be verified with it. |
 | **Name in the Certificate (optional)** | Text, TLS only | Empty | — | `tls_server_name`, if the certificate has another name than **Syslog Host / IP**. |
@@ -240,32 +219,34 @@ Regardless of sink type, the server drops events marked `TLP:AMBER+STRICT` / `TL
 ### Check platform health
 
 1. Open **System → Status**.
-2. Read the telemetry strip: **Status**, **Version**, **Uptime**, **Queue depth**, **Storage size**, **Parser sandbox**.
-3. Hover **Parser sandbox** to see the full sandbox mode string.
-4. Scroll to **Service health** to see which services are enabled and their run/error counts (administrators).
-5. Wait for the 10-second auto-refresh or select **Refresh**.
+2. Read **Version**, **Running for**, **Storage** and **Sandbox**. **Files waiting** is only there when files are waiting.
+3. Read **Antivirus and threat intelligence**. Every engine that is set up should answer.
+4. Wait for the 10-second refresh or select **Refresh**.
    - Failure: toast with the server message or `Failed to fetch system status`.
+
+The [Services](services.md) page says which services are on, and how often each ran and failed.
 
 ### Read ICAP status
 
-1. Open **System → Status** and find **ICAP server (RFC 3507) & OpenAPI 3.1**.
-2. Check the badge: **ICAP Active** means the ICAP listener is bound; **ICAP Standby** means `GANTRY_ICAP_BIND` is not set.
-3. Read **ICAP bind** (address and `Policy: {name}`), **ICAP requests** (with `Errors`), **Clean** (`204 / Verified`), **Sanitised** (`200 / Rebuilt`) and **Disallowed** (`403 / Blocked`).
-4. Counters update with each refresh. ICAP is configured only through server settings (`GANTRY_ICAP_BIND`, `GANTRY_ICAP_POLICY`, `GANTRY_ICAP_TLS_CERT`, `GANTRY_ICAP_TLS_KEY`); there are no ICAP controls on this page.
+1. Open **System → Status** and find **Web gateway (ICAP)**. If it is not there, `GANTRY_ICAP_BIND` is not set.
+2. Check that the line below the heading names a transfer policy, if marked files may not leave over the web.
+3. Read **Requests**, **Cleaned** and **Blocked**. **Not scanned** and **Errors** are only there when something went wrong.
+4. The numbers update with each refresh. ICAP is configured only through server settings (`GANTRY_ICAP_BIND`, `GANTRY_ICAP_POLICY`, `GANTRY_ICAP_TLS_CERT`, `GANTRY_ICAP_TLS_KEY`); there are no ICAP controls on this page.
 
 ### Check MDE integration (administrator)
 
-1. Open **System → Status** and find **Microsoft Defender for Endpoint (MDE)**.
-2. Read each layer's status and detail line. For Layer 1, `Set GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` means no local engine command is configured.
-3. Layer 3 counts the `MDE Indicators` sinks in the sinks table.
+1. Open **System → Status** and find **Antivirus and threat intelligence**.
+2. Read the rows **Microsoft Defender Local (mdatp / MpCmdRun)** and **Microsoft Defender Cloud API (Entra ID)**. If they are under **Not set up**, the environment variables that they need are next to them.
+3. Select **Test** on a row to try it out.
+4. Indicators that Gantry pushes to Defender are a sink of the type **MDE Indicators** under **Results go to**.
 
 ### Add a CEF Syslog sink (administrator)
 
 1. Select **Add sink**.
 2. Leave **Sink Type** on **CEF Syslog**.
 3. Enter a **Display Name**.
-4. Choose **Protocol** `UDP` or `TCP`.
-5. Enter **Syslog Host / IP** and **Port** (default `514`).
+4. Choose **Protocol**. `TLS` also needs the **CA Certificate (PEM)**; `TCP` and `UDP` are not encrypted.
+5. Enter **Syslog Host / IP** and **Port** (default `6514` for TLS, otherwise `514`).
 6. Set **Minimum Score Threshold** (default `500`).
 7. Select **Create sink**.
    - Success: toast `Added SIEM sink "{name}"`; dialog closes and resets; the sink appears in the table. Audit action `siem.sink.add`.
@@ -309,17 +290,17 @@ Regardless of sink type, the server drops events marked `TLP:AMBER+STRICT` / `TL
 
 ### Test a sink (administrator)
 
-1. In the sinks table, select **Test** on the row.
-2. Wait for the spinner to finish.
-   - Success: toast `Successfully delivered test event to {name} ({target})`; **Sent** increments and the last-sent time updates.
-   - Failure: error toast with the delivery error; **errors** increments and `Last error: …` appears under the sink name.
+1. Under **Results go to**, select **Test** on the row.
+2. Wait while the button says **Testing…**.
+   - Success: toast `Successfully delivered test event to {name} ({target})`, and **Sent** increments.
+   - Failure: error toast with the delivery error; `{n} failed` increments and the error appears under the sink name.
 
 ### Delete a sink (administrator)
 
 1. Select **Delete** on the row, then **Delete sink** to confirm. Events that still wait to be delivered to it are deleted too.
    - Success: toast `Removed sink "{name}"`; the row disappears.
    - Failure: toast with the server message.
-2. Environment-defined sinks (IDs starting `env-`) can be deleted, but behaviour unclear from source: they are rebuilt from environment variables at start-up, so they are likely to reappear after a restart.
+2. Environment-defined sinks (IDs starting `env-`) can be deleted, but come back when Gantry restarts. The dialog says so.
 
 ### Events that could not be delivered
 
@@ -342,10 +323,10 @@ Not available in the UI. Use `GET /api/v4/system/audit/verify` (hash-chain verif
 
 | State | What is shown |
 | --- | --- |
-| Loading | The header **Refresh** icon spins. Before the first response the strip shows fallbacks (`ONLINE`, `v0.1.0`, `0s`, `0`, `0 B`, `IN-PROCESS`). The audit **Refresh** button is disabled while the audit log loads. |
-| Empty | `No collection metrics reported yet.`; `No SIEM output sinks configured yet.` (with configuration hint); `No service telemetry reported yet.`; `No entries yet.` |
-| Error | Status call: toast with server message or `Failed to fetch system status`. Sinks, ICAP and MDE errors are silent and leave the previous data (or the empty/fallback state). Audit errors appear inline in the audit section. |
-| Permission denied | No 403 page. Non-administrators see `Read-only · Admin required to manage sinks`, `Read-only` in the sink **Actions** column, no audit section, and fallback values where the server withholds data (see the access table). |
+| Loading | The header **Refresh** icon spins. Before the first response **Version** and **Storage** are empty, and **Running for** says `0s`. The audit **Refresh** button is disabled while the audit log loads. |
+| Empty | `Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic.`; `No entries yet.` |
+| Error | Status call: toast with server message or `Failed to fetch system status`. Errors of the sinks, gateways and engines are silent and leave the previous data, or the section out. Audit errors appear inline in the audit section. |
+| Permission denied | No 403 page. Non-administrators do not see the sinks, nor the audit log unless they are auditors, and get fewer details where the server withholds them (see the access table). |
 
 Toasts dismiss automatically after 4.5 seconds; at most five are visible.
 
@@ -354,7 +335,9 @@ Toasts dismiss automatically after 4.5 seconds; at most five are visible.
 - `GET /api/v4/system/status/` — runtime status; reduced fields for non-admins (auth: any signed-in user).
 - `GET /api/v4/system/icap/` — ICAP counters (auth: any signed-in user).
 - `GET /api/v4/system/smtp/` — mail gateway counters (auth: any signed-in user).
-- `GET /api/v4/system/mde/` — MDE three-layer status (auth: admin session, or admin API key with `E`/`C` ACL).
+- `GET /api/v4/av/health` — antivirus engines and threat intelligence services (auth: any signed-in user; details for admins only).
+- `POST /api/v4/av/test` — test one of them (auth: admin).
+- `GET /api/v4/system/mde/` — MDE three-layer status (auth: admin session, or admin API key with `E`/`C` ACL; no UI).
 - `GET /api/v4/system/sinks/` — list sinks (auth: admin).
 - `POST /api/v4/system/sinks/` — add a sink; kinds `cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators` (auth: admin).
 - `DELETE /api/v4/system/sinks/{id}/` — remove a sink (auth: admin).
@@ -366,4 +349,4 @@ Toasts dismiss automatically after 4.5 seconds; at most five are visible.
 - `GET /api/v4/system/audit/export?format=json|csv&from=&to=` — export (auth: admin; no UI).
 - `GET /metrics` — Prometheus metrics (auth: admin unless `GANTRY_METRICS_PUBLIC=true`).
 - `GET /readyz`, `GET /healthz`, `GET /api/v4/openapi.json` — unauthenticated.
-- `WS /api/v4/ws/events` — global event stream behind the side-rail **Stream** indicator.
+- `WS /api/v4/ws/events` — global event stream; while it is cut off, the side rail says **Not updating**.

@@ -9,7 +9,7 @@ The **Badlist** holds known-malicious file hashes and IOC tags. The **Safelist**
 How entries affect analysis (`crates/gantry-services/src/safelist_badlist.rs`, `crates/gantry-core/src/dispatcher.rs:2194-2240`):
 
 - **File hash, badlist**: the `SafelistBadlist` service in the FILTER stage adds a +1000 heuristic, so the file reaches **Critical**.
-- **File hash, safelist**: −1000 heuristic, and the file is dropped from further analysis unless **Deep scan** was set. A badlist match always wins over a safelist match.
+- **File hash, safelist**: −1000 heuristic, and the file is dropped from further analysis unless **Scan files on the safelist too** was ticked. A badlist match always wins over a safelist match.
 - **Tag, badlist**: any tag produced by any service with this tag type and value is flagged as a badlist hit. The file name is also checked as tag type `file.name.extracted`.
 - **Tag, safelist**: matching tags are moved to a "safelisted" set. If every tag in a result section is safelisted, that section's positive heuristic score is suppressed.
 - Only **enabled** entries the analysis is cleared for are used.
@@ -17,21 +17,18 @@ How entries affect analysis (`crates/gantry-services/src/safelist_badlist.rs`, `
 Access:
 
 - Listing: any signed-in user (`GET /api/v4/badlist/`, `GET /api/v4/safelist/`), filtered to their clearance.
-- Add, enable/disable, remove: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **Add entry** or the Actions column, and the **Enabled** switch is shown but disabled (tooltip "Only administrators can change list entries").
+- Add, enable/disable, remove: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **Add entry** or the bin at the end of each row, and the **Enabled** switch is shown but disabled (tooltip "Only administrators can change list entries").
 
 ## Layout
 
 ### Header
 
 - Title **Badlist** or **Safelist**.
-- Subtitle:
-  - Badlist: "Known-malicious hashes and IOCs triggering immediate malicious verdicts."
-  - Safelist: "Known-benign hashes and IOCs suppressing false positives."
-- Buttons **Refresh** and **Add entry**.
+- Buttons **Refresh** and **Add entry** (administrators only).
 
 ### Filter
 
-A text field with placeholder `Filter by hash, tag type, or value…`. It filters the loaded rows in the browser as you type (no server call). It matches the entry ID, the SHA-256 and the tag type and value. **It does not match SHA-1 or MD5 values**, except through the entry ID, which for a hash entry is the hash you added.
+A text field with placeholder `Hash, tag, or value`. It filters the loaded rows in the browser as you type (no server call). It matches the entry ID, the SHA-256 and the tag type and value. **It does not match SHA-1 or MD5 values**, except through the entry ID, which for a hash entry is the hash you added.
 
 ### Table
 
@@ -40,17 +37,16 @@ At most 100 entries, newest update first (`updated DESC`). There is no paging an
 | Column | Content |
 | --- | --- |
 | **Enabled** | Switch, `aria-label` `Disable entry <id>` or `Enable entry <id>` |
-| **Type** | `file`, `tag` or `signature` |
-| **Indicator (hash / tag)** | `<tag type>: <tag value>` for tags; otherwise the SHA-256, then SHA-1, MD5 or the ID |
-| **Sources & reason** | All source reasons joined with `; `, or `—` |
+| **Hash or tag** | `<tag type>: <tag value>` for tags; otherwise the SHA-256, then SHA-1, MD5 or the ID |
+| **Reason** | All source reasons joined with `; ` |
 | **Added** | Relative time of `added` |
-| **Actions** | Delete (bin icon, tooltip `Delete from Badlist` or `Delete from Safelist`) |
+| Actions (administrators only, no visible heading) | Delete (bin icon, tooltip `Delete from Badlist` or `Delete from Safelist`) |
 
 Signature-type entries (safelist only, created through the API) are listed but cannot be created from this page.
 
 ### Add entry dialog
 
-Title **Add Badlist Entry** or **Add Safelist Entry**. It has two tabs, **File hash** (default) and **IOC tag**, followed by a **Reason** field. Footer buttons: **Cancel** and **Add to Badlist** or **Add to Safelist** (shows **Adding…** while saving).
+Title **Add to badlist** or **Add to safelist**. It has two tabs, **File hash** (default) and **IOC tag**, followed by a **Reason** field. Footer buttons: **Cancel** and **Add to Badlist** or **Add to Safelist** (shows **Adding…** while saving).
 
 ### Remove dialog
 
@@ -99,7 +95,7 @@ There is no "already exists" error. The page never sends `classification`, so ne
    - Success: toast `Added entry to Badlist`; the dialog closes and the table reloads.
    - Blank hash: toast "Enter a SHA256, SHA1, or MD5 hash."
    - Admin rights removed after the page loaded: toast `Administrator privileges required`.
-5. The entry applies to new analyses. Existing results are not re-scored; resubmit with **Ignore cache** to re-evaluate a file.
+5. The entry applies to new analyses. Existing results are not re-scored; submit the file again with **Scan again, even if the result is known** to re-evaluate it.
 
 ### Add an IOC tag
 
@@ -112,7 +108,7 @@ There is no "already exists" error. The page never sends `classification`, so ne
 
 ### Add a hash from a submission
 
-The file inspector on the submission detail page has **Badlist** and **Safelist** buttons that add the file's hashes ([submission-detail.md](submission-detail.md)). They are shown only to administrators.
+The file inspector on the submission detail page has **Add to badlist** and **Add to safelist** buttons that add the file's hashes ([submission-detail.md](submission-detail.md)). They are shown only to administrators.
 
 ### Disable or re-enable an entry
 
@@ -132,7 +128,8 @@ The file inspector on the submission detail page has **Badlist** and **Safelist*
 | State | What is shown |
 | --- | --- |
 | Loading | **Refresh** icon spins |
-| Empty | "No badlist entries found." or "No safelist entries found." (also when the filter matches nothing) |
+| Empty | Badlist: "A file with a hash on this list is malicious, whatever the scanners say." Safelist: "A file with a hash on this list is safe, whatever the scanners say." |
+| The filter matches nothing | "No entry matches." |
 | Error | Toast with the message, or `Failed to load <kind>`, `Failed to update entry`, `Failed to add to <kind>`, `Delete failed` |
 | Permission denied | Non-admins see no write controls; the **Enabled** switch is disabled |
 

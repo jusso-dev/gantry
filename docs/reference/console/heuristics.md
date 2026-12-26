@@ -12,11 +12,11 @@ Any signed-in user can view it. Records are filtered to the user's clearance. Th
 
 ### Header
 
-Title **Detection heuristics**, subtitle "Scoring rules, caps, ATT&CK mappings, and hit counts.", and a **Refresh** button.
+Title **Detection heuristics** and a **Refresh** button.
 
 ### Filter
 
-A text field with placeholder `Filter by heuristic ID, service, ATT&CK ID, or description…`.
+A text field with placeholder `ID, name, service, or ATT&CK technique`.
 
 The filter is applied twice (`HeuristicsPage.tsx:14-40`):
 
@@ -32,11 +32,10 @@ At most 200 rows, in heuristic ID order (`heur_id ASC`). There is no paging and 
 | Column | Content |
 | --- | --- |
 | **ID** | `heur_id` |
+| **Name** | Name, with the description below |
 | **Service** | `service_name`, or the part of the ID before the first `.` |
-| **Name & description** | Name, with the description below |
-| **Score** | Score pill, coloured by verdict tier |
-| **Max** | `max_score` (cap on the total this heuristic can contribute), or `—` |
-| **ATT&CK** | One chip per ATT&CK technique ID, or `—` |
+| **Score** | The score, followed by `to {max_score}` if there is a higher cap on the total that this heuristic can contribute |
+| **ATT&CK** | ATT&CK technique IDs, separated by commas |
 | **Hits** | `stats.count`, or `0` |
 
 ## Controls reference
@@ -51,8 +50,8 @@ At most 200 rows, in heuristic ID order (`heur_id ASC`). There is no paging and 
 ### Look up what a heuristic means
 
 1. Type part of its ID (e.g. `YARA`), service name or description in the filter.
-2. Read the **Name & description**, **Score** and **Max** columns.
-   - No matches: "No heuristics registered or matching filter."
+2. Read the **Name** and **Score** columns.
+   - No matches: "No heuristic matches."
 
 ### Find heuristics for an ATT&CK technique
 
@@ -68,7 +67,7 @@ At most 200 rows, in heuristic ID order (`heur_id ASC`). There is no paging and 
 | State | What is shown |
 | --- | --- |
 | Loading | **Refresh** icon spins |
-| Empty | "No heuristics registered or matching filter." |
+| Empty | "No heuristic matches." |
 | Error | Toast with the message or `Failed to load heuristics` |
 | Permission denied | Not applicable; out-of-clearance rows are left out |
 

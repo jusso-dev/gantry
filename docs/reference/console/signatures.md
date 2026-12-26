@@ -7,17 +7,17 @@
 This page manages the YARA rules stored in Gantry's signature table, which the built-in `YaraScanner` service compiles and runs. Only signatures with status `DEPLOYED` and type `yara` (or no type) go into the ruleset (`gantry-services/src/yara_scanner.rs:240-242`). `NOISY` and `DISABLED` rules are kept but do not run. Any change to a deployed rule changes the ruleset fingerprint, so the scanner rebuilds its cache.
 
 - Viewing: any signed-in user (`GET /api/v4/signature/`), filtered to their clearance.
-- Create, edit, change status, delete: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **New signature** or the Actions column (edit, delete), and the status is shown as a plain badge instead of a button.
+- Create, edit, change status, delete: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **New signature** or the buttons at the end of each row, and the status is plain text instead of a select.
 
 ## Layout
 
 ### Header
 
-Title **YARA signatures**, subtitle "Manage detection rules, deployment status, and custom YARA.", and two buttons: **Refresh** and **New signature**.
+Title **YARA signatures**, and two buttons: **Refresh** and **New signature** (administrators only).
 
 ### Filter
 
-A text field with placeholder `Filter signatures by name, source, status…`. **Each keystroke reloads the list from the server**, with the text as a Lucene query (`query=<text>`). A plain word is a substring match on the stored rule JSON, which includes the rule body. Field queries such as `status:NOISY` or `source:custom` also work (see [search.md](search.md#searchable-fields)). An incomplete query while typing (e.g. `status:`) can produce an error toast for each keystroke.
+A text field with placeholder `Name, source, or status`. **Each keystroke reloads the list from the server**, with the text as a Lucene query (`query=<text>`). A plain word is a substring match on the stored rule JSON, which includes the rule body. Field queries such as `status:NOISY` or `source:custom` also work (see [search.md](search.md#searchable-fields)). An incomplete query while typing (e.g. `status:`) can produce an error toast for each keystroke.
 
 ### Table
 
@@ -25,17 +25,16 @@ At most 100 rows, newest first (`last_modified DESC`). There is no paging and no
 
 | Column | Content |
 | --- | --- |
-| **Status** | Button showing `DEPLOYED` (green), `NOISY` (amber) or `DISABLED` (red). Tooltip: `Click to cycle DEPLOYED -> NOISY -> DISABLED`. |
-| **Rule name** | Name, with the description below if set |
-| **Source** | `source` |
-| **Type** | `sig_type`, else `type`, else `yara` |
+| **Rule** | Name, with the description below if set |
+| **Status** | Administrators: a select with **Deployed**, **Noisy** and **Disabled**. Others: the status as text. |
+| **Source** | `source`. **Built-in** for the rules that come with Gantry (`gantry_builtin`). |
 | **Hits** | How many times a rule of the signature matched (`stats.count`). Matches in files that are marked higher than the signature are not counted, and neither are results from the cache. |
 | **Modified** | Relative time of `last_modified` |
-| **Actions** | Try on stored files (crosshair, opens [Hunt](hunt.md) with the rule), edit (pencil, tooltip `Edit YARA rule`) and delete (bin, tooltip `Delete signature`) |
+| Actions (administrators only, no visible heading) | Try on stored files (crosshair, opens [Hunt](hunt.md) with the rule), edit (pencil, tooltip `Edit YARA rule`) and delete (bin, tooltip `Delete signature`) |
 
 ### Create / Edit dialog
 
-Title **Create YARA Signature** or **Edit YARA Signature**. Row 1: **Rule Name**, **Source**, **Status**. Then **Description**, then **YARA Rule Definition** (12-row monospace text area, spell-check off). Footer buttons: **Cancel** and **Save signature** (shows **Saving…** while saving).
+Title **Create YARA Signature** or **Edit YARA Signature**. Row 1: **Rule Name**, **Source**, **Status**. Then **Description**, then **YARA Rule Definition** (12-row monospace text area, spell-check off). Footer buttons: **Try on stored files** (opens [Hunt](hunt.md) with the rule), **Cancel** and **Save signature** (shows **Saving…** while saving).
 
 ### Delete dialog
 
@@ -50,7 +49,8 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 | **Refresh** | button | — | Toast `Failed to load signatures` or the server message | `GET /api/v4/signature/?query=<filter>&rows=100` |
 | **New signature** | button (administrators only) | — | — | Opens the dialog with defaults. |
 | Filter | text | empty | Bad syntax: error toast | Reloads from the server on every change. |
-| Status button | button (cycles; a plain badge for non-admins) | the current status | Admin rights removed after the page loaded: `Administrator privileges required` | Next status: `DEPLOYED` → `NOISY` → `DISABLED` → `DEPLOYED`. Calls `PUT /api/v4/signature/change_status/<id>/<status>/`. Success toast: `<name> -> <STATUS>`. |
+| Status | select (plain text for non-admins): **Deployed**, **Noisy**, **Disabled** | the current status | Admin rights removed after the page loaded: `Administrator privileges required` | `PUT /api/v4/signature/change_status/<id>/<status>/`. Success toast: `<name>: <status>`, for example `Custom_Suspicious_Rule: Noisy`. |
+| Try on stored files | icon button (administrators only) | — | — | Opens [Hunt](hunt.md) with the rule. |
 | Edit | icon button (administrators only) | — | — | Opens the dialog with the rule's values. |
 | Delete | icon button (administrators only) | — | — | Opens the delete dialog. |
 
@@ -76,7 +76,7 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 3. Replace the sample text in **YARA Rule Definition** with your rule or rules.
 4. Choose **Status**: `DEPLOYED` to run it now, `NOISY` or `DISABLED` to store it without running.
 5. Click **Save signature**.
-   - Success: toast `Created signature <name>`; the dialog closes and the list reloads. Deployed rules apply to analyses from now on. Earlier results are not re-scanned; resubmit with **Ignore cache** to re-scan.
+   - Success: toast `Created signature <name>`; the dialog closes and the list reloads. Deployed rules apply to analyses from now on. Earlier results are not re-scanned; submit the file again with **Scan again, even if the result is known** to re-scan.
    - Syntax error: toast `Invalid YARA signature syntax: …`. The dialog stays open with your text.
    - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
@@ -90,9 +90,8 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 
 ### Disable, mark noisy, or redeploy a signature
 
-1. Click the status button on the row. Each click moves to the next status: `DEPLOYED` → `NOISY` → `DISABLED` → `DEPLOYED`.
-   - Success: toast `<name> -> <STATUS>`; the badge changes.
-   - To jump straight to a particular status, use the edit dialog's **Status** select instead.
+1. Choose **Deployed**, **Noisy** or **Disabled** in the **Status** column of the row.
+   - Success: toast `<name>: <status>`.
    - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ### Delete a signature
@@ -109,7 +108,7 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 | Loading | **Refresh** icon spins |
 | Empty | Administrators: "No signatures found. Click “New signature” to add a YARA rule." Others: "No signatures found." |
 | Error | Toast with the message, or `Failed to load signatures`, `Failed to save signature`, `Failed to change status`, `Delete failed` |
-| Permission denied | Non-admins see no write controls; status is a plain badge |
+| Permission denied | Non-admins see no write controls; the status is plain text |
 
 ## Related API endpoints
 

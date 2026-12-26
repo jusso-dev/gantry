@@ -4,27 +4,26 @@
 
 ## Purpose and access
 
-A workflow is a saved Lucene query over **alerts**, together with actions to apply to every alert it matches: add labels, set priority, set status. Enabled workflows run automatically against each new alert. They can also be run **retroactively** against existing alerts.
+A workflow is a saved Lucene query over **alerts**, together with actions to apply to every alert it matches: add labels, set priority, set status. Enabled workflows run automatically against each new alert. They can also be run on alerts that exist already.
 
 - Viewing (`GET /api/v4/workflow/`): any signed-in user. Only workflows the user is cleared for are listed.
-- Create, edit, delete, **Run retroactively**: administrators only (`AdminUser`). With an API key, the key also needs the `E` (or `C`) ACL. Non-admins do not see **Create workflow** or the **Controls** column.
+- Create, edit, delete, **Run on existing alerts**: administrators only (`AdminUser`). With an API key, the key also needs the `E` (or `C`) ACL. Non-admins do not see **Create workflow** or the buttons at the end of each row.
 
 ## Layout
 
 ### Header
 
-Title **Alert triage workflows**, subtitle "Automated alert labeling, priority, status, and retroactive runs.", and two buttons: **Refresh** and **Create workflow**.
+Title **Workflows**, and two buttons: **Refresh** and **Create workflow** (administrators only).
 
 ### Table
 
 | Column | Content |
 | --- | --- |
-| **Name & query** | Name, with the Lucene query in code style below it |
-| **Actions applied** | `P:<priority>` chip if set, `S:<status>` chip if set, then one chip per label |
-| **State** | **Active** (enabled) or **Paused** (disabled) |
+| **Name** | Name, with the Lucene query in code style below it. **Paused** next to the name if the workflow is disabled. |
+| **What it does** | One line for each: `Priority <priority>`, `Status <status>` and `Labels <labels>` |
 | **Hits** | `hit_count`: how many times the workflow has changed an alert |
 | **Last seen** | Relative time of the last change it made |
-| **Controls** (administrators only) | **Run retroactively** (shows **Running…** while running), edit (pencil, tooltip `Edit workflow`), delete (bin, tooltip `Delete workflow`) |
+| Actions (administrators only, no visible heading) | **Run on existing alerts** (shows **Running…** while running), edit (pencil, tooltip `Edit workflow`), delete (bin, tooltip `Delete workflow`) |
 
 Order is the server default, `last_edit DESC`, up to 100 rows. There is no filter, sort or paging.
 
@@ -52,7 +51,7 @@ Title **Delete Triage Workflow**, message "Permanently delete workflow `<name>`?
 | --- | --- | --- | --- | --- |
 | **Refresh** | button | — | Failure: toast `Failed to load workflows` or the server message | `GET /api/v4/workflow/` |
 | **Create workflow** | button (administrators only) | — | — | Opens the dialog with defaults (below). |
-| **Run retroactively** | button (administrators only) | — | Admin rights removed after the page loaded: `Administrator privileges required`. Invalid workflow classification: `workflow '<id>' has missing or invalid classification '<c>'`. | `POST /api/v4/workflow/<id>/run/` |
+| **Run on existing alerts** | button (administrators only) | — | Admin rights removed after the page loaded: `Administrator privileges required`. Invalid workflow classification: `workflow '<id>' has missing or invalid classification '<c>'`. | `POST /api/v4/workflow/<id>/run/` |
 | Edit (pencil) | icon button (administrators only) | — | — | Opens the dialog with the workflow's values. |
 | Delete (bin) | icon button (administrators only) | — | — | Opens the delete dialog. |
 
@@ -80,7 +79,7 @@ Editing caveats:
 
 From `crates/gantry-core/src/workflow.rs`:
 
-- **When**: every enabled workflow is checked against each new alert as it is created. **Run retroactively** runs one workflow against all existing alerts that match its query, within the clearance shared by the workflow, its creator and editor, and you.
+- **When**: every enabled workflow is checked against each new alert as it is created. **Run on existing alerts** runs one workflow against all existing alerts that match its query, within the clearance shared by the workflow, its creator and editor, and you.
 - **Order**: workflows that set `MALICIOUS` run first, then `NON-MALICIOUS`, then `ASSESS`, then `TRIAGED`, then those with no status. Ties are ordered by name, then ID.
 - **Labels** are added if not already present. Workflows never remove labels.
 - **Priority** is set only if no analyst or earlier workflow has already set one on that alert.
@@ -107,7 +106,7 @@ From `crates/gantry-core/src/workflow.rs`:
 
 ### Apply a workflow to existing alerts
 
-1. Click **Run retroactively** on the row.
+1. Click **Run on existing alerts** on the row.
    - Success: toast `Workflow "<name>" ran retroactively: <matched> matched, <updated> updated`, and the table reloads. *matched* is alerts matching the query; *updated* is those actually changed.
    - Admin rights removed after the page loaded: toast `Administrator privileges required`.
    - This runs even if the workflow is **Paused**.
@@ -117,13 +116,13 @@ From `crates/gantry-core/src/workflow.rs`:
 1. Click the pencil icon.
 2. Change fields and click **Save workflow**.
    - Success: toast `Updated workflow "<name>"`.
-   - Changing priority or status to **No change** has no effect (see the editing caveats).
+   - **No change** for priority or status means that the workflow no longer sets it.
 
 ### Pause or resume a workflow
 
 1. Click the pencil icon.
 2. Untick, or tick, **Workflow enabled for incoming alerts**.
-3. Click **Save workflow**. The **State** column shows **Paused** or **Active**.
+3. Click **Save workflow**. While it is off, **Paused** is next to its name.
 
 ### Delete a workflow
 
@@ -137,9 +136,9 @@ From `crates/gantry-core/src/workflow.rs`:
 | State | What is shown |
 | --- | --- |
 | Loading | **Refresh** icon spins |
-| Empty | "No triage workflows configured." |
+| Empty | "A workflow sets the status, priority, or labels of new alerts that match a query." |
 | Error | Toast with the message, or `Failed to load workflows` / `Failed to save workflow` / `Retroactive run failed` / `Delete failed` |
-| Permission denied | Non-admins see no **Create workflow** button and no **Controls** column |
+| Permission denied | Non-admins see no **Create workflow** button and no buttons in the rows |
 
 ## Related API endpoints
 

@@ -10,26 +10,24 @@ The page can be opened from the global search field in the top bar, or with `/` 
 
 ## Layout
 
-1. Title **Search**, subtitle "Query submissions, files, alerts, signatures, and lists."
-2. Search bar: the query field (placeholder `Lucene query e.g. score:>=500 AND type:executable/*`), a help (`?`) button inside its right edge (tooltip `Lucene syntax cheat-sheet`), and a **Search** button.
-3. The **Lucene query cheat-sheet** panel, shown when the help button is toggled on. Its header reads "Click an example to execute".
+1. Title **Search**.
+2. Search bar: the query field (placeholder `Words, or a query such as score:>=500`), a help (`?`) button inside its right edge (tooltip `Examples of queries`), and a **Search** button.
+3. The **Examples** panel, shown when the help button is toggled on.
 4. Index tabs: **All**, **Submissions**, **Files**, **Results**, **Alerts**, **Signatures**, **Heuristics**, **Badlist**, **Safelist**, **Workflows**.
-5. Two columns:
-   - **Facets** sidebar on the left.
-   - Results on the right. The header reads `<n> result(s) in <index>` (or **Searching…**) with the current query on the right, followed by the result list.
+5. The results, headed `<n> results` (or **Searching…**).
 
 ### Result rows
 
 Each result is a link. The row shows:
 
-- the index name (`submission`, `file`, `alert` …; on **All** this is the index the record came from);
-- a compact verdict badge if the record has `max_score` or `score`;
 - a title, from the first field present of: `params.description`, `file.name`, `name`, `title_text`, `heur_id`, `sha256`, `sid`, `alert_id`, `id`;
+- a verdict if the record has a `max_score` or `score` of 100 or more;
 - a classification badge;
 - a relative time from `times.submitted`, `reporting_ts`, `created` or `added`;
+- on **All**, the kind of record (**Submission**, **File**, **Alert** …);
 - a second line with `description`, `sha256`, `sid`, `service_name` or `query`.
 
-Where a row links (`SearchPage.tsx:31-41`):
+Where a row links (`SearchPage.tsx:34-44`):
 
 | Record has | Opens |
 | --- | --- |
@@ -45,9 +43,7 @@ At most 40 results are shown. There is no paging and no sort control.
 
 ### Facets
 
-Only the **All** tab returns facets from the server: a facet named `index` with the number of matches in each index. Each facet shows up to 8 values with counts. Other tabs show "No facet aggregations for this query. Try filtering by index tab or Lucene field."
-
-Clicking a value of the `index` facet opens that index. Clicking a value of another facet adds `<facet>:"<value>"` to the query (joined with `AND`) and runs it.
+The server returns a facet only for the **All** tab: `index`, with the number of matches in each index. The page does not show that one, because the tabs narrow down by kind already. For any other facet, a panel at the left lists up to 8 values with counts, and a click adds `<facet>:"<value>"` to the query (joined with `AND`) and runs it.
 
 ## Controls reference
 
@@ -55,10 +51,9 @@ Clicking a value of the `index` facet opens that index. Clicking a value of anot
 | --- | --- | --- | --- | --- |
 | Query field | text | From `?q=` or `?query=`, else empty (meaning `*`) | Over 4096 bytes: `query exceeds maximum length of 4096 bytes`. Over 256 tokens: `query exceeds maximum token count of 256`. Syntax errors, e.g. `unexpected token at position <n>: …`, `expected 'TO' in range query for '<field>', got …`. All appear as an error toast. | — |
 | **Search** / **Enter** | submit | — | — | Sets the active query (blank becomes `*`), writes `?q=&index=` to the URL, and calls `GET /api/v4/search/<index>/?query=<q>&rows=40&offset=0`. |
-| Help (`?`) button | toggle | closed | — | Shows or hides the cheat-sheet. |
-| Cheat-sheet examples | buttons | `score:>=500`, `type:executable/*`, `labels:ransomware`, `service_name:YaraScanner AND score:>100`, `sha256:e3b0c442*` | — | Puts the example in the field and runs it **without updating the URL**. |
+| Help (`?`) button | toggle | closed | — | Shows or hides the examples. |
+| Examples | buttons | `score:>=500`, `type:executable/*`, `labels:ransomware`, `service_name:YaraScanner AND score:>100`, `sha256:e3b0c442*`, `created:>now-7d`, `created:now-1d/d`, `owner:admin` | — | Puts the example in the field and runs it **without updating the URL**. While the URL has a `?q=`, the page goes back to that query. |
 | Index tabs | tabs | From `?index=`, else **All** | Unknown index in the URL: `unknown search index: "<name>"` | Switches index and re-runs the current query. |
-| Facet values | buttons | — | — | Adds `AND <facet>:"<value>"` and runs the query. |
 | Result rows | links | — | — | See the routing table. |
 
 ### What each tab searches
@@ -122,25 +117,25 @@ On the **All** tab a field query runs against every index, using each index's ow
 
 1. Open **Search** from the nav, or press `/` and type in the top bar.
 2. Enter a query and press **Enter** or click **Search**.
-   - Success: `<n> result(s) in <index>` and the list.
-   - No matches: "No results matched `<query>`."
+   - Success: `<n> results` and the list.
+   - No matches: "Nothing found."
    - Syntax error: error toast; the previous results stay.
 3. Click a result to open it.
 
 ### Narrow to one index
 
 1. Run a query on **All**.
-2. Read the `index` facet to see where matches are.
+2. The right of each row says what kind of record it is.
 3. Click the matching tab (e.g. **Alerts**). The same query runs against that index only.
 
-### Use the cheat-sheet
+### Use an example
 
 1. Click the `?` button in the query field.
 2. Click an example. It runs at once and the panel closes. The URL is not updated, so copying the URL at this point will not reproduce the result; run **Search** once to update it.
 
 ### Share or bookmark a search
 
-1. Run a query with **Search** or a facet click.
+1. Run a query with **Search**.
 2. Copy the address bar, e.g. `/search?q=max_score%3A%3E%3D500&index=submission`.
    - Opening it later runs the same search.
 
@@ -152,9 +147,8 @@ Search has no saved-search feature. Bookmark the URL instead. To act on alerts t
 
 | State | What is shown |
 | --- | --- |
-| Loading | Header reads **Searching…**; list area shows a spinner and **Executing query…** |
-| Empty | "No results matched `<query>`." |
-| No facets | "No facet aggregations for this query. Try filtering by index tab or Lucene field." |
+| Loading | **Searching…** in the header, and with a spinner in the list |
+| Empty | "Nothing found." |
 | Error | Toast with the server message, or `Search failed` |
 | Permission denied | Records above the user's clearance are left out silently |
 

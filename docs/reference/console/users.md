@@ -6,8 +6,8 @@
 
 The Users page lists local operator accounts and lets an administrator create, change, and delete them. It is the only user-management screen in the console.
 
-- The route is wrapped in `AdminRoute` (`frontend/src/App.tsx:31-70`). A signed-in user whose `is_admin` is false who opens `/admin/users` sees an **Access restricted** panel instead of the page (see [States](#states)).
-- The **Users** nav item (under **System**) and the **Users & roles** entry in the account menu are shown only to administrators (`frontend/src/components/Layout.tsx:84`, `:379-388`).
+- The route is wrapped in `AdminRoute` (`frontend/src/App.tsx:44-83`). A signed-in user whose `is_admin` is false who opens `/admin/users` sees an **Access restricted** panel instead of the page (see [States](#states)).
+- The **Users** nav item (under **System**) and the **Users & roles** entry in the account menu are shown only to administrators (`frontend/src/components/Layout.tsx:97`, `:397-406`).
 - Every API call on this page requires an administrator on the server: `GET /api/v4/user/list` and `DELETE /api/v4/user/{username}` use `AdminUser`; `POST /api/v4/user/{username}` lets only an effective administrator create accounts or change another user (`crates/gantry-server/src/routes/user.rs:37-46`, `:120-134`, `:451-473`). An API key also needs the `E` or `C` ACL.
 
 What the page does not do: set clearances with caveats or groups, and set the groups of a user. Use the API for those (see [Tasks without UI controls](#tasks-without-ui-controls)).
@@ -17,7 +17,7 @@ What the page does not do: set clearances with caveats or groups, and set the gr
 ### Header
 
 - Heading: **Users**
-- Subheading: `Manage operator accounts, roles, and clearance levels.`
+- `Sign in with a second factor to change accounts.`, if the server needs one and you did not use one. **Create user** and the buttons in the rows are then disabled.
 - **Refresh** button (icon spins while loading).
 - **Create user** button.
 
@@ -27,13 +27,13 @@ Rows are in username order (`ORDER BY username ASC`, `crates/gantry-store/src/da
 
 | Column | Content |
 | --- | --- |
-| **Username** | Login name. |
-| **Name & email** | Display name; email underneath, or `—`. |
+| **Username** | Login name. **Disabled** next to it if the account is not active. |
+| **Name** | Display name; email underneath, if there is one. |
 | **Clearance** | Classification badge showing the user's maximum classification (for example `TLP:AMBER`). Colour follows the TLP level. |
-| **Roles** | An **admin** badge (shield icon) for administrators, and `approver` and `auditor`. `Analyst` if they have none of these. The tooltip lists every role that is stored. |
-| **Status** | `Active` (green) or `Disabled` (red), and below it how they sign in: `Two-factor on`, `Password only`, or `Single sign-on`. |
-| **Last login** | Relative time of the last login, or `Never`. |
-| **Actions** | Edit (pencil, aria-label `Edit {username}`) and Delete (bin icon, aria-label `Delete {username}`; disabled on your own row). |
+| **Roles** | `Administrator`, `Approver` and `Auditor`, separated by commas. `Analyst` if they have none of these. The tooltip lists every role that is stored. |
+| **Signs in with** | `Password and code`, `Password only`, or `Single sign-on`. |
+| **Last sign-in** | Relative time of the last sign-in, or `Never`. |
+| Actions (no visible heading) | Edit (pencil, aria-label `Edit {username}`) and Delete (bin icon, aria-label `Delete {username}`; disabled on your own row). |
 
 ### Create user dialog
 
@@ -55,22 +55,22 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 | --- | --- | --- | --- | --- |
 | **Refresh** | Button | — | Failure: toast with server message or `Failed to load users`. | `GET /api/v4/user/list/` |
 | **Create user** | Button | — | — | Opens the Create user dialog with defaults. |
-| Delete (bin icon) | Icon button | Disabled on your own row | If triggered for yourself: toast `You cannot delete your own account.` (client guard, `UsersPage.tsx:99-105`). | Opens the delete confirmation. |
+| Delete (bin icon) | Icon button | Disabled on your own row | If triggered for yourself: toast `You cannot delete your own account.` (client guard, `UsersPage.tsx:41-47`). | Opens the delete confirmation. |
 
 ### Create user fields
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Username** | Text | Empty; placeholder `jdoe` | Required (trimmed): toast `Username and password are required.` Server: max 256 bytes (`Username exceeds maximum allowed length of 256 bytes`). A username that was previously deleted cannot be reused: `Username '{name}' was previously deleted and cannot be reused`. An existing username is rejected: 409 `User '{name}' already exists`. | URL path segment and `username` in the body. |
+| **Username** | Text | Empty; placeholder `jdoe` | Required: the browser asks for it. Only blanks: toast `Username and password are required.` Server: max 256 bytes (`Username exceeds maximum allowed length of 256 bytes`). A username that was previously deleted cannot be reused: `Username '{name}' was previously deleted and cannot be reused`. An existing username is rejected: 409 `User '{name}' already exists`. | URL path segment and `username` in the body. |
 | **Full Name** | Text | Empty; placeholder `Jane Doe` | None. Blank uses the username. | `name` |
-| **Email** | Email input | Empty; placeholder `analyst@example.org` | The dialog is not a form, so the browser does not validate the email format; the server stores any string. Blank is stored as no email. | `email` |
-| **Initial Password** | Password | Empty | Required: toast `Username and password are required.` Server: max 1024 bytes. When the server runs with `GANTRY_ISM_PASSWORD_POLICY=true`, passwords must be at least 14 characters, or at least 10 characters with 3 of 4 character classes; errors: `ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)` or `ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)`. Without that setting at least 8 characters: `The password must have at least 8 characters`. | `password` (hashed with Argon2id on the server) |
+| **Email** | Email input | Empty; placeholder `analyst@example.org` | The browser checks the format; the server stores any string. Blank is stored as no email. | `email` |
+| **Initial Password** | Password | Empty | Required: the browser asks for it. Server: max 1024 bytes. When the server runs with `GANTRY_ISM_PASSWORD_POLICY=true`, passwords must be at least 14 characters, or at least 10 characters with 3 of 4 character classes; errors: `ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)` or `ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)`. Without that setting at least 8 characters: `The password must have at least 8 characters`. | `password` (hashed with Argon2id on the server) |
 | **Ask for a new password at first sign-in** | Checkbox | Checked | — | `must_change_password`. The account can do nothing but choose a new password until it has. |
 | **Clearance** | Select | The deployment's markings, lowest first. Default is the unrestricted one. | Server normalises the value against the active classification preset; invalid values return the markings error as a 400. Caveats and groups cannot be chosen here; set those through the API. | `classification` — the user's clearance ceiling; items above it are hidden or refused. |
 | **Administrator** | Checkbox | Unchecked | — | `is_admin`, and the label `administration` in `roles`. |
 | **Approver**, **Auditor** | Checkboxes | Unchecked | — | `approver` and `auditor` in `roles`. |
 | **Cancel** | Button | — | — | Closes and clears the dialog. |
-| **Create user** | Button | Disabled while saving | Failure: toast with server message or `Failed to create user`; dialog stays open. | `POST /api/v4/user/{username}/` with `{ username, name, email, password, classification, is_admin, is_active: true, roles, create_only: true }`. Success toast `Created user {username}`; dialog closes; table reloads. Audit action `user.create`. |
+| **Create user** | Button | Disabled while saving | Failure: toast with server message or `Failed to save the user`; dialog stays open. | `POST /api/v4/user/{username}/` with `{ username, name, email, password, classification, is_admin, is_active: true, roles, create_only: true }`. Success toast `Created user {username}`; dialog closes; table reloads. Audit action `user.create`. |
 
 > **Existing usernames are rejected.** The page sends `create_only: true`, so the server refuses to overwrite an existing account and returns 409 `User '{username}' already exists`; the toast shows that message and the dialog stays open. The insert is atomic, so two simultaneous creates of the same name cannot overwrite each other either.
 
@@ -106,8 +106,8 @@ For people who use single sign-on, the group mappings of the provider, if there 
 5. Choose **Clearance**.
 6. Tick **Approver** or **Auditor** if they need it.
 7. Select **Create user**.
-   - Success: toast `Created user {username}`; the new row shows `Active`, the clearance badge, and `Never` as the last login.
-   - Failure (missing fields): toast `Username and password are required.`
+   - Success: toast `Created user {username}`; the new row shows the clearance badge, the roles, and `Never` under **Last sign-in**.
+   - Failure (missing fields): the browser says which one.
    - Failure (password policy): toast with the ISM-0421 message.
    - Failure (deleted username): toast `Username '{name}' was previously deleted and cannot be reused`.
    - Failure (username taken): toast `User '{name}' already exists`.
@@ -115,7 +115,7 @@ For people who use single sign-on, the group mappings of the provider, if there 
 ### Create an administrator account
 
 1. Follow the steps above, but tick **Administrator** before selecting **Create user**.
-   - Success: the row shows the **admin** badge.
+   - Success: the row shows `Administrator` under **Roles**.
 
 ### Make somebody an approver, or close an account
 

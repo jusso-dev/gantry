@@ -9,7 +9,7 @@ export const PAGES: DocPage[] = [
     group: 'How-to guides',
     title: 'Cross-domain transfers & external dropboxes',
     summary:
-      'Submit files across security domains under a directional policy, review held transfers under two-person Separation of Duties, share upload dropboxes and download links with external parties, and set up watched folders and identity providers.',
+      'Send files across security domains under a transfer policy, review held transfers under two-person Separation of Duties, let external parties send and download files, and set up watched folders and identity providers.',
     primaryAction: { label: 'Open Transfers', to: '/transfers' },
     sections: [
       {
@@ -21,10 +21,10 @@ export const PAGES: DocPage[] = [
         table: {
           headers: ['Task', 'Who can do it'],
           rows: [
-            { cells: ['Submit a transfer', 'Any signed-in user, for a source classification within their clearance'] },
+            { cells: ['Send a file', 'Any signed-in user, for a source classification within their clearance'] },
             {
               cells: [
-                'See the quarantine queue',
+                'See the transfers under Quarantine',
                 'Approvers, auditors and admins see every item within their clearance; everyone else sees only their own submissions',
               ],
             },
@@ -34,61 +34,61 @@ export const PAGES: DocPage[] = [
                 'An approver or admin who is neither the submitter nor the sponsor of that transfer',
               ],
             },
-            { cells: ['Use the urgent override', 'Administrators only, and only where the directional policy allows it'] },
+            { cells: ['Use the urgent override', 'Administrators only, and only where the transfer policy allows it'] },
             { cells: ['Download a released file', 'The submitter, an approver, an auditor or an admin, within clearance'] },
-            { cells: ['Create an upload dropbox (`write_only`)', 'Any signed-in user (non-admins are limited to 50 active shares)'] },
-            { cells: ['Create a download (`read_only`) or `read_write` share', 'Approvers and admins'] },
+            { cells: ['Create a share to send files (`write_only`)', 'Any signed-in user (non-admins are limited to 50 active shares)'] },
+            { cells: ['Create a share to download a file (`read_only`), or for both (`read_write`)', 'Approvers and admins'] },
             { cells: ['Revoke a share', 'The share’s creator or an admin'] },
-            { cells: ['Enrol or disable TOTP', 'Each user for their own account, from an interactive session (not an API key)'] },
+            { cells: ['Set up or disable two-factor authentication', 'Each user for their own account, from an interactive session (not an API key)'] },
             { cells: ['Watched folders and single sign-on', 'Administrators only'] },
           ],
         },
       },
       {
         id: 'submit-transfer',
-        heading: '1. Submit a low-to-high transfer',
+        heading: '1. Send a file from low to high',
         callout: {
           tone: 'info',
           title: 'Direction comes from classifications, not domains',
-          body: 'Source and target domains are free-text labels. Gantry decides the direction by comparing the two classifications: target higher than source is `low_to_high`; equal is `lateral`; source higher than target, or markings that cannot be compared, is `high_to_low`.',
+          body: 'The domains under From and To are free-text labels. Gantry decides the direction by comparing the two markings: target higher than source is `low_to_high`; equal is `lateral`; source higher than target, or markings that cannot be compared, is `high_to_low`.',
         },
         steps: [
           {
             title: 'Open Transfers → Policies & submit',
-            body: 'The tab lists the directional policies as cards. The built-ins are `one-way-low-to-high` (high-to-low is blocked; CDR and DLP required), `bidirectional-controlled` and `external-exchange` (both allow high-to-low, but only after human approval). Directional policies cannot be created or edited on this page; that is an admin API call (`PUT /api/v4/transfer/policy/{name}`).',
+            body: 'The tab lists the transfer policies in a table, and has the form Send a file below. The built-ins are `one-way-low-to-high` (high-to-low is blocked; CDR and DLP required), `bidirectional-controlled` and `external-exchange` (both allow high-to-low, but only after human approval). Administrators can make and change policies here with New policy and Edit.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
           {
+            title: 'Add the file',
+            body: 'Under Send a file, click Choose file, or switch to Paste text and type or paste text (the samples `Clean Briefing`, `DLP Sensitive Draft` and `Spoofed PDF Payload` fill the form for testing). If you send with nothing selected you see "Select a file to transfer or switch to text paste mode." An empty payload is rejected with `Transfer payload cannot be empty`; files over the engine’s maximum size are rejected with `413`.',
+          },
+          {
             title: 'Pick a policy',
-            body: 'Click Use policy on a card, or choose it in Directional policy. Use policy also copies the policy’s source and target domains into the form (for `one-way-low-to-high` they become `PROTECTED` and `SECRET`). It does not change the classifications.',
+            body: 'Choose it under Transfer policy. If the policy has domains, they are filled in under From and To. It does not change the markings.',
           },
           {
-            title: 'Add the payload',
-            body: 'Under Transfer payload, click Choose file, or switch to Paste text and type or paste content (the samples `Clean Briefing`, `DLP Sensitive Draft` and `Spoofed PDF Payload` fill the form for testing). If you submit with nothing selected you see "Select a file to transfer or switch to text paste mode." An empty payload is rejected with `Transfer payload cannot be empty`; files over the engine’s maximum size are rejected with `413`.',
-          },
-          {
-            title: 'Choose the profile and classifications',
-            body: 'Pick the Gatekeeper profile that screens the file, and set Source classification lower than Target classification. A source classification above your clearance is rejected with `Insufficient classification clearance`. If the same file is already stored in Gantry at a higher classification, the source classification is raised to match.',
+            title: 'Choose the profile and markings',
+            body: 'Pick the Gatekeeper profile that screens the file, and set Marking of the file lower than Marking where it goes. A source classification above your clearance is rejected with `Insufficient classification clearance`. If the same file is already stored in Gantry at a higher classification, the source classification is raised to match.',
           },
           {
             title: 'Fill the optional fields',
-            body: 'File decryption password unlocks a password-protected ZIP, 7z or PDF in memory. Idempotency-Key makes retries safe (see below). Callback URL must be `https://` and its host must be listed in `GANTRY_CALLBACK_ALLOWED_HOSTS`, otherwise the submit fails with `Transfer callback_url rejected: <reason>`. Retention purpose defaults to `Cross-domain operational exchange`. Mark urgent always holds the transfer for human review.',
+            body: 'File password unlocks a password-protected ZIP, 7z or PDF in memory. Why the file is needed defaults to `Cross-domain operational exchange`. Urgent always holds the transfer for human review. Under For programs, Idempotency key makes retries safe (see below), and Callback URL must be `https://` and its host must be listed in `GANTRY_CALLBACK_ALLOWED_HOSTS`, otherwise the server answers `Transfer callback_url rejected: <reason>`.',
           },
           {
-            title: 'Click Submit transfer and read the outcome',
-            body: 'Released: toast `Transfer "<file>" passed directional & Gatekeeper gates and was released.` and, if CDR produced output, Download sanitized output. Held: toast `Transfer "<file>" placed in quarantine (<tx-id>).` with Inspect queue →. Blocked: toast `Transfer "<file>" was blocked by policy.`; the item is stored as `Rejected`. A request error shows the server message as a toast and in a red box above the button.',
+            title: 'Click Send file and read the outcome',
+            body: 'Released: toast `Transfer "<file>" passed directional & Gatekeeper gates and was released.` and, if CDR produced output, Download cleaned file. Held for review: toast `Transfer "<file>" placed in quarantine (<tx-id>).` with Open transfer. Blocked: toast `Transfer "<file>" was blocked by policy.`; the item is stored as `Rejected`. A request error shows the server message as a toast and in a red box above the button.',
           },
         ],
       },
       {
         id: 'why-held',
         heading: 'Why a transfer is held',
-        paragraphs: ['A transfer goes to the quarantine queue instead of being released when any of these is true:'],
+        paragraphs: ['A transfer waits under Quarantine instead of being released when any of these is true:'],
         bullets: [
-          'The directional policy does not allow this direction, or requires human approval for it.',
+          'The transfer policy does not allow this direction, or requires human approval for it.',
           'The Gatekeeper profile does not allow the file.',
-          'Mark urgent was ticked (reason `manual_hold`).',
+          'Urgent was ticked (reason `manual_hold`).',
           'The malware scan did not read all of the file.',
           'Decryption failed.',
           'Content inspection found classification marking, MIP label, RMS, dirty-word, caveat or structured-data issues.',
@@ -97,15 +97,15 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'high-to-low',
-        heading: '2. Submit a high-to-low transfer',
+        heading: '2. Send a file from high to low',
         steps: [
           {
             title: 'Pick a policy that allows high-to-low',
             body: 'Use `bidirectional-controlled`, `external-exchange` or a custom policy. Under `one-way-low-to-high` a high-to-low transfer is held as `directional_blocked` and can never be approved or downloaded.',
           },
           {
-            title: 'Set source above target and submit',
-            body: 'With the built-in policies, high-to-low always needs human approval, so the outcome is `quarantined`. A callback URL is not notified until the final review.',
+            title: 'Set the marking of the file above the marking where it goes',
+            body: 'With the built-in policies, high-to-low always needs human approval, so the outcome is Held for review. A callback URL is not notified until the final review.',
           },
           {
             title: 'Ask a second person to review it',
@@ -119,11 +119,11 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Generate a key before the first submit',
-            body: 'Click UUID next to Idempotency-Key header (optional). Keys are up to 128 ASCII characters, scoped to your account and kept for 24 hours.',
+            body: 'Open For programs and click UUID next to Idempotency key. Keys are up to 128 ASCII characters, scoped to your account and kept for 24 hours.',
           },
           {
-            title: 'Resubmit with the same key',
-            body: 'Identical inputs within 24 hours return the cached decision, and the outcome panel shows "Idempotent replay (cached decision)". No sanitised download is offered on a replay, because cached responses never store file bytes.',
+            title: 'Send again with the same key',
+            body: 'Identical inputs within 24 hours return the cached decision, and the outcome says "It was sent before. This is the decision from then." The cleaned file cannot be downloaded from it, because cached responses never store file bytes.',
           },
           {
             title: 'Know the two conflict errors',
@@ -137,30 +137,30 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'warn',
           title: 'Two-person Separation of Duties is enforced for everyone',
-          body: 'The submitter of a transfer, and the sponsor (the creator of the share or the admin who ran the watched-folder sweep that produced it), can never review it, even as an administrator. The console disables the controls and shows "Separation of duties: submitter cannot self-approve"; the server returns `403` and writes a `transfer.sod_blocked` audit entry.',
+          body: 'The submitter of a transfer, and the sponsor (the creator of the share or the admin who ran the watched folder that produced it), can never review it, even as an administrator. The console shows no controls then, and says "You sent this file, so somebody else has to approve it."; the server returns `403` and writes a `transfer.sod_blocked` audit entry.',
         },
         steps: [
           {
             title: 'Open Transfers → Quarantine',
-            body: 'The page always opens on this tab. Use the status filter (`All`, `Pending review`, `Approved & released`, `Rejected`, `Remediated`, `Expired`) and the text filter (filename, transfer ID, submitter, domains, reason codes). From a submit result, Inspect queue → opens the tab with the item selected.',
+            body: 'The page opens on this tab. Use the status filter (`All`, `Pending review`, `Released`, `Rejected`, `Remediated`, `Expired`) and the text filter (name, submitter, or domain). Load older transfers shows more. After sending a file, Open transfer opens the tab with the transfer selected.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
           {
-            title: 'Select the item and read its hold reasons',
-            body: 'The Review decision panel shows submitter, direction, domains, classifications, policy and profile, SHA-256, retention and the Hold reasons. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
+            title: 'Select the transfer and read why it is held',
+            body: 'The panel on the right shows submitter, direction, domains, marking, policy and profile, SHA-256, purpose and Why it is held. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
           },
           {
             title: 'Look at the content',
             body: 'Click `Look at the content` to read the file as it would leave. Markings, sensitive data, and words that the policy names are highlighted, and the list next to the text leads to each. Above it is the text that the file hides, if there is any. An archive shows each of its files, and pictures follow the text. The rest of a long text appears as you scroll. A policy can ask reviewers to read to the end before they approve a file.',
           },
           {
-            title: 'Enter an Audit justification',
-            body: 'It is required for every decision. Without it you see "Provide an audit justification before recording a review decision." The field clears when you select a different item.',
+            title: 'Enter a Reason for your decision',
+            body: 'It is required for every decision. Without it you see "Provide an audit justification before recording a review decision." The field clears when you select a different transfer.',
           },
           {
             title: 'Record the decision',
-            body: 'Approve & release, Mark remediated or Reject. Each asks first, and approving says which file goes where. Then it shows `Transfer "<file>" approved and released.`; Reject sets `Rejected`; Mark remediated sets `Remediated` without releasing the payload. Reject and remediate also revoke any external shares bound to that transfer. Every decision is written to the audit log.',
+            body: 'Approve and release, Mark remediated or Reject. Each asks first, and approving says which file goes where. Then it shows `Transfer "<file>" approved and released.`; Reject sets `Rejected`; Mark remediated sets `Remediated` without releasing the payload. Reject and remediate also revoke any external shares bound to that transfer. Every decision is written to the audit log.',
           },
           {
             title: 'If approval is refused',
@@ -171,19 +171,14 @@ export const PAGES: DocPage[] = [
       {
         id: 'quorum',
         heading: 'Policies that need more than one approver',
-        callout: {
-          tone: 'warn',
-          title: 'Partial approvals show a misleading toast',
-          body: 'When more approvals are still needed, the first approver still sees `… approved and released.`, but the item stays in Pending review. The page does not show how many approvals have been collected.',
-        },
         steps: [
           {
             title: 'First approver approves',
-            body: 'A directional policy’s `required_approvals` (1–10; 1 for all built-ins) sets how many distinct people must approve. The stricter of the value stored on the transfer and the current policy value applies.',
+            body: 'A transfer policy’s `required_approvals` (1–10; 1 for all built-ins) sets how many distinct people must approve. The stricter of the value stored on the transfer and the current policy value applies. The panel says how many approvals are needed and who has approved. After the first one, the transfer stays in Pending review, and the toast says how many approvals there are.',
           },
           {
             title: 'A different approver approves',
-            body: 'When the number of distinct approvers reaches the requirement, the status changes to `Approved & released`. The same person approving twice gets `409 "Reviewer \'<name>\' has already approved transfer \'<id>\'; a distinct approver is required to satisfy quorum"`.',
+            body: 'When the number of distinct approvers reaches the requirement, the status changes to `Released`. The same person approving twice gets `409 "Reviewer \'<name>\' has already approved transfer \'<id>\'; a distinct approver is required to satisfy quorum"`.',
           },
         ],
       },
@@ -192,7 +187,7 @@ export const PAGES: DocPage[] = [
         heading: 'Urgent override (administrators)',
         callout: {
           tone: 'warn',
-          title: 'The checkbox is shown to non-admin approvers, but fails for them',
+          title: 'Only for administrators',
           body: 'The console only offers it to administrators. Through the API, a review with it by anybody else fails with `403 "Only an administrator with extended (E) privileges may use urgent_override"`.',
         },
         steps: [
@@ -202,7 +197,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Tick the override and approve',
-            body: 'Enter a justification, tick Urgent override and click Approve & release. The override passes directional and hazard checks, but never allows a high-to-low release under a policy that forbids it, and never an RMS-protected file. The decision is logged with `urgent_override: true` and later shows "Urgent / out-of-hours override logged".',
+            body: 'Enter a reason, tick Urgent override and click Approve and release. The override passes policy and hazard checks, but never allows a high-to-low release under a policy that forbids it, and never an RMS-protected file. The decision is logged with `urgent_override: true` and the transfer later says "Released with an urgent override".',
           },
         ],
       },
@@ -212,7 +207,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Find the released item',
-            body: 'In Quarantine, click Download on an `Approved & released` row, or select it and click Download released file. The CDR-clean copy is served when one exists.',
+            body: 'In Quarantine, click Download on a `Released` row. The CDR-clean copy is served when one exists.',
           },
           {
             title: 'If the download is refused',
@@ -222,7 +217,7 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'external-shares',
-        heading: '4. Create an external upload dropbox',
+        heading: '4. Let somebody outside send files',
         steps: [
           {
             title: 'Open Transfers → External shares',
@@ -232,20 +227,20 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Describe the share',
-            body: 'Enter Entity name (1–128 characters, required) and optionally Folder label (default `<entity name> Dropbox`). Leave Access mode as `Upload dropbox (write_only)` and choose the Gatekeeper profile that screens uploads.',
+            body: 'Enter Who it is for (1–128 characters, required) and optionally a Title (default `<name> Dropbox`). Leave They can at `send files` and choose the Gatekeeper profile that screens uploads.',
           },
           {
             title: 'Set the limits',
-            body: 'Expires in (hours): 1–8760, default 24. Max uses (1 = one-time): 1–10000, default 1 (the form cannot create an unlimited share). Passphrase (optional), stored as an Argon2id hash. Retention (days): 1–3650, default 30. Retention purpose: default `Regulated entity intake`.',
+            body: 'Hours until it expires: 1–8760, default 24. How often it can be used: 1–10000, default 1 (the form cannot create an unlimited share). Passphrase (optional), stored as an Argon2id hash. Days to keep files: 1–3650, default 30. Why they are kept: default `Regulated entity intake`.',
           },
           {
-            title: 'Click Create share & generate token',
-            body: 'The Share token created banner shows the token and the public URL `<origin>/share/<token>`. Click Copy URL before dismissing: the server stores only a SHA-256 of the token, so it cannot be shown again. Send any passphrase by a different channel. Non-admins with 50 active shares get `429 "Active external share limit (50) reached; revoke unused shares first"`.',
+            title: 'Click Create share',
+            body: 'The banner Link for `<name>` shows the token and the link `<origin>/share/<token>`. Click Copy link before dismissing: the server stores only a SHA-256 of the token, so it cannot be shown again. Send any passphrase by a different channel. Non-admins with 50 active shares get `429 "Active external share limit (50) reached; revoke unused shares first"`.',
           },
         ],
         callout: {
           tone: 'info',
-          title: 'You cannot review uploads to your own dropbox',
+          title: 'You cannot review files that come through your own share',
           body: 'Uploads are evaluated under the `external-exchange` policy and recorded with submitter `external:<entity name>` and you, the share creator, as sponsor. Separation of Duties therefore stops you reviewing them.',
         },
       },
@@ -254,12 +249,12 @@ export const PAGES: DocPage[] = [
         heading: 'Share a file for download (approvers and admins)',
         steps: [
           {
-            title: 'Choose a read-capable mode',
-            body: 'Pick `Download share (read_only)` or `Read / write (read_write)`. Other users get `403 "Approver or administrator role required to create read-capable external shares"`; API keys also need the `R` ACL.',
+            title: 'Choose what they can do',
+            body: 'Under They can, pick `download a file` or `do both`. Other users get `403 "Approver or administrator role required to create read-capable external shares"`; API keys also need the `R` ACL.',
           },
           {
             title: 'Enter the file’s SHA-256',
-            body: 'File SHA-256 (64 hex characters) is required for `read_only` and optional for `read_write`. The file must exist and be within your clearance.',
+            body: 'SHA-256 of the file (64 hex characters) is required for `download a file` and optional for `do both`. The file must exist and be within your clearance.',
           },
           {
             title: 'Release classified files first',
@@ -267,7 +262,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Create and copy the link',
-            body: 'Click Create share & generate token and copy the URL as for a dropbox.',
+            body: 'Click Create share and copy the link as above.',
           },
         ],
       },
@@ -307,7 +302,7 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'totp',
-        heading: '6. Two-factor authentication (TOTP)',
+        heading: '6. Two-factor authentication',
         callout: {
           tone: 'info',
           title: 'Your password is required',
@@ -316,12 +311,12 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Open Transfers → Folders & identity',
-            body: 'The Two-factor authentication (TOTP) section is available to every user. It shows "TOTP enabled" / `Protected`, "Verification pending" (a secret was issued but not verified) or "TOTP not enrolled" / `Not enabled`, and the remaining recovery codes. If you use single sign-on, it shows "Handled by your identity provider" instead, and there is nothing to set up.',
+            body: 'The Two-factor authentication section is available to every user. It shows `On`, `Enter a code from the app to finish` (a secret was issued but not verified) or `Off`, and the remaining recovery codes. If you use single sign-on, it shows "Handled by your identity provider" instead, and there is nothing to set up.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
           {
-            title: 'Click Enroll TOTP MFA',
+            title: 'Click Set up',
             body: 'Enter your current password in "Confirm your current password" and click Generate secret. On success the Base32 secret, an `otpauth://` URI (issuer `Gantry`) and 8 recovery codes appear once. Copy them now. API keys cannot enrol; an already enabled account gets `409`; a wrong password gets `401 Invalid current password`.',
           },
           {
@@ -337,27 +332,22 @@ export const PAGES: DocPage[] = [
       {
         id: 'watched-folders',
         heading: '7. Watched folders (administrators)',
-        callout: {
-          tone: 'warn',
-          title: 'Sweeps run only when you click Sweep now',
-          body: 'Poll interval (s) is stored, but no server task that runs connectors on a schedule was found. Run each sweep manually, or by calling `POST /api/v4/transfer/connectors/{id}/run`.',
-        },
         steps: [
           {
-            title: 'Fill the Add watched folder form',
-            body: 'Connector ID (lower-case letters, digits, `-`, `_`; up to 64 characters), optional Display name, and the three subdirectories `watch_subdir` (default `inbox`), `output_subdir` (`released`) and `quarantine_subdir` (`quarantine`). They are relative to `<data-dir>/transfers/`, must be distinct and must not be nested or contain `..`.',
+            title: 'Fill in the Add watched folder form',
+            body: 'ID (lower-case letters, digits, `-`, `_`; up to 64 characters), optional Name, Folder to watch (default `inbox`), Folder for released files (`released`) and Folder for held files (`quarantine`). They are relative to `<data-dir>/transfers/`, must be distinct and must not be nested or contain `..`.',
           },
           {
-            title: 'Choose policy, profile and classifications',
-            body: 'Set Directional policy (default `one-way-low-to-high`), Gatekeeper profile (`default`), Source classification and Target classification. Leave Enabled and Remove source file after ingest ticked unless you have a reason not to.',
+            title: 'Choose policy, profile and markings',
+            body: 'Set Transfer policy (default `one-way-low-to-high`), Gatekeeper profile (`default`), Marking of the files and Marking where they go. Leave Enabled and Delete files that were taken ticked unless you have a reason not to. Seconds between checks (30) says how often Gantry looks for files, at most every 10 seconds.',
           },
           {
-            title: 'Click Save connector',
+            title: 'Click Save folder',
             body: 'Toast `Saved watched folder connector "<id>".` Invalid paths return `400 "Invalid watch_subdir: …"` or `400 "<a> and <b> must be distinct and non-nested directories"`.',
           },
           {
-            title: 'Click Sweep now',
-            body: 'Up to 32 files from the watch folder are processed. Released files go to the output folder; held files go to the quarantine folder and the quarantine queue with submitter `connector:<id>` and you as sponsor (so you cannot review them). A paused connector returns `409 "Transfer connector \'<id>\' is currently disabled"`.',
+            title: 'Click Run now if you do not want to wait',
+            body: 'Up to 32 files from the watched folder are processed. Released files go to the folder for released files; held files go to the folder for held files and to Quarantine with submitter `connector:<id>` and you as sponsor (so you cannot review them). A paused connector returns `409 "Transfer connector \'<id>\' is currently disabled"`.',
           },
         ],
       },
@@ -401,7 +391,7 @@ export const PAGES: DocPage[] = [
         id: 'purpose',
         heading: 'Purpose and access',
         paragraphs: [
-          'Transfers moves files between security domains under a directional policy, holds transfers in quarantine for review, creates tokenised external share links and dropboxes, and (on Folders & identity) manages TOTP, watched folders and identity providers. Open it from the left rail: Sanitize & transfer → Transfers. The header reads "Transfers" with the subtitle "Quarantine approvals, directional policies, external shares, and identity."',
+          'Transfers moves files between security domains under a transfer policy, holds transfers in quarantine for review, creates tokenised external share links and dropboxes, and (on Folders & identity) manages TOTP, watched folders and identity providers. Open it from the left rail: Sanitize & transfer → Transfers.',
           'Any signed-in user can open the page. Permissions are checked per action by the server; administrators using an API key also need the `E` ACL.',
         ],
         table: {
@@ -410,12 +400,12 @@ export const PAGES: DocPage[] = [
             { cells: ['View the page and all four tabs', 'Any signed-in user', 'Router'] },
             {
               cells: [
-                'List directional policies',
+                'List transfer policies',
                 'Any signed-in user (non-admins get `decryption_passwords`, `dirty_words` and `blocked_caveats` emptied)',
                 'Server',
               ],
             },
-            { cells: ['Submit a transfer', 'Any signed-in user, source classification within clearance', 'Server'] },
+            { cells: ['Send a file', 'Any signed-in user, source classification within clearance', 'Server'] },
             {
               cells: [
                 'See quarantine items',
@@ -427,10 +417,10 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Approve, remediate or reject',
                 'Approver or admin who is not the submitter or sponsor',
-                'UI disables controls; server returns 403',
+                'UI does not show the controls to others; server returns 403',
               ],
             },
-            { cells: ['Urgent override', 'Effective admin, where the policy allows it', 'Server only'] },
+            { cells: ['Urgent override', 'Effective admin, where the policy allows it', 'UI shows it to admins only; server'] },
             { cells: ['Download a released file', 'Submitter, approver, auditor or admin, within clearance', 'Server'] },
             { cells: ['Create a write-only dropbox', 'Any signed-in user (non-admins: 50 active shares)', 'Server'] },
             { cells: ['Create a read-only or read/write share', 'Approver or admin (API keys also need `R`)', 'Server only'] },
@@ -445,15 +435,15 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout and tabs',
         paragraphs: [
-          'Below the header is a tab bar with four tabs. The page always opens on Quarantine; the active tab is not kept in the URL. A red load-error banner with Retry appears above the panel when a page-level load fails.',
-          'On first load the page fetches the quarantine queue, directional policies, external shares and Gatekeeper profiles in parallel. Folders & identity data loads only when that tab is opened.',
+          'Below the header is a tab bar with four tabs. The page opens on Quarantine. `/transfers?id=<transfer ID>` opens it with that transfer selected, and `/transfers?tab=identity` opens Folders & identity; choosing a tab does not change the address. A red load-error banner with Retry appears above the panel when a page-level load fails.',
+          'On first load the page fetches the transfers, transfer policies, external shares and Gatekeeper profiles in parallel. Folders & identity data loads only when that tab is opened.',
         ],
         table: {
           headers: ['Tab', 'Counter badge (hidden when 0)'],
           rows: [
             { cells: ['`Quarantine`', 'Loaded items with status `pending_review`'] },
-            { cells: ['`Policies & submit`', 'Directional policies loaded'] },
-            { cells: ['`External shares`', 'Loaded shares that are not revoked and not expired (exhausted shares are counted)'] },
+            { cells: ['`Policies & submit`', 'Transfer policies loaded'] },
+            { cells: ['`External shares`', 'Loaded shares that are not revoked and not expired (shares that are used up are counted)'] },
             { cells: ['`Folders & identity`', 'None'], actionLabel: 'Folders & identity reference', actionTo: '/docs/console-transfers-identity' },
           ],
         },
@@ -475,7 +465,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Retry (load-error banner)',
                 '—',
-                'Reloads the quarantine queue, policies and shares. Does not reload Gatekeeper profiles.',
+                'Reloads the transfers, policies and shares. Does not reload Gatekeeper profiles.',
               ],
             },
             {
@@ -499,46 +489,61 @@ export const PAGES: DocPage[] = [
         id: 'quarantine-layout',
         heading: 'Quarantine tab: layout',
         paragraphs: [
-          'A filter bar (six status buttons with counts, a text filter, Refresh) sits above two columns: the Quarantine queue (left, header `<shown> / <total>`) and the sticky Review decision panel (right). Below the `xl` breakpoint they stack.',
+          'A filter bar (six status buttons with counts, a text filter, Refresh) sits above two columns: the list of transfers (left) and the selected transfer (right). Below the `xl` breakpoint they stack. Transfers that wait for a decision come first, then the newest.',
         ],
         bullets: [
-          'Row line 1: filename, status dot and label, and `· Urgent` when the transfer was marked urgent.',
-          'Row line 2: direction label, `source_domain → target_domain`, `classification → target_classification`.',
-          'Row line 3: `Submitter <username>` (with `(you)`), size, retention purpose and `Expires <relative time>` when set.',
-          'Row line 4: hold reason codes joined with ` · `.',
-          'A Download button on `approved_released` rows.',
-          'Clicking a row, or pressing Enter or Space on it, selects it. With nothing selected, the panel shows the first item in the filtered list.',
+          'Row line 1: filename, status, and `Urgent` when the transfer was marked urgent.',
+          'Row line 2: `source_domain → target_domain`, the marking, and `from <username>` (`from you` for your own).',
+          'Row line 3, while it waits for a decision: why it is held, in words, and `Expires <relative time>` when set.',
+          'A Download button on `Released` rows.',
+          'Load older transfers, when there are more. Filters and counts cover the transfers loaded so far.',
+          'Clicking a row or its filename selects it. With nothing selected, the panel shows the first item in the filtered list.',
         ],
       },
       {
         id: 'quarantine-labels',
-        heading: 'Quarantine tab: direction and status labels',
+        heading: 'Quarantine tab: words for direction, status and reasons',
         table: {
-          headers: ['Stored value', 'Label shown'],
+          headers: ['Stored value', 'Shown as'],
           rows: [
-            { cells: ['`low_to_high`, `one_way_low_to_high`', 'Low → High'] },
-            { cells: ['`high_to_low`', 'High → Low'] },
-            { cells: ['`lateral`', 'Lateral'] },
-            { cells: ['`bi_directional`', 'Bi-directional'] },
-            { cells: ['`external_ingress`', 'Ext → Internal'] },
-            { cells: ['`external_egress`', 'Internal → Ext'] },
+            { cells: ['`low_to_high`, `one_way_low_to_high`', 'To higher'] },
+            { cells: ['`high_to_low`', 'To lower'] },
+            { cells: ['`lateral`', 'Same level'] },
+            { cells: ['`bi_directional`', 'Both ways'] },
+            { cells: ['`external_ingress`', 'From outside'] },
+            { cells: ['`external_egress`', 'To outside'] },
             { cells: ['`pending_review`', 'Pending review'] },
-            { cells: ['`approved_released`', 'Approved & released'] },
+            { cells: ['`approved_released`', 'Released'] },
             { cells: ['`rejected`', 'Rejected'] },
             { cells: ['`remediated`', 'Remediated'] },
             { cells: ['`expired`', 'Expired'] },
+            { cells: ['`high_to_low_release`', 'Goes to a lower marking'] },
+            { cells: ['`threat_score_exceeded`', 'May be malicious'] },
+            { cells: ['`dlp_violation`', 'Has sensitive data'] },
+            { cells: ['`cdr_disallowed`', 'Could not be cleaned'] },
+            { cells: ['`encrypted_archive`', 'Locked with a password'] },
+            { cells: ['`unsupported_file_type`', 'Unknown kind of file'] },
+            { cells: ['`type_mismatch`', 'Not what its name says'] },
+            { cells: ['`cve_gate_blocked`', 'Has a known vulnerability'] },
+            { cells: ['`directional_blocked`', 'Direction not allowed'] },
+            { cells: ['`manual_hold`', 'Needs approval'] },
+            { cells: ['`marking_mismatch`', 'The marking does not fit'] },
+            { cells: ['`mip_label_mismatch`', 'The Purview label does not fit'] },
+            { cells: ['`rms_protected`', 'Protected by rights management'] },
+            { cells: ['`dirty_word_match`', 'Has a word on the list'] },
+            { cells: ['`caveat_blocked`', 'Has a caveat that is not allowed'] },
+            { cells: ['`structured_data_invalid`', 'Data does not fit its schema'] },
           ],
         },
       },
       {
         id: 'review-panel',
-        heading: 'Quarantine tab: Review decision panel',
+        heading: 'Quarantine tab: the selected transfer',
         bullets: [
-          'Filename and transfer ID (`tx-…`).',
-          'Details: `Submitter`, `Direction` (raw value), `Domains`, `Classification` (`source → target`), `Policy / profile`, `SHA-256` (first 16 characters; full hash on hover), `Retention purpose`, `Retention expiry` (or `—`).',
-          'Hold reasons: reason codes, then the details as bullets. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
-          'For `pending_review` items: Separation of Duties and authorisation notices, Look at the content, Audit justification, Urgent override and the three decision buttons.',
-          'For other statuses: a Recorded decision block (`Reviewer: <name>`, time, "Urgent / out-of-hours override logged" when used, and the justification or "No justification recorded."), taken from the last approval entry. Approved items also get Download released file.',
+          'Filename, `Submitter`, `Direction`, `Domains`, `Marking` (`source → target`), `Policy`, `Gatekeeper profile`, `Transfer ID` (`tx-…`), `SHA-256` (first 16 characters; full hash on hover), and `Purpose` and `Kept until` if there are any.',
+          'Why it is held: the details as bullets. Non-admin submitters see dirty-word details replaced by "File matched one or more restricted policy keywords (details restricted to administrators)".',
+          'For `Pending review`, for reviewers: whether the cleaned copy or the file as it was sent leaves, Look at the content, Reason for your decision, how many approvals are needed if it is more than one, Urgent override (administrators) and the three decision buttons.',
+          'For other statuses: the status, who decided and when, whether each reviewer read the content to the end, "Released with an urgent override" when that is so, and the reason that was given.',
         ],
         callout: {
           tone: 'info',
@@ -555,59 +560,73 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Status filter',
-                '`All` (default), `Pending review`, `Approved & released`, `Rejected`, `Remediated`, `Expired`, each with a count',
+                '`All` (default), `Pending review`, `Released`, `Rejected`, `Remediated`, `Expired`, each with a count unless it is 0',
                 'Filters the loaded list in the browser.',
               ],
             },
             {
               cells: [
                 'Filter box',
-                'Empty; placeholder "Filter filename, submitter, domain, reason…"',
+                'Empty; placeholder "Name, submitter, or domain"',
                 'Case-insensitive match on filename, transfer ID, submitter, domains and reason codes.',
               ],
             },
-            { cells: ['Refresh', 'Spins while loading', '`GET /api/v4/transfer/quarantine` (server default limit 100).'] },
-            { cells: ['Download (row)', 'Only on `approved_released` rows', 'Downloads the released file under its filename.'] },
+            { cells: ['Refresh', 'Spins while loading', '`GET /api/v4/transfer/quarantine`: everything that waits for a decision, and the newest transfers.'] },
+            { cells: ['Load older transfers', 'Only when there are more', '`GET /api/v4/transfer/quarantine?offset=<n>`.'] },
+            { cells: ['Download (row)', 'Only on `Released` rows', '`GET /api/v4/transfer/quarantine/{id}/download`. Saves the file under the name that it left with.'] },
+            { cells: ['Look at the content', 'Reviewers only', 'Opens the text of the file as it would leave. Next to it: "You read it to the end.", or "The policy asks for this before you approve."'] },
             {
               cells: [
-                'Audit justification (required)',
+                'Reason for your decision (required)',
                 'Empty; cleared on item change',
-                'Sent trimmed as `justification`. Blank: "Provide an audit justification before recording a review decision." (server: `Review justification must not be empty`). Disabled if you cannot review this item.',
+                'Sent trimmed as `justification`. Blank: "Provide an audit justification before recording a review decision." (server: `Review justification must not be empty`).',
               ],
             },
             {
               cells: [
                 'Urgent override',
-                'Unchecked; cleared on item change. Hint: "Flags the audit log for post-release security officer review."',
-                'Sent as `urgent_override`. Admin only on the server; non-admins get 403 for any action with it ticked.',
+                'Administrators only. Unchecked; cleared on item change',
+                'Sent as `urgent_override`. "Releases the file even if checks failed, if the policy allows that. The audit log is flagged for a security officer."',
               ],
             },
             {
               cells: [
-                'Approve & release',
-                'Enabled for `pending_review` items when you are admin or `approver` and not submitter or sponsor',
+                'Approve and release',
+                'Shown for `Pending review` when you are admin or `approver` and not submitter or sponsor',
                 '`POST /api/v4/transfer/quarantine/{id}/review` with `"action":"approve"`.',
               ],
             },
             { cells: ['Mark remediated', 'Same', 'Same endpoint, `"action":"remediate"` → `Remediated`.'] },
             { cells: ['Reject', 'Same', 'Same endpoint, `"action":"reject"` → `Rejected`.'] },
-            { cells: ['Download released file', 'Only for `approved_released` items', '`GET /api/v4/transfer/quarantine/{id}/download`.'] },
           ],
         },
       },
       {
         id: 'policies-panel',
-        heading: 'Policies & submit tab: Directional policies',
+        heading: 'Policies & submit tab: Transfer policies',
         paragraphs: [
-          'Policy cards (three per row from `md`) list the built-ins first (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`), then custom policies by name.',
+          'The table lists the built-ins first (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`), then custom policies by name. Refresh reloads `GET /api/v4/transfer/policy`.',
         ],
-        bullets: [
-          'Name, and `Built-in` for built-ins.',
-          'Flow line: `<source> → <target> · To higher, same, lower classification`, with the directions that the policy allows.',
-          'Description, `Highest destination`, what the policy asks for (such as `Approval to go lower` or `Cleaned`), and a `Weak:` line for what it leaves out.',
-          'Use policy (reads Selected for the current policy) sets Directional policy, copies the policy’s domains into the form and shows `Applied directional policy "<name>" to transfer form.` It does not change classifications.',
-          'Refresh reloads `GET /api/v4/transfer/policy`.',
-        ],
+        table: {
+          headers: ['Column', 'Content'],
+          rows: [
+            { cells: ['`Name`', 'Policy name, with the description as its tooltip.'] },
+            { cells: ['`Domains`', '`<source> → <target>`, with `Any` for one that the policy does not name.'] },
+            {
+              cells: [
+                '`May go to`',
+                'The directions that the policy allows, for example `Higher, same classification`, or `Nothing may go`, and `, up to <classification>` if there is a limit.',
+              ],
+            },
+            {
+              cells: [
+                '`Before release`',
+                'What the policy asks for (such as approval to go lower, or cleaned), and a `Weak:` line for what it leaves out.',
+              ],
+            },
+            { cells: ['Actions (no visible heading)', 'Administrators: Reset (built-in) or Delete (others), and Edit.'] },
+          ],
+        },
         callout: {
           tone: 'info',
           title: 'Changing policies',
@@ -616,12 +635,12 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'submit-form',
-        heading: 'Policies & submit tab: Submit transfer form',
-        paragraphs: ['Subtitle: "Evaluates directional policy and Gatekeeper rules with optional idempotency key." Submits `POST /api/v4/transfer/submit` as multipart.'],
+        heading: 'Policies & submit tab: Send a file',
+        paragraphs: ['Submits `POST /api/v4/transfer/submit` as multipart.'],
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
           rows: [
-            { cells: ['Transfer payload mode', '`Upload file` (default), `Paste text`', 'Switches the input below.'] },
+            { cells: ['File mode', '`Upload file` (default), `Paste text`', 'Switches the input below.'] },
             {
               cells: [
                 'Choose file',
@@ -643,12 +662,12 @@ export const PAGES: DocPage[] = [
                 'Blank becomes `transfer-payload.txt`. Server keeps the last path segment, strips control characters, caps at 255 bytes.',
               ],
             },
-            { cells: ['Content (paste)', 'Clean Briefing sample text', 'Blank: "Enter text content to submit."'] },
+            { cells: ['Text (paste)', 'Clean Briefing sample text', 'Blank: "Enter text content to submit."'] },
             {
               cells: [
-                'Directional policy',
-                'Loaded policies (fallback the three built-ins); default `one-way-low-to-high`',
-                '`policy`. Unknown: `404 "Directional policy \'<name>\' not found"`.',
+                'Transfer policy',
+                'Loaded policies; default `one-way-low-to-high`',
+                '`policy`. If the policy has domains, they are filled in under From and To. Unknown: `404 "Directional policy \'<name>\' not found"`.',
               ],
             },
             {
@@ -658,47 +677,47 @@ export const PAGES: DocPage[] = [
                 '`profile`. Unknown: `404 "Gatekeeper profile \'<name>\' not found"`.',
               ],
             },
-            { cells: ['Source domain', '`unclassified-net`; blank becomes `low-domain`', '`source_domain`; a label only.'] },
-            { cells: ['Target domain', '`secret-enclave`; blank becomes `high-domain`', '`target_domain`; a label only.'] },
+            { cells: ['From', '`unclassified-net`; blank becomes `low-domain`', '`source_domain`; a label only.'] },
+            { cells: ['To', '`secret-enclave`; blank becomes `high-domain`', '`target_domain`; a label only.'] },
             {
               cells: [
-                'File decryption password (optional)',
+                'File password (optional)',
                 'Empty; Show / Hide button',
                 'Sent as `password` and the `x-file-password` header (header wins). Up to 8 passwords (this one plus the policy’s), each up to 256 characters, are tried.',
               ],
             },
             {
               cells: [
-                'Source classification',
+                'Marking of the file',
                 'Unrestricted level',
                 '`classification`. Checked against your clearance; raised to the stored file’s classification if the file already exists. Errors: `Invalid classification`, `Insufficient classification clearance`, `Transfer rejected: …`.',
               ],
             },
-            { cells: ['Target classification', 'Unrestricted level', '`target_classification`. Invalid: `400 "Invalid target_classification: …"`.'] },
+            { cells: ['Marking where it goes', 'Unrestricted level', '`target_classification`. Invalid: `400 "Invalid target_classification: …"`.'] },
             {
               cells: [
-                'Idempotency-Key header (optional)',
+                'Idempotency key (under For programs)',
                 'Empty',
                 'Sent as `Idempotency-Key`; up to 128 ASCII characters, no control characters; scoped per user and cached 24 hours.',
               ],
             },
-            { cells: ['UUID', '—', 'Fills the key with a random UUID.'] },
+            { cells: ['UUID (under For programs)', '—', 'Fills the key with a random UUID.'] },
             {
               cells: [
-                'Callback URL (optional)',
+                'Callback URL (under For programs)',
                 'Empty',
                 '`callback_url`. Must be `https://`, no credentials, not this machine or a cloud metadata service, and the host must be in `GANTRY_CALLBACK_ALLOWED_HOSTS` (refused if unset). It can be on your own network. High-to-low callbacks fire only after the final review.',
               ],
             },
-            { cells: ['Retention purpose', '`Cross-domain operational exchange`', '`retention_purpose`, sent if not blank.'] },
+            { cells: ['Why the file is needed', '`Cross-domain operational exchange`', '`retention_purpose`, sent if not blank.'] },
             {
               cells: [
-                'Mark urgent',
+                'Urgent',
                 'Unchecked',
                 '`urgent`. When ticked the transfer is always held with reason `manual_hold`.',
               ],
             },
-            { cells: ['Submit transfer', 'Spins while submitting', 'Submits the form.'] },
+            { cells: ['Send file', 'Spins while sending', 'Submits the form.'] },
           ],
         },
         callout: {
@@ -709,9 +728,9 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'outcome-panel',
-        heading: 'Policies & submit tab: Transfer outcome panel',
+        heading: 'Policies & submit tab: outcome',
         paragraphs: [
-          'The outcome is `released` when the server says so, `quarantined` when the stored item is `pending_review`, and otherwise `blocked` (in practice status `rejected`, set when content inspection recommends a block). After a successful submit the queue reloads in the background.',
+          'After a file was sent, the outcome is next to the form. It is Released when the server says so, Held for review when the stored item is `pending_review`, and otherwise Blocked (in practice status `rejected`, set when content inspection recommends a block). The list under Quarantine reloads in the background.',
         ],
         table: {
           headers: ['Element', 'Content'],
@@ -719,25 +738,24 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Verdict banner',
-                '`Outcome: released` (green), `Outcome: quarantined` (amber) or `Outcome: blocked` (red), then `<filename> · <direction>`. "Idempotent replay (cached decision)" on a replay.',
+                'Released (green), Held for review (amber) or Blocked (red), then the filename. "It was sent before. This is the decision from then." on a replay.',
               ],
             },
-            { cells: ['Inspect queue →', 'When there is a quarantine ID; opens Quarantine with the item selected.'] },
-            { cells: ['`Quarantine ID`', 'Transfer ID, or "None (released)".'] },
-            { cells: ['`SHA-256`', 'First 14 characters of the original file (full hash on hover).'] },
-            { cells: ['`Domains`, `Classification`', '`source → target`.'] },
-            { cells: ['`Threat / DLP / CVE`', 'Threat score / DLP matches / CVE count.'] },
-            { cells: ['`Sanitized / redacted`', '`CDR yes` or `CDR no` · `DLP redacted` or `No redaction`.'] },
-            { cells: ['Reasons', 'All transfer, directional and Gatekeeper reasons.'] },
+            { cells: ['Open transfer', 'When it was held or blocked; opens Quarantine with the transfer selected.'] },
+            { cells: ['`Threat score`', 'The score.'] },
+            { cells: ['`Sensitive data`', '`None found`, or `<n> found` and `and blacked out` if it was redacted.'] },
+            { cells: ['`Cleaned`', '`Yes` or `No`.'] },
+            { cells: ['`Vulnerabilities`', 'How many. Only shown when there are any.'] },
+            { cells: ['Why it is held', 'All transfer, policy and Gatekeeper reasons.'] },
             {
               cells: [
-                'Stage breakdown',
-                'One row per Gatekeeper stage (`true_type`, `malware_scan`, `proactive_dlp`, `deep_cdr`, `vuln_sbom`) with detail and status (`pass`, `sanitized`, `redacted`, `warn`, `blocked`, `quarantined`, `skipped`).',
+                'Checks',
+                'One row per Gatekeeper stage with its detail and status (`Pass`, `Sanitized`, `Redacted`, `Warn`, `Blocked`, `Quarantined`, `Skipped`).',
               ],
             },
             {
               cells: [
-                'Download sanitized output',
+                'Download cleaned file',
                 'Only for released transfers that produced CDR output or were decrypted; not on an idempotent replay.',
               ],
             },
@@ -748,48 +766,48 @@ export const PAGES: DocPage[] = [
         id: 'shares-create',
         heading: 'External shares tab: Create share form',
         paragraphs: [
-          'Subtitle: "Time-bounded upload dropboxes or read-only download links." Submits `POST /api/v4/shares`. The form does not send a classification (the server uses the unrestricted level) or a filename. After a successful create, Entity name, Folder label, File SHA-256 and Passphrase are cleared; the rest keep their values.',
+          'Submits `POST /api/v4/shares`. The form does not send a classification (the server uses the unrestricted level) or a filename. After a successful create, Who it is for, Title, SHA-256 of the file and Passphrase are cleared; the rest keep their values.',
         ],
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
           rows: [
             {
               cells: [
-                'Entity name (required)',
-                'Empty; placeholder "ACME Regulated Entity"',
+                'Who it is for (required)',
+                'Empty',
                 '`entity_name`, 1–128 characters. Whitespace only: "Enter an external entity name (e.g. "ACME Regulated Entity")."',
               ],
             },
-            { cells: ['Folder label', 'Empty; blank becomes `<entity name> Dropbox`', '`folder_label`.'] },
+            { cells: ['Title (optional)', 'Empty; blank becomes `<entity name> Dropbox`', '`folder_label`.'] },
             {
               cells: [
-                'Access mode',
-                '`Upload dropbox (write_only)` (default), `Download share (read_only)`, `Read / write (read_write)`',
-                '`mode`. Read-capable modes need approver or admin (`403`); API keys also need `R`.',
+                'They can',
+                '`send files` (default), `download a file`, `do both`',
+                '`mode` = `write_only`, `read_only` or `read_write`. Read-capable modes need approver or admin (`403`); API keys also need `R`.',
               ],
             },
             { cells: ['Gatekeeper profile', 'Loaded profiles; default `default`', '`profile_name`; screens uploads.'] },
             {
               cells: [
-                'File SHA-256',
-                'Shown only for `read_only` and `read_write`; required for `read_only`',
+                'SHA-256 of the file',
+                'Shown only for `download a file` and `do both`; required for `download a file`',
                 '`file_sha256`, 64 hex characters. Blank for read-only: "Read-only Download Shares require a target file SHA-256." Classified files need an approved, unexpired high-to-low or external-egress release satisfying Separation of Duties.',
               ],
             },
-            { cells: ['Expires in (hours)', '`24`; 1–8760', '`expires_in_hours`; server clamps to the same range.'] },
-            { cells: ['Max uses (1 = one-time)', '`1`; 1–10000', '`max_uses`. The form cannot create an unlimited share.'] },
+            { cells: ['Hours until it expires', '`24`; 1–8760', '`expires_in_hours`; server clamps to the same range.'] },
+            { cells: ['How often it can be used', '`1`; 1–10000', '`max_uses`. The form cannot create an unlimited share.'] },
             {
               cells: [
                 'Passphrase (optional)',
-                'Empty; placeholder "Leave blank for token-only access"',
+                'Empty',
                 '`passphrase`, trimmed; stored as an Argon2id hash.',
               ],
             },
-            { cells: ['Retention (days)', '`30`; 1–3650', '`retention_days`; server clamps.'] },
-            { cells: ['Retention purpose', '`Regulated entity intake`; blank becomes `External entity exchange`', '`retention_purpose`.'] },
+            { cells: ['Days to keep files', '`30`; 1–3650', '`retention_days`; server clamps.'] },
+            { cells: ['Why they are kept', '`Regulated entity intake`; blank becomes `External entity exchange`', '`retention_purpose`.'] },
             {
               cells: [
-                'Create share & generate token',
+                'Create share',
                 'Spins while creating',
                 'Non-admins with 50 active shares: `429 "Active external share limit (50) reached; revoke unused shares first"`.',
               ],
@@ -799,17 +817,17 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'shares-banner',
-        heading: 'External shares tab: Share token created banner',
+        heading: 'External shares tab: Link for … banner',
         paragraphs: [
           'Shown after a successful create until dismissed. The token is 32 random bytes (base64url); the server keeps only its SHA-256, so it is shown once. If the clipboard is blocked: "Clipboard write blocked by browser permissions."',
         ],
         table: {
           headers: ['Control', 'What it does'],
           rows: [
-            { cells: ['`Share token`', 'Read-only raw token.'] },
+            { cells: ['`Token`', 'Read-only raw token.'] },
             { cells: ['Copy token', 'Copies the token; toast "Copied one-time share token".'] },
-            { cells: ['`Public URL`', 'Read-only `<browser origin>/share/<token>`.'] },
-            { cells: ['Copy URL', 'Copies the URL; toast "Copied public share URL".'] },
+            { cells: ['`Link`', 'Read-only `<browser origin>/share/<token>`.'] },
+            { cells: ['Copy link', 'Copies the link; toast "Copied public share URL".'] },
             { cells: ['Dismiss (×)', 'Hides the banner for good; the token cannot be shown again.'] },
           ],
         },
@@ -818,10 +836,10 @@ export const PAGES: DocPage[] = [
         id: 'shares-list',
         heading: 'External shares tab: External shares list',
         bullets: [
-          'Line 1: entity name · folder label · status. Status in priority order: `Revoked`, `Expired`, `Exhausted` (uses used up), `Active`.',
-          'Line 2: mode (`Upload dropbox`, `Download share`, `Read / write`), `Passphrase` if set, `Profile: <name>`, `ID: shr-…`, `Expires <timestamp>`, `Retention <n>d (<purpose>)`.',
-          '`Uses: <count> / <max>` (`∞` with no limit) with a usage bar, and `File: <first 12 hex>…` for bound files.',
-          'Uploaded files (n): filename, size, truncated SHA-256 and the Gatekeeper action for each external upload.',
+          'Line 1: entity name, folder label, and in priority order `Revoked`, `Expired` or `Used up`. Nothing for a share that still works.',
+          'Line 2: what they can do (`Can send files`, `Can download a file`, `Can send and download`), `Used <count> of <max> times`, `Expires <timestamp>`, and `With a passphrase` if set.',
+          'Files they sent: filename, size and the Gatekeeper action for each, with the SHA-256 as its tooltip.',
+          'Load more shares, when there are more.',
         ],
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
@@ -829,7 +847,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Filter',
-                '`All` (default), `Active` (not revoked or expired; exhausted included), `Revoked` (revoked or expired)',
+                '`All` (default), `Active` (not revoked or expired; those that are used up included), `Revoked` (revoked or expired)',
                 'Filters in the browser.',
               ],
             },
@@ -848,13 +866,13 @@ export const PAGES: DocPage[] = [
         id: 'flow-submit',
         heading: 'Flow: submit a transfer',
         steps: [
-          { title: 'Open Policies & submit', body: 'Click Use policy on a card, or choose it in Directional policy.', actionLabel: 'Open Transfers', actionTo: '/transfers' },
+          { title: 'Open Policies & submit', body: 'The form Send a file is below the policies.', actionLabel: 'Open Transfers', actionTo: '/transfers' },
           { title: 'Add the file or text', body: 'Choose file, or Paste text.' },
-          { title: 'Pick profile and classifications', body: 'Target above source gives `low_to_high`; equal gives `lateral`; source above target or incomparable gives `high_to_low`.' },
-          { title: 'Add optional fields', body: 'Password, idempotency key, callback URL, retention purpose, Mark urgent.' },
+          { title: 'Pick policy, profile and markings', body: 'Target above source gives `low_to_high`; equal gives `lateral`; source above target or incomparable gives `high_to_low`.' },
+          { title: 'Add optional fields', body: 'Password, why the file is needed, Urgent. For programs has the idempotency key and the callback URL.' },
           {
-            title: 'Click Submit transfer',
-            body: 'Released: success toast and outcome `released` (stored as `approved_released`). Held: info toast with the `tx-…` ID and Inspect queue →. Blocked: error toast; stored as `rejected`. Request error: error toast plus a red box above the button.',
+            title: 'Click Send file',
+            body: 'Released: success toast (stored as `approved_released`). Held for review: info toast with the `tx-…` ID and Open transfer. Blocked: error toast; stored as `rejected`. Request error: error toast plus a red box above the button.',
           },
         ],
       },
@@ -862,12 +880,12 @@ export const PAGES: DocPage[] = [
         id: 'flow-review',
         heading: 'Flow: review a held transfer',
         steps: [
-          { title: 'Find the item', body: 'Open Quarantine (or Inspect queue →), filter by status or text, and click the row.' },
-          { title: 'Read the hold reasons', body: 'Check details and Hold reasons in Review decision.' },
-          { title: 'Enter an Audit justification', body: 'Required for every decision.' },
+          { title: 'Find the item', body: 'Open Quarantine (or click Open transfer in the outcome), filter by status or text, and click the row.' },
+          { title: 'Read why it is held', body: 'Check the details and Why it is held. Click Look at the content to read the file.' },
+          { title: 'Enter a Reason for your decision', body: 'Required for every decision.' },
           {
             title: 'Choose a decision',
-            body: 'Approve & release: `Transfer "<file>" approved and released.` Reject: `Transfer "<file>" rejected.` Mark remediated: `Transfer "<file>" marked remediated.` Reject and remediate revoke bound external shares. The queue reloads.',
+            body: 'Each asks first. Approve and release: `Transfer "<file>" approved and released.`, or how many approvals there are if more are needed. Reject: `Transfer "<file>" rejected.` Mark remediated: `Transfer "<file>" marked remediated.` Reject and remediate revoke bound external shares. The list reloads.',
           },
           {
             title: 'Handle a refusal',
@@ -879,7 +897,7 @@ export const PAGES: DocPage[] = [
         id: 'flow-download',
         heading: 'Flow: download a released file',
         steps: [
-          { title: 'Click Download', body: 'On the row, or Download released file in the panel. Success: `Downloaded released file "<file>"`.' },
+          { title: 'Click Download', body: 'On the row. Success: `Downloaded released file "<file>"`.' },
           {
             title: 'Read the failure message',
             body: '`Insufficient permissions to download this transfer`; transfer expired; policy deleted or now prohibits the release; `Transfer policy requires a CDR-cleaned artifact; raw original download is blocked`; `Insufficient classification clearance`. Without a JSON body: `Download failed (<status>)`.',
@@ -890,14 +908,14 @@ export const PAGES: DocPage[] = [
         id: 'flow-share',
         heading: 'Flow: create and revoke a share',
         steps: [
-          { title: 'Fill Create share', body: 'Entity name, mode, profile, limits, optional passphrase and retention.' },
+          { title: 'Fill Create share', body: 'Who it is for, what they can do, profile, limits, optional passphrase and how long files are kept.' },
           {
-            title: 'Click Create share & generate token',
-            body: 'Toast `Created external share for "<entity>".` Copy the URL from the banner before dismissing it.',
+            title: 'Click Create share',
+            body: 'Toast `Created external share for "<entity>".` Copy the link from the banner before dismissing it.',
           },
           {
             title: 'Revoke when finished',
-            body: 'Click Revoke. Success: `Revoked external share for "<entity>".` Failure: `403 "Only the share creator or an administrator may revoke this share"` or `404 "External share \'<id>\' not found"`. Shares are also revoked automatically after 10 wrong passphrases.',
+            body: 'Click Revoke, then Revoke share. Success: `Revoked external share for "<entity>".` Failure: `403 "Only the share creator or an administrator may revoke this share"` or `404 "External share \'<id>\' not found"`. Shares are also revoked automatically after 10 wrong passphrases.',
           },
         ],
       },
@@ -905,21 +923,32 @@ export const PAGES: DocPage[] = [
         id: 'states-loading',
         heading: 'Loading and empty states',
         bullets: [
-          'Loading: "Loading quarantine queue…", "Loading directional policies…", "Loading external shares…". After the first load only the Refresh icon spins. Action buttons spin and are disabled while their request runs.',
+          'Loading: "Loading transfers…", "Loading policies…", "Loading external shares…". After the first load only the Refresh icon spins. Action buttons spin and are disabled while their request runs.',
         ],
         table: {
           headers: ['Where', 'Empty text'],
           rows: [
+            { cells: ['Transfers', '"Transfers show up here. Those that need a decision wait for a reviewer."'] },
             {
               cells: [
-                'Quarantine queue',
-                '"No quarantined transfers match this filter." / "Held high-to-low releases, encrypted archives, and DLP holds appear here."',
+                'Transfers, when the filter matches nothing',
+                '"No transfer matches.", or, when there are older ones, "No match in the transfers loaded so far."',
               ],
             },
-            { cells: ['Review decision', '"Select a transfer to inspect metadata and record a decision."'] },
-            { cells: ['Directional policies', '"No directional policies returned from `/api/v4/transfer/policy`."'] },
-            { cells: ['Transfer outcome', '"Submit a transfer to inspect its release or quarantine verdict."'] },
-            { cells: ['External shares', '"No external shares found for this filter."'] },
+            { cells: ['Selected transfer', '"Select a transfer to see it."'] },
+            { cells: ['Transfer policies', '"No transfer policy yet. A file can only go where a policy allows it."'] },
+            {
+              cells: [
+                'External shares',
+                '"With a share, somebody outside can send or download files without an account."',
+              ],
+            },
+            {
+              cells: [
+                'External shares, when the filter matches nothing',
+                '"No share matches.", or, when there are more, "No match in the shares loaded so far. Load more to keep looking."',
+              ],
+            },
           ],
         },
       },
@@ -927,10 +956,10 @@ export const PAGES: DocPage[] = [
         id: 'states-errors',
         heading: 'Errors and permission messages',
         bullets: [
-          'Page banner (red, with Retry): the latest failure from loading the queue, policies or shares ("Failed loading quarantine queue", "Failed loading directional policies", "Failed loading external shares"). The three loaders share one slot, so a later successful load can hide an earlier failure.',
+          'Page banner (red, with Retry): the latest failure from loading the transfers, policies or shares ("Failed loading quarantine queue", "Failed loading directional policies", "Failed loading external shares"). The three loaders share one slot, so a later successful load can hide an earlier failure.',
           'Action failures appear as error toasts with the server message, or a fallback such as "Failed to submit quarantine review" or "Cross-domain transfer submission failed". Network failure: "Network error — unable to reach Gantry server".',
-          'You submitted or sponsored the item: red notice "Separation of duties: submitter cannot self-approve"; all review controls are disabled.',
-          'You are not an approver or admin: amber notice "Reviewer authorization required" — "Only accounts with `approver` or `admin` privileges may approve, remediate, or reject quarantined transfers."',
+          'You submitted or sponsored the item: "You sent this file, so somebody else has to approve it."; the review controls are not shown.',
+          'You are not an approver or admin: "Only an approver or an administrator can decide."',
           'Non-approver choosing a read-capable share mode: the form submits and the server returns 403.',
           'Items above your clearance are left out of the lists; direct actions on them return `403 "Insufficient classification clearance"`.',
         ],
@@ -942,12 +971,12 @@ export const PAGES: DocPage[] = [
           headers: ['Method', 'Path', 'Auth', 'Used by'],
           rows: [
             { cells: ['GET', '`/api/v4/transfer/quarantine`', 'Signed in (filtered)', 'Quarantine list'] },
-            { cells: ['GET', '`/api/v4/transfer/quarantine/{id}`', 'Signed in (filtered)', 'Not called by the page'] },
+            { cells: ['GET', '`/api/v4/transfer/quarantine/{id}`', 'Signed in (filtered)', 'A transfer that the address names (`?id=`)'] },
             { cells: ['POST', '`/api/v4/transfer/quarantine/{id}/review`', 'Approver or admin', 'Decision buttons'] },
             { cells: ['GET', '`/api/v4/transfer/quarantine/{id}/download`', 'Submitter, approver, auditor or admin', 'Download'] },
-            { cells: ['GET', '`/api/v4/transfer/policy`', 'Signed in', 'Policy cards and selects'] },
+            { cells: ['GET', '`/api/v4/transfer/policy`', 'Signed in', 'Policies table and selects'] },
             { cells: ['PUT, DELETE', '`/api/v4/transfer/policy/{name}`', 'Admin', 'New policy, Edit, Reset, Delete'] },
-            { cells: ['POST', '`/api/v4/transfer/submit`', 'Signed in', 'Submit transfer'] },
+            { cells: ['POST', '`/api/v4/transfer/submit`', 'Signed in', 'Send file'] },
             { cells: ['GET', '`/api/v4/gatekeeper/profile`', 'Signed in', 'Profile selects'] },
             { cells: ['GET, POST', '`/api/v4/shares`', 'Signed in', 'Share list, Create share'] },
             { cells: ['DELETE', '`/api/v4/shares/{id}`', 'Creator or admin', 'Revoke'] },
@@ -984,13 +1013,13 @@ export const PAGES: DocPage[] = [
         id: 'overview',
         heading: 'Layout and access',
         paragraphs: [
-          'The tab has three sections: Two-factor authentication (TOTP), available to every user; Watched folders (admin only); and Single sign-on (admin only). Non-admins see "Administrator privileges are required to manage watched folders." and "Only administrators can set up single sign-on." and no admin calls are made.',
-          'A red section error banner with Retry appears when any load on this tab fails ("Failed loading MFA status", "Failed loading connectors", "Failed loading SSO providers"). Retry reloads TOTP status and, for admins, connectors and providers. As with the page banner, a later successful load can hide an earlier failure.',
+          'The tab has three sections: Two-factor authentication, available to every user; Watched folders (admin only); and Single sign-on (admin only). Non-admins see "Only administrators can change these." and "Only administrators can set up single sign-on." and no admin calls are made.',
+          'A red section error banner with Retry appears when any load on this tab fails ("Failed loading MFA status", "Failed loading connectors", "Failed loading SSO providers"). Retry reloads the two-factor status and, for admins, connectors and providers. As with the page banner, a later successful load can hide an earlier failure.',
         ],
       },
       {
         id: 'totp-controls',
-        heading: 'Two-factor authentication (TOTP): controls',
+        heading: 'Two-factor authentication: controls',
         callout: {
           tone: 'info',
           title: 'Password confirmation',
@@ -999,18 +1028,17 @@ export const PAGES: DocPage[] = [
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
           rows: [
-            { cells: ['Refresh', '—', '`GET /api/v4/auth/mfa/status`.'] },
             {
               cells: [
                 'Status line',
-                '"TOTP enabled" + `Protected`, "Verification pending" + `Not enabled`, or "TOTP not enrolled" + `Not enabled`. With single sign-on: "Handled by your identity provider" + `Accepted at this sign-in` or `Not confirmed at this sign-in`',
-                'Pending comes from `pending: true` in the status response. Also shows `Remaining recovery codes: <n>` and `Enrolled <timestamp>` when known.',
+                '`On`, `Enter a code from the app to finish`, or `Off`. With single sign-on: "Handled by your identity provider" + `Accepted at this sign-in` or `Not confirmed at this sign-in`',
+                'From `GET /api/v4/auth/mfa/status` when the tab opens. Also shows `Remaining recovery codes: <n>` and `Enrolled <timestamp>` when known.',
               ],
             },
             {
               cells: [
-                'Enroll TOTP MFA / Re-enroll TOTP secret',
-                'Shown when MFA is not enabled; reads Re-enroll TOTP secret while verification is pending',
+                'Set up / Set up again',
+                'Shown when it is not on; reads Set up again while it waits for the first code',
                 'With authentication on, reveals the password form. With `--no-auth`, calls `POST /api/v4/auth/mfa/enroll` directly.',
               ],
             },
@@ -1021,14 +1049,14 @@ export const PAGES: DocPage[] = [
                 'Blank: "Enter your current password to start MFA enrollment." `POST /api/v4/auth/mfa/enroll` with `current_password`. API keys rejected; `409` if already enabled; `401 Invalid current password`; rate-limited to 5 attempts. Cancel hides the form and clears the password.',
               ],
             },
-            { cells: ['Base32 secret + Copy', 'Shown once', 'Toast "Copied Base32 TOTP secret".'] },
+            { cells: ['Base32 secret + Copy', 'Shown once', 'Toast "Copied".'] },
             { cells: ['Provisioning URI + Copy URI', '`otpauth://`, issuer `Gantry`', 'Toast "Copied otpauth:// URI".'] },
-            { cells: ['Recovery codes + Copy all codes', '8 codes, shown once', 'Copies one per line; toast "Copied all recovery codes".'] },
+            { cells: ['Recovery codes + Copy all codes', '8 codes, shown once', 'Copies one per line; toast "Copied".'] },
             {
               cells: [
                 '2. Verify 6-digit authenticator code',
                 'Empty; digits only, max 6',
-                'Blank or short: "Enter a valid 6-digit TOTP authenticator code."',
+                'Blank or short: "Enter the 6 digits that the app shows."',
               ],
             },
             {
@@ -1043,7 +1071,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Confirm disable MFA (enter current 6-digit code or recovery code)',
                 'Empty. Reads "Cancel pending enrollment (no code required)" while verification is pending',
-                'Six digits are sent as `totp_code`, anything else as `recovery_code`. Blank with MFA enabled: "Enter a current 6-digit TOTP code or recovery code to disable MFA."',
+                'Six digits are sent as `totp_code`, anything else as `recovery_code`. Blank with MFA enabled: "Enter the 6 digits that the app shows, or a recovery code."',
               ],
             },
             {
@@ -1057,7 +1085,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Confirm disable',
                 '—',
-                '`POST /api/v4/auth/mfa/disable`. Toast "TOTP MFA has been disabled for your account." or, for a pending enrolment, "Pending TOTP enrollment cancelled." Errors include `Invalid current password`, `Valid totp_code or recovery_code is required to disable MFA` and `429` too many attempts.',
+                '`POST /api/v4/auth/mfa/disable`. Toast "Two-factor authentication is off." or, for a pending enrolment, "Cancelled." Errors include `Invalid current password`, `Valid totp_code or recovery_code is required to disable MFA` and `429` too many attempts.',
               ],
             },
             { cells: ['Cancel', '—', 'Hides the disable form and clears the password.'] },
@@ -1066,28 +1094,28 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'totp-flow',
-        heading: 'Flow: enrol and disable TOTP',
+        heading: 'Flow: set up and disable two-factor authentication',
         steps: [
-          { title: 'Click Enroll TOTP MFA', body: 'With authentication on, enter your current password and click Generate secret. Success toast: "MFA secret generated. Add it to your authenticator app and verify with a 6-digit code."' },
-          { title: 'Save the secret and recovery codes', body: 'The 1. Save secret and recovery codes block is shown once. Add the secret to your authenticator app and store the 8 codes offline.' },
+          { title: 'Click Set up', body: 'With authentication on, enter your current password and click Generate secret. Success toast: "MFA secret generated. Add it to your authenticator app and verify with a 6-digit code."' },
+          { title: 'Save the secret and recovery codes', body: 'The block "Add this to your app, and keep the recovery codes" is shown once. Add the secret to your authenticator app and store the 8 codes offline.' },
           {
             title: 'Verify and activate',
-            body: 'Enter the current code and click Verify & activate. Toast "TOTP MFA verified and activated." All your API keys are revoked, all sessions deleted and a new session cookie issued.',
+            body: 'Enter the current code and click Verify & activate. Toast "Two-factor authentication is on." All your API keys are revoked, all sessions deleted and a new session cookie issued.',
           },
           {
             title: 'Disable later if needed',
-            body: 'Click Disable MFA, enter a current code or recovery code and your current password, click Confirm disable. Toast "TOTP MFA has been disabled for your account."; other sessions are signed out.',
+            body: 'Click Disable MFA, enter a current code or recovery code and your current password, click Confirm disable. Toast "Two-factor authentication is off."; other sessions are signed out.',
           },
         ],
         paragraphs: [
-          'After a reload, a pending enrolment shows "Verification pending" with the verify form, so you can still finish with your authenticator app. The secret and recovery codes are not shown again; use Re-enroll TOTP secret to issue new ones, or Disable MFA to cancel the pending enrolment.',
+          'After a reload, a pending enrolment shows "Enter a code from the app to finish" with the verify form, so you can still finish with your authenticator app. The secret and recovery codes are not shown again; use Set up again to issue new ones, or Disable MFA to cancel the pending enrolment.',
         ],
       },
       {
         id: 'folders-controls',
         heading: 'Watched folders: controls',
         paragraphs: [
-          'Left: optional Last sweep result block and the connector list (`Enabled` or `Paused`). Right: the Add watched folder form, which becomes Edit connector: `<id>` when editing. New connectors are always `kind: "watched_folder"`; there is no kind selector.',
+          'Left: the result of the last run, after Run now, and the connector list (`Paused` for those that are off). Right: the Add watched folder form, which becomes Edit `<id>` when editing. New connectors are always `kind: "watched_folder"`; there is no kind selector.',
         ],
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
@@ -1095,14 +1123,14 @@ export const PAGES: DocPage[] = [
             { cells: ['Refresh', '—', '`GET /api/v4/transfer/connectors`.'] },
             {
               cells: [
-                'Last sweep block + dismiss (×)',
+                'Result of the last run + dismiss (×)',
                 '—',
-                '`Last sweep (<id>): processed=… · released=… · quarantined=…`, then `<filename>: <status> (<reason>)` per file (`released`, `quarantined`, `skipped`, `error`).',
+                '`<id> <n> files, <n> released and <n> held`, then `<filename>: <status>. <reason>` per file (`Released`, `Quarantined`, `Skipped`, `Error`).',
               ],
             },
             {
               cells: [
-                'Sweep now',
+                'Run now',
                 'Per connector (also shown for paused ones)',
                 '`POST /api/v4/transfer/connectors/{id}/run`; up to 32 files. `409` if paused or already running.',
               ],
@@ -1112,51 +1140,51 @@ export const PAGES: DocPage[] = [
             { cells: ['Reset', '—', 'Clears the form to defaults.'] },
             {
               cells: [
-                'Connector ID (required)',
-                'Empty; placeholder "diode-inbox-01"',
+                'ID (required)',
+                'Empty',
                 'Lower-cased, then must match `^[a-z0-9][a-z0-9_-]{0,63}$`: "Connector ID must use lowercase letters, digits, hyphens, or underscores."',
               ],
             },
-            { cells: ['Display name', 'Empty; blank becomes the ID', '`name`.'] },
+            { cells: ['Name', 'Empty; blank becomes the ID', '`name`.'] },
             {
               cells: [
-                '`watch_subdir`',
+                'Folder to watch',
                 '`inbox`',
-                'Relative path under `<data_dir>/transfers/`; no `..`, `.`, null bytes or symlinked root.',
+                '`watch_subdir`. Relative path under `<data_dir>/transfers/`; no `..`, `.`, null bytes or symlinked root.',
               ],
             },
-            { cells: ['`output_subdir`', '`released`', 'Same rules; the three folders must be distinct and not nested.'] },
-            { cells: ['`quarantine_subdir`', '`quarantine`', 'Same rules.'] },
-            { cells: ['Directional policy', 'Default `one-way-low-to-high`', '`directional_policy_name`.'] },
+            { cells: ['Folder for released files', '`released`', '`output_subdir`. Same rules; the three folders must be distinct and not nested.'] },
+            { cells: ['Folder for held files', '`quarantine`', '`quarantine_subdir`. Same rules.'] },
+            { cells: ['Transfer policy', 'Default `one-way-low-to-high`', '`directional_policy_name`.'] },
             { cells: ['Gatekeeper profile', 'Default `default`', '`profile_name`.'] },
-            { cells: ['Poll interval (s)', '`30`; 5–86400', '`poll_interval_secs`. Enabled connectors run on this interval, at most every 10 seconds.'] },
-            { cells: ['Source classification', 'Unrestricted level', '`classification`.'] },
-            { cells: ['Target classification', 'Unrestricted level', '`target_classification`.'] },
+            { cells: ['Seconds between checks', '`30`; 5–86400', '`poll_interval_secs`. Enabled connectors run on this interval, at most every 10 seconds.'] },
+            { cells: ['Marking of the files', 'Unrestricted level', '`classification`.'] },
+            { cells: ['Marking where they go', 'Unrestricted level', '`target_classification`.'] },
             { cells: ['Enabled', 'Checked', '`enabled`.'] },
-            { cells: ['Remove source file after ingest', 'Checked', '`delete_source_after_ingest`.'] },
-            { cells: ['Save connector', '—', '`PUT /api/v4/transfer/connectors/{id}`.'] },
+            { cells: ['Delete files that were taken', 'Checked', '`delete_source_after_ingest`.'] },
+            { cells: ['Save folder', '—', '`PUT /api/v4/transfer/connectors/{id}`.'] },
           ],
         },
       },
       {
         id: 'folders-flow',
-        heading: 'Flow: add, sweep, edit and delete a watched folder',
+        heading: 'Flow: add, run, edit and delete a watched folder',
         steps: [
-          { title: 'Fill the form', body: 'Connector ID, Display name, the three subdirectories, policy, profile, poll interval and classifications.' },
-          { title: 'Click Save connector', body: 'Toast `Saved watched folder connector "<id>".` The form resets and the list reloads. Path errors return `400`.' },
+          { title: 'Fill in the form', body: 'ID, name, the three folders, policy, profile, seconds between checks and markings.' },
+          { title: 'Click Save folder', body: 'Toast `Saved watched folder connector "<id>".` The form resets and the list reloads. Path errors return `400`.' },
           {
-            title: 'Click Sweep now',
-            body: 'The three folders are created if needed and up to 32 files processed. Released files go to `output_subdir`; held files go to `quarantine_subdir` and the quarantine queue with submitter `connector:<id>` and you as sponsor. Toast `Sweep "<id>": <n> processed, <n> released, <n> quarantined.`',
+            title: 'Click Run now',
+            body: 'The three folders are created if needed and up to 32 files processed. Released files go to the folder for released files; held files go to the folder for held files and to Quarantine with submitter `connector:<id>` and you as sponsor. Toast `Sweep "<id>": <n> processed, <n> released, <n> quarantined.`',
           },
           {
             title: 'Edit or delete',
-            body: 'The pencil loads the connector for editing; save as above. The bin deletes it immediately: `Deleted watched folder connector "<id>".`',
+            body: 'The pencil loads the connector for editing; save as above. The bin asks first, then: `Deleted watched folder connector "<id>".`',
           },
         ],
       },
       {
         id: 'oidc-controls',
-        heading: 'OIDC / SSO providers: controls',
+        heading: 'Single sign-on: controls',
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
           rows: [
@@ -1165,7 +1193,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Provider row',
                 '—',
-                'Name, ID, `Enabled`/`Disabled`, issuer, `Client: <id>`, `Claim: <claim>`, and whether new people get an account; pencil to edit, bin to delete (asks first).',
+                'Name, ID, `Enabled`/`Disabled`, issuer, `Client: <id>`, `Claim: <claim>`, whether new people get an account, and whether the provider always asks for a second factor; pencil to edit, bin to delete (asks first).',
               ],
             },
             { cells: ['Reset', '—', 'Clears the form.'] },
@@ -1187,7 +1215,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Client ID (required)', 'Empty; placeholder "gantry-web"', '`client_id`.'] },
             {
               cells: [
-                'Client secret variable',
+                'Client secret variable (blank keeps the saved one)',
                 'Empty; never shown for a saved provider',
                 '`client_secret_env`; must start with `GANTRY_OIDC_`, upper-case letters, digits and `_`, up to 128 characters. Leave it blank to keep the saved one.',
               ],

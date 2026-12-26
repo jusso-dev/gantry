@@ -31,47 +31,65 @@ Administrator status matters to this endpoint only for per-request dynamic polic
 
 From top to bottom. There are tabs only in the result area.
 
-1. **Page header.** Title `Clean file`, subtitle `Strip active content and rebuild files by policy.`, and a `Manage policies` button on the right (link to `/manage/policies`).
-2. **`File sanitization` panel**
-   - A header with the `Policy` select on the right.
-   - A policy description line, `<name> — <description>`, with an `Inspect rules` link. It is shown only when the selected policy came from the server and has a description.
+1. **Page header.** Title `Clean file`, and a `Policies` button on the right (link to `/manage/policies`).
+2. **File panel**
    - The drop zone.
-   - The `File password (optional)` box.
-   - The action row: a status sentence on the left; `Clear` (only when a file is selected) and `Clean & rebuild` on the right.
-   - The four-stage pipeline strip: `Inspect` "Parse structure & format", `Sanitise` "Apply policy rules", `Rebuild` "Reconstruct clean output", `Deliver` "Emit file & audit ledger". Once a run finishes, `<n> ms` appears on the `Deliver` cell.
+   - The `Policy` select, with the policy's description as its tooltip, and the `File password (optional)` box.
+   - The action row: `Clear` (only when a file is selected) and `Clean file`.
 3. **Outcome report.** Shown only after a successful response.
-   - **Outcome summary card.**
-     - A coloured outcome label and headline.
-     - The line `Policy <name> · Engine <engine> · <n> sanitised, <n> allowed, <n> remedies, <n> issues`.
-     - Download buttons.
-     - Metrics row 1, four cells: `Size (original → rebuilt)`, `Rebuilt output & MIME`, `Original SHA-256`, `Rebuilt SHA-256`.
-     - Metrics row 2, four cells: `Result code`, `Complexity`, `Applied policy`, `Detection method`.
-   - **Report tabs:** `Summary` (with a count badge), `XML report`, `JSON report`.
+   - **Outcome card.** The outcome as its heading, `Download clean file` when there is one, and the fields `Name`, `Size`, `SHA-256 before` and `SHA-256 after`.
+   - **Report tabs:** `What changed`, `XML report`, `JSON report`.
    - **The active tab panel.**
 
 ### Outcomes
 
-| Outcome (`report.outcome`) | Label | Headline | Colour |
-| --- | --- | --- | --- |
-| `sanitised` | `Sanitised` | `Active content removed and file rebuilt` | Teal |
-| `clean` | `Clean` | `File verified structurally clean` | Green |
-| `disallowed` | `Disallowed` | `File blocked by active CDR policy` | Red |
-| `unsupported` (and any other value) | `Unsupported` | `Format not supported for structural reconstruction` | Amber |
+| Outcome (`report.outcome`) | Label | Colour |
+| --- | --- | --- |
+| `sanitised` | `Cleaned` | Teal |
+| `clean` | `Nothing to take out` | Green |
+| `disallowed` | `Blocked by the policy` | Red |
+| `unsupported` (and any other value) | `Gantry cannot clean this kind of file` | Amber |
 
-### Outcome summary metrics
+### Outcome card
 
-| Cell | Content |
+| Field | Content |
 | --- | --- |
-| `Size (original → rebuilt)` | `<original> → <rebuilt>`, then `Delta: +<n>`, `-<n>` or `0 B`. Sizes use 1024-based units (B, KB, MB, GB, TB). |
-| `Rebuilt output & MIME` | The rebuilt file name. For Disallowed it reads `None (blocked by policy)`; for Unsupported, `Not rebuilt (unsupported)`. The MIME type sits underneath (default `application/octet-stream`). |
-| `Original SHA-256` | The first 22 characters of the hash followed by `…`, a copy button, and `Elapsed: <n> ms`. |
-| `Rebuilt SHA-256` | The truncated hash, with a copy button for Sanitised or Clean only. For Disallowed it reads `None (blocked)`; for Unsupported, `Not rebuilt (unsupported)`. The sub-line is one of `Digest changed (reconstructed)`, `Digest identical (clean)`, `No output emitted (disallowed)`, `Not rebuilt (unsupported)` or `No output emitted`. |
-| `Result code` | `<code> · <label>`, for example `48 · Sanitised`. If no code is present, it falls back to the label, then to the outcome label. |
-| `Complexity` | `log10(object count)` to 2 decimal places, capped at 10.00, or `—`. |
-| `Applied policy` | The policy name followed by the source in brackets: `(Default)`, `(Named)`, `(Dynamic)` or `(Fallback)`. `Named` means a non-default policy chosen by name; `Fallback` means the engine's built-in preset was used because no `default` policy was stored. |
-| `Detection method` | The file-type detection method in title case (for example `Content Heuristic`), followed by the detected file type in brackets. |
+| `Name` | The name of the rebuilt file. If there is none, the original name. |
+| `Size` | `<original> → <rebuilt>`. If there is no rebuilt file, only the original size. Sizes use 1024-based units (B, KB, MB, GB, TB). |
+| `SHA-256 before` | The hash of the original file, with a copy button. |
+| `SHA-256 after` | The hash of the rebuilt file, with a copy button. Only when there is a rebuilt file. It is the same as `SHA-256 before` if nothing in the file changed. |
 
-Possible result codes (`ProcessingResultCode`, `crates/gantry-models/src/cdr.rs`):
+### `What changed` tab
+
+Panels appear in this order. Each is shown only when it has something to list, so the tab is empty for a file with nothing to report.
+
+1. **`Archive manifest`.** Shown only when the report includes `archive_manifest`. The header shows `<n> rebuilt` and `<n> failed`.
+   - Left list, **`Rebuilt entries`**: one row per member showing the member name, and `Path normalised: <original>` when the name was changed. If the list is empty it reads `No rebuilt archive entries.`
+   - Right list, **`Failed or disallowed entries`**: one row per member showing the name, outcome, `Original path: <original>` and the reason. If the list is empty it reads `No failed or blocked archive entries.`
+   - If both lists are empty, the panel shows `Archive manifest recorded no member entries.` instead.
+2. **`Files in the archive`.** Shown only when there are members. The header shows `<n> files`. Columns: `Name`, `Type`, `Result` (one of the labels under [Outcomes](#outcomes)), `Size` (`<original> → <rebuilt>`), `Findings` (the number of things taken out and of issues).
+3. Up to four item tables. Each has the columns `What` (the description, followed by `(<n> times)` if there is more than one), `Where`, `Risk` (coloured: high/critical, medium/warn/warning, low, other) and `Code`.
+
+   | Table | Contains |
+   | --- | --- |
+   | `Taken out` | What was removed, such as macros, scripts and external references. |
+   | `Left in, because the policy allows it` | What the policy explicitly permits. |
+   | `Repaired` | Repairs to the structure of the file. |
+   | `Why it is blocked` | What the policy does not allow, malformed structures, and limits that were hit. |
+
+   `All codes` on the [Policies](policies.md) page explains every code.
+
+### `XML report` tab
+
+A panel titled `XML report`, with a `Copy XML` button, a `Download` button, and the raw XML in a scrollable block. If no XML was returned, the block shows `<!-- No XML report returned -->`.
+
+### `JSON report` tab
+
+A panel titled `JSON report`, with a `Copy JSON` button, a `Download` button, and the pretty-printed `report` object.
+
+Copy buttons change to `Copied` for 1.6 seconds after a click.
+
+The reports have more than the other parts of the page, such as the engine, the processing time, how the file type was detected, and a result code. Possible result codes (`ProcessingResultCode`, `crates/gantry-models/src/cdr.rs`):
 
 | Code | Label |
 | --- | --- |
@@ -96,128 +114,78 @@ Possible result codes (`ProcessingResultCode`, `crates/gantry-models/src/cdr.rs`
 | 60 | Exceeded Archive Expansion Factor |
 | 74 | Structural Limit Exceeded |
 
-### `Summary` tab
-
-The tab badge is the sum of all report items plus the archive member count. Panels appear in this order:
-
-1. **`Archive manifest`.** Shown only when the report includes `archive_manifest`. Subtitle "Rebuilt entries, path normalisations, and blocked members."; the header shows `<n> rebuilt` and `<n> failed`.
-   - Left list, **`Rebuilt entries`**: one row per member showing the member name, file type and size if present, and `Path normalised: <original>` when the name was changed. If the list is empty it reads `No rebuilt archive entries.`
-   - Right list, **`Failed or disallowed entries`**: one row per member showing the name, outcome, `Original path: <original>` and the reason. If the list is empty it reads `No failed or blocked archive entries.`
-   - If both lists are empty, the panel shows `Archive manifest recorded no member entries.` instead.
-2. **`Archive members`.** Shown only when there are members. Subtitle "Recursive reconstruction results per archive entry."; the header shows `<n> files`. Columns: `Member path`, `Engine / type`, `Outcome`, `Size (orig → clean)`, `Sanitised / issues`.
-3. Five item tables, always shown. Each has the columns `ID` (`#<item_id>`, or `—` when it is 0), `Code`, `Severity` (coloured dot: high/critical, medium/warn/warning, low, other), `Location`, `Description`, `Count` (`×<n>`), and `Action` (the action taken, in title case).
-
-   | Table | Subtitle | Empty text |
-   | --- | --- | --- |
-   | `Sanitisation items` | "Active threats, macros, scripts, or external references removed." | `No active threat elements required sanitisation.` |
-   | `Allowed items` | "Constructs explicitly permitted by the active policy." | `No policy-allowed constructs recorded.` |
-   | `Remedy items` | "Structural repairs, metadata stripping, or format normalizations." | `No structural remedies were required.` |
-   | `Issue items` | "Policy violations, malformed structures, or blocked elements." | `No policy violations or structural issues recorded.` |
-   | `Content items` | "Structural content elements inspected inside the file." | `No additional structural content items reported.` |
-
-   Item IDs are the permanent CDR catalogue IDs; see `Item ID Catalogue` on the [Policies](policies.md) page.
-
-### `XML report` tab
-
-A panel titled `XML analysis report`, with a `Copy XML` button and the raw XML in a scrollable block. If no XML was returned, the block shows `<!-- No XML report returned -->`.
-
-### `JSON report` tab
-
-A panel titled `JSON analysis report`, with a `Copy JSON` button and the pretty-printed `report` object.
-
-Copy buttons change to `Copied` for 1.6 seconds after a click.
-
 ## Controls
 
 | Control | Type | Options / default | Validation | Action / API |
 | --- | --- | --- | --- | --- |
-| `Manage policies` | Link button | — | — | Navigates to `/manage/policies`. |
-| `Policy` | Select | Every policy name from `GET /api/v4/cdr/policy/` in server order (built-ins first, then by name). If the list is empty or the request fails: `default`, `strict`, `permissive`. **Default: `default`**; if the server list has no `default`, the first policy. | — | Sent as the `policy` query parameter. Each change makes the page fetch the policy list again (the loader depends on the selected policy). Changing it does **not** clear an existing result. |
-| `Inspect rules` | Link | — | — | Opens `/manage/policies?policy=<selected>`. |
-| Drop zone | Click, Enter/Space, or drag-and-drop | Text `Drop a file here, or click to browse` and `PDF, Office, Visio, OLE2, EPUB, HTML/SVG, email, images, and ZIP/7z/TAR archives.` Once a file is chosen: its name, then `<size> · <browser MIME or application/octet-stream>`. | Single file; only the first dropped file is used. The browse dialog is limited to 66 extensions (see below); drag-and-drop is not filtered. | Choosing a file clears any previous result and resets the pipeline. |
-| `File password (optional)` | Password input, placeholder `Enter document or archive password`, autocomplete off | Empty | The UI trims it and sends it only if non-empty. The backend ignores passwords longer than 256 characters (no error). | Sent as the multipart field `password`. The server holds it in memory only (`decryption_passwords`, never serialised). Help text: `Used only in memory to unlock password-protected PDF, ZIP, or 7z files; never stored.` |
+| `Policies` | Link button | — | — | Navigates to `/manage/policies`. |
+| `Policy` | Select | Every policy name from `GET /api/v4/cdr/policy/` in server order (built-ins first, then by name). If the list is empty or the request fails: `default`, `strict`, `permissive`. **Default: `default`**, or the policy named in the address (`/clean?policy=<name>`); if the server list does not have it, the first policy. | — | Sent as the `policy` query parameter. Changing it clears an existing result, which is about the other policy. |
+| Drop zone | Click, Enter/Space, or drag-and-drop | Text `Drop a file here, or click to choose one`. Once a file is chosen: its name and size. | Single file; only the first dropped file is used. The browse dialog is limited to 76 extensions (see below); drag-and-drop is not filtered. | Choosing a file clears any previous result. |
+| `File password (optional)` | Password input, autocomplete off | Empty | The UI trims it and sends it only if non-empty. The backend ignores passwords longer than 256 characters (no error). | Sent as the multipart field `password`. The server holds it in memory only (`decryption_passwords`, never serialised), to unlock PDF, ZIP or 7z files. |
 | Show/hide password | Icon button (`Show file password` / `Hide file password`) | Hidden | — | Switches the input between `password` and `text`. |
-| `Clear` | Button, visible only when a file is selected | — | Disabled while processing | Clears the file, result, pipeline and elapsed time. The password is **not** cleared. |
-| `Clean & rebuild` / `Rebuilding…` | Primary button | — | Disabled with no file selected or while processing. If called without a file, the toast is `Select a file to clean and rebuild.` | `POST /api/v4/cdr/protect/?policy=<name>&format=json` as `multipart/form-data` with a `bin` part, plus `password` if given. |
+| `Clear` | Button, visible only when a file is selected | — | Disabled while processing | Clears the file and the result. The password is **not** cleared. |
+| `Clean file` / `Cleaning…` | Primary button | — | Disabled with no file selected or while processing. If called without a file, the toast is `Select a file to clean and rebuild.` | `POST /api/v4/cdr/protect/?policy=<name>&format=json` as `multipart/form-data` with a `bin` part, plus `password` if given. |
 | `Download clean file` | Primary button | Shown only when the response includes `sanitized_base64` and the outcome is `sanitised` or `clean` | — | Decodes the base64 in the browser and saves it as `report.sanitized_filename` (or `clean_<original name>`), type `application/octet-stream`. |
-| `Blocked — download disabled` | Badge, not a button | Disallowed outcome | — | — |
-| `Unsupported — not rebuilt` | Badge, not a button | Unsupported outcome | — | — |
-| `XML report` (header) | Button | Shown when `xml_report` is present | — | Saves `<original name>.analysis-report.xml`. |
-| `JSON report` (header) | Button | Always shown with a result | — | Saves `<original name>.analysis-report.json` (the `report` object only). |
-| `Summary` / `XML report` / `JSON report` | Tabs | `Summary` is selected after each run | — | Switch the panel. |
+| `What changed` / `XML report` / `JSON report` | Tabs | `What changed` is selected after each run | — | Switch the panel. |
+| `Download` (`XML report` tab) | Button | — | — | Saves `<original name>.analysis-report.xml`. |
+| `Download` (`JSON report` tab) | Button | — | — | Saves `<original name>.analysis-report.json` (the `report` object only). |
 | Copy (SHA-256), `Copy XML`, `Copy JSON` | Copy buttons | — | — | Copy to the clipboard. |
 
 **Extensions the browse dialog accepts** (76): `.docx .docm .xlsx .xlsm .pptx .pptm .dotx .dotm .xltx .xltm .potx .potm .ppsx .ppsm .vsdx .vsdm .vstx .vstm .vssx .vssm .odt .ods .odp .doc .xls .ppt .msg .rtf .pdf .epub .html .htm .xhtml .xml .svg .svgz .jpg .jpeg .png .gif .bmp .webp .tif .tiff .ico .qoi .tga .pnm .ppm .zip .tar .gz .tgz .7z .bz2 .xz .zst .eml .ics .vcf .csv .tsv .json .txt .md .log .pt .pth .ckpt .pkl .bin .safetensors .gguf .onnx .npy .npz`.
 
-The server identifies the file from its content and name (`gantry_identify::identify_bytes_with_name`), not from this list. Any type can be dropped; types no engine handles come back `Unsupported`.
+The server identifies the file from its content and name (`gantry_identify::identify_bytes_with_name`), not from this list. Any type can be dropped; for types no engine handles, the page says `Gantry cannot clean this kind of file`.
 
 ### Encrypted-file prompt
 
-If the outcome is `disallowed` and an issue item matches any of the following, the password box gets a focus-coloured border:
+If the outcome is `disallowed` and an issue item matches any of the following, `The file is locked. Enter its password and try again.` appears under the password box:
 
 - code `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`;
 - a description containing "password" or "encrypted" (case-insensitive). This also catches `OOXML-ENCRYPTED` ("Encrypted / password-protected…") and `EPUB-ENCRYPTED`.
 
-The help text then changes to `File is encrypted — enter password and re-run to decrypt & disarm in memory.`
-
-### Pipeline strip states
-
-The strip is **cosmetic and driven by the client**. It does not report server progress.
-
-| Situation | Strip behaviour |
-| --- | --- |
-| During a run | `Inspect` is active at once, `Sanitise` after 120 ms and `Rebuild` after 280 ms, until the response arrives. |
-| Sanitised or Clean | All four stages show a tick. |
-| Disallowed | `Inspect` shows a tick, `Sanitise` shows a red block icon, and the rest stay idle. |
-| Unsupported | Only `Inspect` shows a tick. |
-| Request error | The strip resets to idle. |
-
-Elapsed time is the server's `processing_time_ms` / `elapsed_ms`, falling back to the time measured by the browser.
-
 ## User flows
 
-### 1. Clean a file — Sanitised outcome
+### 1. Clean a file — Cleaned
 
 1. Open **Sanitize & transfer → Clean file**.
-2. Choose a `Policy` (for example `default`). Optionally click `Inspect rules` to review it.
-3. Drop a file on the drop zone or click to browse. The action row reads `Ready to apply <policy> policy to <file>.`
-4. Click `Clean & rebuild`. The button shows `Rebuilding…` and the pipeline animates.
-5. Green toast: `Rebuilt "<sanitized filename>". Taken out: <n>`, where `<n>` is the number of sanitisation items.
-6. The report shows `Sanitised · Active content removed and file rebuilt`. `Rebuilt SHA-256` normally reads `Digest changed (reconstructed)`.
-7. Click `Download clean file`. Review `Sanitisation items` on the `Summary` tab, and optionally download or copy the XML or JSON report.
+2. Drop a file on the drop zone or click to choose one.
+3. Choose a `Policy` (for example `default`). `Policies` at the top opens the page with the rules of each.
+4. Click `Clean file`. The button shows `Cleaning…`.
+5. Green toast: `Rebuilt "<sanitized filename>". Taken out: <n>`, where `<n>` is the number of rows under `Taken out`.
+6. The report is headed `Cleaned`.
+7. Click `Download clean file`. Review `Taken out` on the `What changed` tab, and optionally download or copy the XML or JSON report.
 
-### 2. Clean a file — Clean outcome
+### 2. Clean a file — Nothing to take out
 
-Follow steps 1–4 above. Green toast: `Verified "<original filename>" clean — ready for delivery`. The report shows `Clean · File verified structurally clean`. `Download clean file` is available. When the rebuilt digest equals the original, the sub-line reads `Digest identical (clean)`; otherwise it reads `Digest changed (reconstructed)`.
+Follow steps 1–4 above. Green toast: `Nothing to take out of "<original filename>"`. The report is headed `Nothing to take out`. `Download clean file` is available. The file was still rebuilt, so `SHA-256 after` can differ from `SHA-256 before`.
 
-### 3. Clean a file — Disallowed outcome
+### 3. Clean a file — Blocked by the policy
 
 1. Run a file whose content hits a `Disallow` rule in the selected policy, for example a macro document under `strict`.
-2. Red toast: `File disallowed by "<policy>" CDR policy`.
-3. The report shows `Disallowed · File blocked by active CDR policy`, the `Blocked — download disabled` badge, `None (blocked by policy)` and `None (blocked)`. No file is returned: the server sends `sanitized_base64: null` for Disallowed in all cases.
-4. The `Issue items` table shows the cause. Other causes that produce Disallowed:
+2. Red toast: `The policy "<policy>" does not allow this file`.
+3. The report is headed `Blocked by the policy`, and there is no `Download clean file`. No file is returned: the server sends `sanitized_base64: null` for this outcome in all cases.
+4. The `Why it is blocked` table shows the cause. Other causes of this outcome:
    - input larger than the policy's `Max Input Size` (`9001 SYS-TOOLARGE`);
    - other engine limits (`9003`–`9005`).
-5. To proceed, choose a less restrictive policy and run again. Changing the policy does not clear the old result until you run again.
+5. To proceed, choose a less restrictive policy and run again. Changing the policy clears the old result.
 
-### 4. Clean a file — Unsupported outcome
+### 4. Clean a file — a kind that Gantry cannot clean
 
 1. Run a file type that no CDR engine handles, for example a compiled executable.
-2. Neutral toast: `Format is not supported by structural CDR`.
-3. The report shows `Unsupported · Format not supported for structural reconstruction` and the `Unsupported — not rebuilt` badge. No file is returned.
+2. Neutral toast: `Gantry cannot clean this kind of file`.
+3. The report has the same words as its heading. No file is returned.
 4. To analyse the file instead, use **Submit** (`/submit`).
 
 ### 5. Clean a password-protected PDF, ZIP or 7z
 
-1. Run the file without a password. The result is `Disallowed`, with an issue such as `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`. The password box is highlighted and its help text asks for the password.
+1. Run the file without a password. The result is `Blocked by the policy`, with a code such as `PDF-ENCRYPTED` or `ARCH-ENCRYPTED`. `The file is locked. Enter its password and try again.` appears under the password box.
 2. Type the password into `File password (optional)`. Optionally use the eye button to check it.
-3. Click `Clean & rebuild` again. The password goes as the multipart `password` field and is used only in memory.
-4. With the right password the file is decrypted and disarmed, giving Sanitised or Clean. With a wrong password it stays Disallowed.
+3. Click `Clean file` again. The password goes as the multipart `password` field and is used only in memory.
+4. With the right password the file is decrypted and disarmed, giving `Cleaned` or `Nothing to take out`. With a wrong password it stays `Blocked by the policy`.
 
 ### 6. Clean an archive
 
 1. Run a `.zip` (or another archive type). The selected policy's `Archives (ZIP)` settings apply: recursion, depth, file count, size, executables, Zip Slip handling, and `On Disallowed Member`.
-2. The `Summary` tab adds `Archive manifest` (when the engine returns one) and `Archive members`.
+2. The `What changed` tab adds `Archive manifest` (when the engine returns one) and `Files in the archive`.
 3. Members renamed for path safety show `Path normalised: <original>`. Blocked members appear under `Failed or disallowed entries` with a reason.
 4. `Download clean file` saves the rebuilt archive. It contains a `manifest.json` and `.txt` placeholders when the policy enables them.
 
@@ -227,7 +195,7 @@ Click `Clear` to remove the file and result. The selected policy and password st
 
 ### Request failures
 
-On any request error the pipeline resets and a red toast shows the server message (or `CDR rebuild request failed`). Messages from `crates/gantry-server/src/routes/cdr.rs`:
+On any request error a red toast shows the server message (or `The file could not be cleaned`). Messages from `crates/gantry-server/src/routes/cdr.rs`:
 
 | Cause | Status and message |
 | --- | --- |
@@ -243,11 +211,11 @@ On any request error the pipeline resets and a red toast shows the server messag
 
 | State | What the user sees |
 | --- | --- |
-| Initial | Empty drop zone. The action row reads `Select a file to rebuild with the active policy.` `Clean & rebuild` is disabled and the strip is idle. No report. |
-| File selected | File details in the drop zone, `Ready to apply …`, `Clear` visible, `Clean & rebuild` enabled. |
-| Processing | `Rebuilding…` with a spinner. `Clean & rebuild` and `Clear` are disabled. The strip animates. |
+| Initial | Empty drop zone. `Clean file` is disabled. No report. |
+| File selected | The file's name and size in the drop zone, `Clear` visible, `Clean file` enabled. |
+| Processing | `Cleaning…` with a spinner. `Clean file` and `Clear` are disabled. |
 | Result | The outcome report and a toast. Toasts disappear after 4.5 seconds. |
-| Policy list unavailable | Silent. The select offers `default`, `strict` and `permissive`, and no policy description line is shown. If one of those names does not exist on the server, running returns 404. |
+| Policy list unavailable | Silent. The select offers `default`, `strict` and `permissive`, without descriptions. If one of those names does not exist on the server, running returns 404. |
 | Permission denied | Not applicable to session users; any authenticated user can run CDR. An API key without `W` gets 403. |
 
 ## Related API endpoints
@@ -255,7 +223,7 @@ On any request error the pipeline resets and a red toast shows the server messag
 | Method and path | Auth | Used for |
 | --- | --- | --- |
 | `GET /api/v4/cdr/policy` | `AuthUser` | `Policy` select options and descriptions |
-| `POST /api/v4/cdr/protect?policy=<name>&format=json` | `CallerAuth` | `Clean & rebuild`. Multipart parts: `bin` (file) and optional `password`. |
+| `POST /api/v4/cdr/protect?policy=<name>&format=json` | `CallerAuth` | `Clean file`. Multipart parts: `bin` (file) and optional `password`. |
 
 The endpoint accepts more than the page uses:
 

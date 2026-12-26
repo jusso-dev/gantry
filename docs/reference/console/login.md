@@ -1,6 +1,6 @@
 # Sign in
 
-> Route: any console URL when there is no valid session · Source: `frontend/src/pages/LoginPage.tsx` (rendered by `AuthGate` in `frontend/src/App.tsx:103-105`) · Access: public
+> Route: any console URL when there is no valid session · Source: `frontend/src/pages/LoginPage.tsx` (rendered by `AuthGate` in `frontend/src/App.tsx:122-124`) · Access: public
 
 ![Sign-in page](../../assets/screenshots/00-login.png)
 
@@ -91,7 +91,7 @@ These appear in the red error box exactly as the server returns them (`crates/ga
 4. Click **Verify and sign in**.
    - Success: the session is created and that code is used up.
    - Failure: `Invalid MFA verification or recovery code` (wrong or already used).
-   - No codes left and no authenticator: an administrator must reset your MFA with `DELETE /api/v4/user/{username}/mfa`. The Users page has no button for this ([users.md](users.md)).
+   - No codes left and no authenticator: an administrator must reset it on the Users page, with **Reset** in the edit dialog ([users.md](users.md)).
 5. To go back to the authenticator code, click **Use 6-digit code**.
 
 ### Single sign-on (OIDC)

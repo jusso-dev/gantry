@@ -4,7 +4,7 @@
 
 ## Purpose and access
 
-**Account & API keys** shows your profile, lets you pick the console theme, change your password, and create or revoke personal API keys.
+**Account** shows your profile, lets you pick the console theme, change your password, and create or revoke personal API keys.
 
 Every call is scoped to your own username. The server rejects reads or changes to another user's account unless you are an administrator (`routes/user.rs:55-59, 122-128`). Creating `E` (extended) keys needs administrator rights.
 
@@ -12,16 +12,16 @@ TOTP enrolment is **not** on this page; it is on **Transfers → Folders & ident
 
 ## Layout
 
-Title **Account & API keys**, subtitle "Profile, clearance, theme preference, and API credentials."
+Title **Account**.
 
 1. Two panels side by side:
-   - **Operator profile**: **Username**, **Display Name**, **Clearance** (classification badge), **Roles**.
-   - **Console theme**: "Switch between the light stone and dark graphite themes." with **Dark Console** and **Light Mode** buttons.
-2. **Change password** panel. A **Local no-auth mode** tag is shown in no-auth mode. Below the explanation are three fields, a note "Other active sessions are revoked automatically upon password change.", and **Update password**.
+   - **Profile**: **Username**, **Name**, **Clearance** (classification badge), **Role**, **Two-factor authentication**.
+   - **Theme**: **Dark** and **Light** buttons.
+2. **Change password** panel. A **Local no-auth mode** tag is shown in no-auth mode. Below the explanation ("A new password signs you out on your other devices, deletes all of your API keys, stops your share links, and turns off workflows that you made.") are three fields, the rule for passwords, and **Update password**.
 3. **API keys** panel:
    - header with `<n> active`;
    - a note on how to use keys (`X-User` + `X-Apikey`, or `Authorization: Bearer <key>`);
-   - the generator: **Key Name**, **What the key may do**, **Generate key**;
+   - the generator: **Name**, **What the key may do**, **Generate key**;
    - a table with columns **Key name**, **Permissions**, **Revoke**.
 4. Dialogs: **API Key Created — Copy Now** and **Revoke API Key**.
 
@@ -29,21 +29,22 @@ The profile panel reads from the session (`whoami`). The API key table reads fro
 
 ## Controls reference
 
-### Operator profile
+### Profile
 
 | Field | Source | Notes |
 | --- | --- | --- |
 | **Username** | `user.username` | — |
-| **Display Name** | `user.name`, else the username | Not editable here. |
+| **Name** | `user.name`, else the username | Not editable here. |
 | **Clearance** | `user.classification` | Badge colours follow TLP-style names (`RED`/`SECRET`, `AMBER`/`RESTRICTED`, `GREEN`, otherwise clear). |
-| **Roles** | `user.roles`, comma-separated | Shows `user` if the list is missing. |
+| **Role** | `user.is_admin` and `user.roles` | `Administrator`, `Approver` and `Auditor`, separated by commas. `Analyst` for somebody who has none of these. |
+| **Two-factor authentication** | `GET /api/v4/auth/mfa/status` | **On** or **Off**, with a link **Change** or **Set up** to **Transfers → Folders & identity**. **Up to your identity provider** for people who use single sign-on. |
 
-### Console theme
+### Theme
 
 | Control | Type | Values / default | Effect |
 | --- | --- | --- | --- |
-| **Dark Console** | button | — | Sets the theme to `dark`. |
-| **Light Mode** | button | `light` is the default theme | Sets the theme to `light`. |
+| **Dark** | button | — | Sets the theme to `dark`. |
+| **Light** | button | `light` is the default theme | Sets the theme to `light`. |
 
 The active button is highlighted. The choice is saved in the browser's `localStorage` (`gantry.theme`) and is **not** stored on the server, so it does not follow you to another browser.
 
@@ -51,10 +52,10 @@ The active button is highlighted. The choice is saved in the browser's `localSto
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Current Password** | password | Placeholder `Enter current password` | Any field blank: toast "Complete all password fields." Wrong password: `Current password is incorrect`. Too many attempts: `Too many password verification attempts; please wait before retrying`. | Sent as `current_password`. |
-| **New Password** | password | The rule that applies is shown below the fields | Shorter than 8 characters: toast "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, the server also requires either 14 or more characters, or 10 or more with 3 of the 4 character classes. Its messages begin `ISM-0421 password policy requires …`. | Sent as `password`. |
-| **Confirm New Password** | password | Placeholder `Re-enter new password` | Different from the new password: toast "New password and confirmation do not match." | Checked in the browser only. |
-| **Update password** | submit | Shows **Updating…** while saving | Other server errors as a toast, or `Failed to update password`. Concurrent change: `Account credentials changed concurrently; please re-authenticate and retry`. | `POST /api/v4/user/<username>/` with `{ current_password, password }`. |
+| **Current password** | password | Empty | Any field blank: toast "Complete all password fields." Wrong password: `Current password is incorrect`. Too many attempts: `Too many password verification attempts; please wait before retrying`. | Sent as `current_password`. |
+| **New password** | password | The rule that applies is shown below the fields | Shorter than 8 characters: toast "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, the server also requires either 14 or more characters, or 10 or more with 3 of the 4 character classes. Its messages begin `ISM-0421 password policy requires …`. | Sent as `password`. |
+| **New password again** | password | Empty | Different from the new password: toast "New password and confirmation do not match." | Checked in the browser only. |
+| **Update password** | submit | Shows **Updating…** while saving | Other server errors as a toast, or `Failed to update password`. Concurrent change: `Account credentials changed concurrently; please re-authenticate and retry`. | Asks first (**Change your password?**), then `POST /api/v4/user/<username>/` with `{ current_password, password }`. |
 
 All three fields and the button are disabled in `--no-auth` mode.
 
@@ -70,7 +71,7 @@ The success toast says "Password updated. Your other sessions and all of your AP
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Key Name** | text | Empty. Placeholder `e.g. mcp_agent_key` | Blank: toast "Enter an API key name." Name already in the table: toast "An API key named "<name>" already exists. Revoke it first or choose another name." Server: name in use, 409 `An API key named '<name>' already exists; delete it first or choose another name`; over 128 bytes or containing control characters, `API key name must be at most 128 bytes without control characters`. | Sent as `name` (trimmed). |
+| **Name** | text | Empty | Blank: toast "Enter an API key name." Name already in the table: toast "An API key named "<name>" already exists. Revoke it first or choose another name." Server: name in use, 409 `An API key named '<name>' already exists; delete it first or choose another name`; over 128 bytes or containing control characters, `API key name must be at most 128 bytes without control characters`. | Sent as `name` (trimmed). |
 | **What the key may do** | checkboxes: **Read** (`R`), **Write** (`W`), **Full access** (`E`; administrators only) | **Read** on | None selected: toast "Choose what the key may do." `E` as a non-admin: `Administrator privileges with extended ('E') ACL are required to mint E/C API keys`. | Sent as `acl`. |
 | **Generate key** | submit | Shows **Generating…** while running | Server errors as a toast, or `Failed to create API key` | `POST /api/v4/auth/apikey/` |
 | **Revoke** | button per row | — | — | Opens the revoke dialog. |
@@ -90,7 +91,7 @@ A key acts as your user, with your clearance. A key without `R` cannot even list
 
 ### API Key Created — Copy Now dialog
 
-The dialog subtitle is the key name. The body reads "This secret will only be displayed once. Store it securely before closing this dialog." It shows the key (`gnt_` followed by 48 hex characters) with a **Copy** button (shows **Copied** for 1.6 s), and **Done** closes the dialog. Closing by any means (**Done**, **Esc**, the backdrop or X) discards the secret; the server keeps only a hash.
+The dialog subtitle is the key name. The body reads "This secret will only be displayed once. Store it securely before closing this dialog." It shows the key (`gnt_` followed by 48 hex characters) with a **Copy** button (shows **Copied** for 1.6 s), and **Done** closes the dialog. A click on the backdrop does nothing, and **Esc** and X ask first. Closing it discards the secret; the server keeps only a hash.
 
 ### Revoke API Key dialog
 
@@ -101,8 +102,8 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 ### Change your password
 
 1. Open **Account** (nav **System → Account**, or the user menu → **Account & API keys**).
-2. Enter **Current Password**, **New Password** and **Confirm New Password**.
-3. Click **Update password**.
+2. Enter **Current password**, **New password** and **New password again**.
+3. Click **Update password**, then **Change password**.
    - Success: toast "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in here; your other sessions and all your API keys are revoked.
    - Wrong current password: toast `Current password is incorrect`.
    - Mismatch, too short, or blank: browser toasts as listed above.
@@ -110,7 +111,7 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 
 ### Create an API key
 
-1. In **API keys**, enter a **Key Name** that is not already in the table (a name in use is refused).
+1. In **API keys**, enter a **Name** that is not already in the table (a name in use is refused).
 2. Tick **Read** for a key that only looks things up, **Write** too if it submits files or triages alerts, or **Full access** for administration (administrators only).
 3. Click **Generate key**.
    - Success: toast `API key "<name>" generated`, and the **API Key Created — Copy Now** dialog opens.
@@ -127,7 +128,7 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 
 ### Switch theme
 
-1. Click **Dark Console** or **Light Mode**.
+1. Click **Dark** or **Light**.
    - The change is immediate and saved for this browser.
 
 ## States
@@ -146,4 +147,4 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 - `POST /api/v4/user/{username}/`: change password with `{ current_password, password }` (auth: self, or admin).
 - `POST /api/v4/auth/apikey/`: create a key `{ name, acl }`; returns `{ apikey, name, acl }` once; 409 if the name is in use (auth: any signed-in user; `E`/`C` need an effective admin).
 - `DELETE /api/v4/auth/apikey/{name}/`: revoke (auth: any signed-in user for their own keys; a lower-privilege key cannot revoke a higher-privilege key).
-- `GET /api/v4/user/whoami/`: profile fields shown in **Operator profile**.
+- `GET /api/v4/user/whoami/`: profile fields shown in **Profile**.

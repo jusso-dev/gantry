@@ -9,14 +9,14 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Navigation and app shell',
     summary:
-      'The frame around every signed-in console page: the left navigation rail, the top bar, the user menu, the live event-stream indicator and toasts. Also lists every console route and what happens when a session expires.',
+      'The frame around every signed-in console page: the left navigation rail, the top bar, the user menu, the notice that live updates have stopped, and toasts. Also lists every console route and what happens when a session expires.',
     primaryAction: { label: 'Open Overview', to: '/' },
     sections: [
       {
         id: 'purpose',
         heading: 'Purpose and access',
         paragraphs: [
-          'The app shell wraps every signed-in page. It contains the left navigation rail, the top bar (global search, **Docs**, theme toggle, user menu), the live event-stream indicator and the toast area. It also decides what to show before sign-in: a connection check, the sign-in page, or an API error panel.',
+          'The app shell wraps every signed-in page. It contains the left navigation rail, the top bar (global search, **Docs**, theme toggle, user menu), the notice that live updates have stopped, and the toast area. It also decides what to show before sign-in: a connection check, the sign-in page, or an API error panel.',
           'Three routes sit outside the shell and work without a session: `/docs` and `/docs/:slug` (this Knowledge Centre) and `/share/:token` (the external share recipient page). Every other route goes through the session gate.',
         ],
       },
@@ -61,11 +61,28 @@ export const PAGES: DocPage[] = [
           headers: ['Route', 'Page', 'Access'],
           rows: [
             { cells: ['`/`', 'Overview', 'Signed in'], actionLabel: 'Open', actionTo: '/' },
-            { cells: ['`/clean`', 'Clean file', 'Signed in'], actionLabel: 'Open', actionTo: '/clean' },
-            { cells: ['`/gatekeeper`', 'Gatekeeper', 'Signed in'], actionLabel: 'Open', actionTo: '/gatekeeper' },
-            { cells: ['`/transfers`', 'Transfers', 'Signed in'], actionLabel: 'Open', actionTo: '/transfers' },
+            {
+              cells: ['`/clean` (optional `?policy=<name>`)', 'Clean file', 'Signed in'],
+              actionLabel: 'Open',
+              actionTo: '/clean',
+            },
+            {
+              cells: ['`/gatekeeper` (optional `?tab=<tab>`)', 'Gatekeeper', 'Signed in'],
+              actionLabel: 'Open',
+              actionTo: '/gatekeeper',
+            },
+            {
+              cells: ['`/transfers` (optional `?id=<transfer_id>` or `?tab=identity`)', 'Transfers', 'Signed in'],
+              actionLabel: 'Open',
+              actionTo: '/transfers',
+            },
+            { cells: ['`/drives` (optional `?id=<import_id>`)', 'Drives', 'Signed in'], actionLabel: 'Open', actionTo: '/drives' },
             { cells: ['`/submit`', 'Submit', 'Signed in'], actionLabel: 'Open', actionTo: '/submit' },
-            { cells: ['`/submissions`', 'Submissions', 'Signed in'], actionLabel: 'Open', actionTo: '/submissions' },
+            {
+              cells: ['`/submissions` (optional `?q=…&verdict=…`)', 'Submissions', 'Signed in'],
+              actionLabel: 'Open',
+              actionTo: '/submissions',
+            },
             { cells: ['`/storage`', 'Storage', 'Signed in'], actionLabel: 'Open', actionTo: '/storage' },
             { cells: ['`/look-back`', 'Look back', 'Approvers, auditors, and administrators'], actionLabel: 'Open', actionTo: '/look-back' },
             { cells: ['`/hunt`', 'Hunt', 'Signed in'], actionLabel: 'Open', actionTo: '/hunt' },
@@ -74,7 +91,7 @@ export const PAGES: DocPage[] = [
             { cells: ['`/submission/detail/:sid`', 'Alias of `/submission/:sid`', 'Signed in'] },
             { cells: ['`/submission/detail/:sid/:sha256`', 'Alias of `/submission/:sid/:sha256`', 'Signed in'] },
             {
-              cells: ['`/alerts` (optional `?id=<alert_id>`)', 'Alerts', 'Signed in'],
+              cells: ['`/alerts` (optional `?id=<alert_id>`, `?q=…&status=…&priority=…&verdict=…`)', 'Alerts', 'Signed in'],
               actionLabel: 'Open',
               actionTo: '/alerts',
             },
@@ -83,7 +100,11 @@ export const PAGES: DocPage[] = [
               actionLabel: 'Open',
               actionTo: '/search',
             },
-            { cells: ['`/manage/policies`', 'Policies', 'Signed in'], actionLabel: 'Open', actionTo: '/manage/policies' },
+            {
+              cells: ['`/manage/policies` (optional `?policy=<name>`)', 'Policies', 'Signed in'],
+              actionLabel: 'Open',
+              actionTo: '/manage/policies',
+            },
             { cells: ['`/manage/services`', 'Services', 'Signed in'], actionLabel: 'Open', actionTo: '/manage/services' },
             {
               cells: ['`/manage/signatures`', 'Signatures', 'Signed in'],
@@ -108,7 +129,7 @@ export const PAGES: DocPage[] = [
               actionLabel: 'Open',
               actionTo: '/admin/users',
             },
-            { cells: ['`/account`', 'Account & API keys', 'Signed in'], actionLabel: 'Open', actionTo: '/account' },
+            { cells: ['`/account`', 'Account', 'Signed in'], actionLabel: 'Open', actionTo: '/account' },
             { cells: ['`*` (anything else)', 'Redirects to `/`', 'Signed in'] },
             { cells: ['`/docs`, `/docs/:slug`', 'Knowledge Centre', 'Public'], actionLabel: 'Open', actionTo: '/docs' },
             { cells: ['`/share/:token`', 'External share recipient page', 'Public'] },
@@ -139,6 +160,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Sanitize & transfer', 'Clean file', '`/clean`', 'Everyone'], actionLabel: 'Open', actionTo: '/clean' },
             { cells: ['Sanitize & transfer', 'Gatekeeper', '`/gatekeeper`', 'Everyone'], actionLabel: 'Open', actionTo: '/gatekeeper' },
             { cells: ['Sanitize & transfer', 'Transfers', '`/transfers`', 'Everyone'], actionLabel: 'Open', actionTo: '/transfers' },
+            { cells: ['Sanitize & transfer', 'Drives', '`/drives`', 'Everyone'], actionLabel: 'Open', actionTo: '/drives' },
             { cells: ['Sanitize & transfer', 'Policies', '`/manage/policies`', 'Everyone'], actionLabel: 'Open', actionTo: '/manage/policies' },
             { cells: ['Triage', 'Overview', '`/`', 'Everyone'], actionLabel: 'Open', actionTo: '/' },
             { cells: ['Triage', 'Submit', '`/submit`', 'Everyone'], actionLabel: 'Open', actionTo: '/submit' },
@@ -161,7 +183,7 @@ export const PAGES: DocPage[] = [
           ],
         },
         bullets: [
-          'Event-stream indicator (bottom of the rail, hidden when collapsed): a coloured dot, a status word and the word Stream, linked to `/status`. Live means the socket is open; Syncing means connecting or reconnecting; Offline means idle or closed. The tooltip shows the raw state (`idle`, `connecting`, `open`, `reconnecting`, `closed`).',
+          'Not updating (bottom of the rail, linked to `/status`): shown only while the event socket is cut off, and not when the rail is collapsed. The tooltip is "New results do not show up by themselves until the connection is back".',
           'Collapse button (large screens only): narrows the rail to icons, with each label as a tooltip. The tooltip changes between Collapse sidebar and Expand sidebar. The collapsed state is not saved and resets on reload.',
           'On screens narrower than `lg` the rail is a drawer. Open it with the Toggle navigation (menu) button in the top bar; close it with Close navigation (X), the backdrop, Esc, or by choosing an item.',
         ],
@@ -180,7 +202,7 @@ export const PAGES: DocPage[] = [
           headers: ['User menu element', 'Shown when', 'Action'],
           rows: [
             { cells: ['Display name, then `@username`', 'Always', '—'] },
-            { cells: ['` · local lab` after the username', 'Server runs with `--no-auth`', '—'] },
+            { cells: ['` (no sign-in)` after the username', 'Server runs with `--no-auth`', '—'] },
             { cells: ['Account & API keys', 'Always', 'Opens `/account`.'], actionLabel: 'Open', actionTo: '/account' },
             { cells: ['Users & roles', 'Administrators only', 'Opens `/admin/users`.'], actionLabel: 'Open', actionTo: '/admin/users' },
             { cells: ['Sign out', 'Not in `--no-auth` mode', 'Signs out.'] },
@@ -232,7 +254,7 @@ export const PAGES: DocPage[] = [
               ],
             },
             { cells: ['Collapse / Expand sidebar', 'Expanded', 'Local to this page load; not saved.'] },
-            { cells: ['Stream indicator', '—', 'Opens `/status`.'] },
+            { cells: ['Not updating', 'Shown only while the event socket is cut off', 'Opens `/status`.'] },
             { cells: ['Toast Dismiss notification (X)', '—', 'Removes that toast.'] },
           ],
         },
@@ -242,7 +264,7 @@ export const PAGES: DocPage[] = [
         heading: 'Toasts and the live event stream',
         paragraphs: [
           'Success, error and info messages appear at the bottom right. Each closes by itself after 4.5 seconds, and at most five are shown; a new toast pushes out the oldest.',
-          'The shell opens one WebSocket to `/api/v4/ws/events` for the whole session. Overview and Submissions reload their data on every frame, including the server heartbeat, which is sent every 5 seconds by default. Other pages do not listen to it.',
+          'The shell opens one WebSocket to `/api/v4/ws/events` for the whole session. Overview reloads its data on every event, Submissions on events about submissions, and Alerts on events about alerts, each at most once every 2 seconds. The server heartbeat, which is sent every 5 seconds by default, does not reload anything. Other pages do not listen to the stream.',
           'Reconnects back off exponentially: 1 s, 2 s, 4 s and so on, capped at 15 s, plus up to 0.5 s of random jitter. The server re-checks the session every 5 seconds and closes the socket if the session is no longer valid.',
         ],
       },
@@ -282,7 +304,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Click the sun or moon icon',
-            body: 'The theme changes at once and is saved for this browser. It applies to every Gantry page in the browser. The sign-in page, Knowledge Centre, share page and Account → Console theme have the same control.',
+            body: 'The theme changes at once and is saved for this browser. It applies to every Gantry page in the browser. The sign-in page, Knowledge Centre, share page and Account → Theme have the same control.',
           },
         ],
       },
@@ -317,7 +339,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'The event stream drops',
-            body: 'Within about 5 seconds the server closes the event socket. Reconnects are rejected, so the indicator stays on Syncing.',
+            body: 'Within about 5 seconds the server closes the event socket. Reconnects are rejected, so Not updating stays at the bottom of the rail.',
           },
           {
             title: 'Reload the page',
@@ -564,7 +586,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'If you have no codes and no authenticator',
-            body: 'An administrator must reset your MFA with `DELETE /api/v4/user/{username}/mfa`. The Users page has no button for this.',
+            body: 'An administrator must reset it: Users, the pencil on your row, then Reset next to Two-factor authentication.',
           },
         ],
       },
@@ -645,7 +667,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Overview (dashboard)',
     summary:
-      'The landing page after sign-in: headline counts, the highest-scoring recent submissions, a verdict breakdown, the newest alerts, pipeline services and the Quick scan drop zone.',
+      'The landing page after sign-in: the most recent submissions, the newest alerts, and the Quick scan drop zone.',
     primaryAction: { label: 'Open Overview', to: '/' },
     sections: [
       {
@@ -653,74 +675,21 @@ export const PAGES: DocPage[] = [
         heading: 'Purpose and access',
         paragraphs: [
           'Any signed-in user can open Overview. All data is filtered to your classification clearance.',
-          'Administrators get whole-system counts, queue depth and storage size. Other users get counts limited to their clearance, with user and session counts set to `0`. The server does not send queue depth or storage size to non-administrators, so for them the Queue cell always shows `0` and Stored files shows no size.',
         ],
       },
       {
         id: 'header',
         heading: 'Header',
         paragraphs: [
-          'Title Overview, subtitle "Recent triage activity, active alerts, and quick intake.", a Refresh button (its icon spins while loading) and a Submit file button that opens `/submit`.',
+          'Title Overview, a Refresh button (its icon spins during the first load) and a Submit file button that opens `/submit`.',
         ],
-      },
-      {
-        id: 'telemetry',
-        heading: 'Telemetry strip',
-        paragraphs: ['Six cells. Each one is a link.'],
-        table: {
-          headers: ['Cell', 'Value', 'Opens'],
-          rows: [
-            {
-              cells: [
-                'Submissions',
-                'Total submissions from system status; falls back to the number loaded (at most 25).',
-                '`/submissions`',
-              ],
-              actionLabel: 'Open',
-              actionTo: '/submissions',
-            },
-            {
-              cells: [
-                'Active alerts',
-                'Total alerts you can see, whatever their status (not only open ones); falls back to the number loaded (at most 8). Amber when above 0.',
-                '`/alerts`',
-              ],
-              actionLabel: 'Open',
-              actionTo: '/alerts',
-            },
-            {
-              cells: [
-                'Malicious',
-                'How many of the last 25 submissions scored 500 or more (Malicious plus Critical). Red when above 0.',
-                '`/submissions`',
-              ],
-              actionLabel: 'Open',
-              actionTo: '/submissions',
-            },
-            {
-              cells: ['Services', 'Enabled services, with `/ <total services>`.', '`/manage/services`'],
-              actionLabel: 'Open',
-              actionTo: '/manage/services',
-            },
-            {
-              cells: ['Stored files', 'File count, with storage size (for example `1.2 GB`) for administrators.', '`/status`'],
-              actionLabel: 'Open',
-              actionTo: '/status',
-            },
-            {
-              cells: ['Queue', 'Dispatcher queue depth (administrators; `0` for others).', '`/status`'],
-              actionLabel: 'Open',
-              actionTo: '/status',
-            },
-          ],
-        },
       },
       {
         id: 'recent-submissions',
         heading: 'Recent submissions',
         paragraphs: [
-          'The header shows a count and an All submissions → link. A verdict distribution bar shows one segment per tier, sized by its share of the last 25 submissions (tooltip `<Tier>: <count>`), with a legend and Last <n> on the right.',
-          'The table lists the 10 highest-scoring of the 25 most recent submissions, sorted by score, so it is not purely a recency list. Columns: Verdict (badge with score), Description (the description, else the first file name, else the SID, with the SID underneath), Files, State (Analyzing, Error, Completed or Completed (<n> err)) and Submitted (relative time). Click a row to open the submission. There are no filters, sorting controls or paging.',
+          'The table lists the 12 most recent submissions, newest first. The header has an All submissions → link. Columns: Verdict (the verdict with its score), Name (the description, else the first file name, else the SID) and Submitted (relative time). After the name: Analysing while the scan runs, Error if it failed, or 1 service failed / <n> services failed. Click a row to open the submission. There are no filters, sorting controls or paging.',
+          'The verdict follows from the score:',
         ],
         table: {
           headers: ['Tier', 'Score'],
@@ -735,18 +704,17 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'services-alerts',
-        heading: 'Pipeline services and Active alerts',
-        bullets: [
-          'Pipeline services: header with `<enabled>/<total> active` and a Manage services link. Each service is a chip with a green dot (enabled) or grey dot (disabled), its name and its stage; every chip links to `/manage/services`.',
-          'Active alerts: header with a count and a Triage queue → link. Shows the 8 newest alerts whatever their status (triaged alerts are not filtered out). Each row shows the file name or alert ID, a verdict badge, a classification badge, the priority if set and a relative time, and opens `/alerts?id=<alert_id>`.',
+        heading: 'Active alerts',
+        paragraphs: [
+          'The header has an All alerts → link. The panel shows the 8 newest alerts whatever their status (triaged alerts are not filtered out). Each row shows the file name or alert ID, a verdict, a classification badge and a relative time, and opens `/alerts?id=<alert_id>`.',
         ],
       },
       {
         id: 'quick-scan',
         heading: 'Quick scan',
         paragraphs: [
-          'Header Quick scan with an Advanced options → link to `/submit`. The drop zone reads "Drop files here to scan immediately" / "Runs automated inspection and CDR preview." and has a Choose file button.',
-          'Quick scan sends one `bin` part per file plus a description `Quick scan: <names>`. Everything else comes from your saved settings (classification, priority, TTL, deep scan, ignore cache) or server defaults. In particular Generate alert is off and all enabled services run. Use Submit for other options.',
+          'Header Quick scan with a More options → link to `/submit`. The drop zone reads "Drop files here" and has a Choose files button.',
+          'Quick scan sends one `bin` part per file plus a description `Quick scan: <names>`. Everything else comes from your saved settings (classification, priority, TTL, deep scan, ignore cache) or server defaults. In particular no alert is asked for (one is still created if the score reaches the alert threshold), and all enabled services run. Use Submit for other options.',
         ],
       },
       {
@@ -759,21 +727,15 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Refresh',
                 '—',
-                'Re-runs all four loads. Failures are ignored and each panel keeps its previous data.',
+                'Re-runs both loads. Failures are ignored and each panel keeps its previous data.',
               ],
             },
             { cells: ['Submit file', '—', 'Opens `/submit`.'], actionLabel: 'Open', actionTo: '/submit' },
-            { cells: ['Telemetry cells', '—', 'Open the page listed in the telemetry table.'] },
             { cells: ['Submission rows', '—', 'Open `/submission/<sid>`.'] },
             { cells: ['All submissions →', '—', 'Opens `/submissions`.'], actionLabel: 'Open', actionTo: '/submissions' },
-            {
-              cells: ['Manage services / service chips', '—', 'Open `/manage/services`.'],
-              actionLabel: 'Open',
-              actionTo: '/manage/services',
-            },
-            { cells: ['Triage queue →', '—', 'Opens `/alerts`.'], actionLabel: 'Open', actionTo: '/alerts' },
+            { cells: ['All alerts →', '—', 'Opens `/alerts`.'], actionLabel: 'Open', actionTo: '/alerts' },
             { cells: ['Alert rows', '—', 'Open `/alerts?id=<alert_id>` with that alert’s drawer open.'] },
-            { cells: ['Advanced options →', '—', 'Opens `/submit`.'], actionLabel: 'Open', actionTo: '/submit' },
+            { cells: ['More options →', '—', 'Opens `/submit`.'], actionLabel: 'Open', actionTo: '/submit' },
             {
               cells: [
                 'Quick scan drop zone',
@@ -781,13 +743,13 @@ export const PAGES: DocPage[] = [
                 'Calls `POST /api/v4/submit/` (multipart). Server limits: at most 64 root files, and bodies over 100 MiB are rejected.',
               ],
             },
-            { cells: ['Choose file', 'Multiple files', 'Same as the drop zone. Disabled while uploading.'] },
+            { cells: ['Choose files', 'Multiple files', 'Same as the drop zone. Disabled while uploading.'] },
           ],
         },
         callout: {
           tone: 'info',
           title: 'Live reloads',
-          body: 'Overview reloads every panel whenever the global event stream delivers a frame, including the 5-second heartbeat.',
+          body: 'Overview reloads both lists when something happens on the server, at most once every 2 seconds.',
         },
       },
       {
@@ -795,12 +757,12 @@ export const PAGES: DocPage[] = [
         heading: 'Flow: quick-scan files',
         steps: [
           {
-            title: 'Drop files or click Choose file',
-            body: 'Drag one or more files onto the Quick scan zone, or select them with Choose file.',
+            title: 'Drop files or click Choose files',
+            body: 'Drag one or more files onto the Quick scan zone, or select them with Choose files.',
           },
           {
             title: 'Wait for the upload',
-            body: 'The zone shows a spinner and Submitting sample….',
+            body: 'The zone shows a spinner and Submitting….',
           },
           {
             title: 'Review the result',
@@ -810,16 +772,10 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'flow-navigate',
-        heading: 'Flow: open a submission, an alert or pipeline health',
+        heading: 'Flow: open a submission or an alert',
         steps: [
           { title: 'Open a recent submission', body: 'Click a row in Recent submissions to open its detail page.' },
           { title: 'Jump to an alert', body: 'Click an alert in Active alerts. Alerts opens with that alert’s drawer open.' },
-          {
-            title: 'Check pipeline health',
-            body: 'Read the Services and Queue cells and the Pipeline services chips. Click Stored files or Queue for System status, or a chip for Services.',
-            actionLabel: 'Open System status',
-            actionTo: '/status',
-          },
         ],
       },
       {
@@ -828,17 +784,16 @@ export const PAGES: DocPage[] = [
         table: {
           headers: ['State', 'What is shown'],
           rows: [
-            { cells: ['Loading', 'The Refresh icon spins; panels are empty or zero until data arrives.'] },
-            { cells: ['No submissions', '"No submissions yet. Drop a file in Quick scan to begin."'] },
-            { cells: ['No services', '"No analysis services registered."'] },
-            { cells: ['No alerts', '"No active alerts in queue."'] },
+            { cells: ['Loading', 'The Refresh icon spins; both panels show their empty text until data arrives.'] },
+            { cells: ['No submissions', '"No submissions yet. Drop a file to scan it."'] },
+            { cells: ['No alerts', '"No active alerts."'] },
             {
               cells: [
                 'Error',
-                'No message. Each of the four loads fails independently and quietly; that panel stays empty or zero.',
+                'No message. Each of the two loads fails independently and quietly; that panel stays empty.',
               ],
             },
-            { cells: ['Uploading', 'Spinner, Submitting sample…, Choose file disabled'] },
+            { cells: ['Uploading', 'Spinner, Submitting…, Choose files disabled'] },
           ],
         },
       },
@@ -846,10 +801,8 @@ export const PAGES: DocPage[] = [
         id: 'api',
         heading: 'Related API endpoints',
         bullets: [
-          '`GET /api/v4/system/status/`: counts, plus queue depth and storage for administrators (any signed-in user).',
           '`GET /api/v4/submission/?rows=25&offset=0`: recent submissions (any signed-in user).',
           '`GET /api/v4/alert/?rows=8&offset=0`: recent alerts (any signed-in user).',
-          '`GET /api/v4/service/all/`: services; some fields are redacted for non-administrators (any signed-in user).',
           '`POST /api/v4/submit/`: Quick scan upload (any signed-in user; API keys need `W`).',
           '`GET /api/v4/ws/events` (WebSocket, via the shell): triggers live reloads.',
         ],
@@ -865,72 +818,57 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'System status',
     summary:
-      'Runtime health, parser sandbox mode, ICAP counters, Microsoft Defender for Endpoint (MDE) status, datastore counts, SIEM output sinks, ingress and MCP endpoints, service health and the security audit log.',
+      'Version, uptime and storage of the server, the web and mail gateways, antivirus engines and threat intelligence, the SIEM sinks that results go to, the addresses for programs, and the security audit log.',
     primaryAction: { label: 'Open System status', to: '/status' },
     sections: [
       {
         id: 'purpose',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open it from System → Status in the rail, or from the Live / Syncing / Offline · Stream indicator at the bottom of the rail. Any signed-in user can open the page. SIEM sink management, MDE status and full telemetry are for administrators. The audit log is for administrators, and for auditors with the highest clearance.',
-          'The page refreshes itself every 10 seconds, re-requesting status, sinks, ICAP, MDE and (for those who may read it) the audit log.',
+          'Open it from System → Status in the rail, or from Not updating at the bottom of the rail, which is there while live updates are cut off. Any signed-in user can open the page. SIEM sinks and tests of the antivirus engines are for administrators. The audit log is for administrators, and for auditors with the highest clearance.',
+          'The page refreshes itself every 10 seconds. The audit log looks for new entries by itself.',
         ],
         table: {
           headers: ['Section', 'Non-administrator', 'Administrator'],
           rows: [
             {
               cells: [
-                'Telemetry strip',
-                'Status, Version and Uptime are filled in. Queue depth, Storage size and Parser sandbox show fallback values (`0`, `0 B`, `IN-PROCESS` / `Sandbox disabled`) because the server withholds them.',
+                'Server',
+                'Version and Running for. Storage is empty, and Files waiting and Sandbox are missing, because the server withholds them.',
                 'All values.',
               ],
             },
-            { cells: ['ICAP server & OpenAPI', 'Visible.', 'Visible.'] },
+            { cells: ['Web gateway (ICAP), Mail gateway', 'Visible, if they run.', 'Visible, if they run.'] },
             {
               cells: [
-                'Microsoft Defender for Endpoint (MDE)',
-                'Shown, but every layer reads "not configured" even when MDE is configured (the admin-only call fails silently).',
-                'Live status.',
+                'Antivirus and threat intelligence',
+                'Names, and `Active`, `Unavailable` or `Not configured`.',
+                'Details, Test, and the settings of what is not set up.',
               ],
             },
-            {
-              cells: [
-                'Collection inventory',
-                'Counts limited to your clearance; `users` and `sessions` are `0`.',
-                'Full counts.',
-              ],
-            },
-            {
-              cells: [
-                'SIEM / Sentinel output sinks',
-                'Header reads `Read-only · Admin required to manage sinks`; the table always shows the empty-state text.',
-                'List, Add sink, Test, Delete.',
-              ],
-            },
-            { cells: ['Fast-path ingress & MCP endpoints', 'Visible.', 'Visible.'] },
-            { cells: ['Service health', 'Name, stage and status; Runs and Errors show `0`.', 'Full.'] },
+            { cells: ['Results go to (SIEM sinks)', 'Not shown.', 'Table, Add sink, Test, Delete.'] },
+            { cells: ['Addresses for programs', 'Visible.', 'Visible.'] },
             { cells: ['Security audit log', 'Shown to auditors only.', 'Visible.'] },
           ],
         },
       },
       {
         id: 'telemetry',
-        heading: 'Header and telemetry strip',
+        heading: 'Header and server',
         paragraphs: [
-          'Heading System status, subheading "Runtime health, datastore inventory, SIEM sinks, and endpoints.", and a Refresh button that refreshes every section.',
+          'Heading System status, and a Refresh button that refreshes every section but the audit log. If entries are missing from the audit log, an alert below the header says how many. If the audit log cannot be written to, the alert says that no files are released.',
         ],
         table: {
-          headers: ['Cell', 'Value'],
+          headers: ['Field', 'Value'],
           rows: [
-            { cells: ['Status', 'Server status in upper case (the server always sends `online`); `ONLINE` before data arrives.'] },
-            { cells: ['Version', '`v{version}`; `v0.1.0` before data arrives.'] },
-            { cells: ['Uptime', '`{d}d {h}h {m}m`, with seconds only when under an hour (for example `3m 12s`); `0s` if unknown.'] },
-            { cells: ['Queue depth', 'Dispatcher queue depth.'] },
-            { cells: ['Storage size', 'File store size in `B`, `KB`, `MB`, `GB` or `TB`.'] },
+            { cells: ['Version', 'Version of the server.'] },
+            { cells: ['Running for', '`{d}d {h}h {m}m`, with seconds only when under an hour (for example `3m 12s`).'] },
+            { cells: ['Storage', 'File store size in `B`, `KB`, `MB`, `GB` or `TB`.'] },
+            { cells: ['Files waiting', 'Dispatcher queue depth. Only shown when files are waiting.'] },
             {
               cells: [
-                'Parser sandbox',
-                '`SECCOMP-BPF` with `CDR + 5 parsers isolated` (Linux x86_64/aarch64, sandbox on); `RLIMITS` with `OS rlimits + cleared env` (sandbox on, other platforms); or `IN-PROCESS` with `Sandbox disabled`. Green dot when out-of-process, amber otherwise. Hover for the raw mode string.',
+                'Sandbox',
+                '`On`, or in red `Off: files are opened in the server itself`. Hover for the raw mode string.',
               ],
             },
           ],
@@ -938,90 +876,63 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'icap',
-        heading: 'ICAP server (RFC 3507) & OpenAPI 3.1',
+        heading: 'Web gateway (ICAP)',
         paragraphs: [
-          'A badge reads ICAP Active when the ICAP listener is bound, or ICAP Standby when `GANTRY_ICAP_BIND` is not set. ICAP is configured only through server settings (`GANTRY_ICAP_BIND`, `GANTRY_ICAP_POLICY`, `GANTRY_ICAP_TLS_CERT`, `GANTRY_ICAP_TLS_KEY`); this page has no ICAP controls.',
+          'Only shown if the gateway runs. ICAP is configured only through server settings (`GANTRY_ICAP_BIND`, `GANTRY_ICAP_POLICY`, `GANTRY_ICAP_TLS_CERT`, `GANTRY_ICAP_TLS_KEY`); this page has no ICAP controls.',
+          'The line below the heading says which transfer policy uploads must satisfy and how many were blocked, or in red "Uploads are not checked for protective markings, caveats, dirty words, or DLP, so ICAP will not stop marked files leaving. Set --icap-upload-policy to check them."',
         ],
         table: {
-          headers: ['Item', 'Value', 'Notes'],
+          headers: ['Field', 'Value'],
           rows: [
-            { cells: ['OpenAPI 3.1 JSON (link)', '`/api/v4/openapi.json`', 'Opens in a new tab. No authentication.'] },
-            {
-              cells: [
-                'Prometheus /metrics (link)',
-                '`/metrics`',
-                'Administrators only unless `GANTRY_METRICS_PUBLIC=true`; others get an error response.',
-              ],
-            },
-            {
-              cells: ['Readiness /readyz (link)', '`/readyz`', 'No authentication. `ready` (200) or `not_ready` (503).'],
-            },
-            {
-              cells: [
-                'ICAP bind',
-                'Bind address, or `—` when disabled',
-                'Caption `Policy: {name}` (`GANTRY_ICAP_POLICY`, default `default`).',
-              ],
-            },
-            { cells: ['ICAP requests', 'Total requests', 'Caption `Errors: {n}`.'] },
-            { cells: ['Clean', 'Count', 'Caption `204 / Verified`.'] },
-            { cells: ['Sanitised', 'Count', 'Caption `200 / Rebuilt`.'] },
-            { cells: ['Disallowed', 'Count (red when above 0)', 'Caption `403 / Blocked`.'] },
-            {
-              cells: [
-                'OpenAPI spec',
-                'Copy button and link',
-                'The copy button copies the absolute spec URL. Caption `REST v4 & CDR Schema`.',
-              ],
-            },
+            { cells: ['Address', 'Bind address.'] },
+            { cells: ['CDR policy', '`GANTRY_ICAP_POLICY`, default `default`.'] },
+            { cells: ['Requests', 'Total requests.'] },
+            { cells: ['Cleaned', 'Files that were passed on cleaned.'] },
+            { cells: ['Blocked', 'Files that the policy does not allow, and how many of them with malware.'] },
+            { cells: ['Not scanned', '`{n}: check the antivirus engines`. Only shown when there are any.'] },
+            { cells: ['Errors', 'Only shown when there are any.'] },
           ],
         },
       },
       {
         id: 'mde',
-        heading: 'Microsoft Defender for Endpoint (MDE)',
+        heading: 'Antivirus and threat intelligence',
         paragraphs: [
-          'Description: "On-prem mdatp/MpCmdRun engine, geo-pinned cloud reputation, and closed-loop indicator blocking." An overall badge reads Active (local engine healthy, cloud configured, or at least one enabled indicator sink) or Standby (unconfigured).',
+          'One row for each engine or service that is set up: its name, what is known about it, and Test (administrators). Does not answer means that it cannot be reached; Does not answer, so files are held means that Gantry lets nothing through until it answers. After a test, the row says Works or Failed, how long it took, and the answer.',
+          'Not set up opens the list of the others, for administrators with the environment variables that set them up. The built-in YARA scanner is always active.',
         ],
         table: {
-          headers: ['Layer', 'Status text', 'Detail line'],
+          headers: ['Engine', 'Settings'],
           rows: [
+            { cells: ['ClamAV (clamd INSTREAM)', '`GANTRY_CLAMD_ADDR` (+ `GANTRY_CLAMAV_FAIL_CLOSED=true`)'] },
             {
               cells: [
-                'Layer 1 · Local AV engine',
-                '`Healthy`, `Degraded` (configured but unhealthy) or `Not configured`',
-                '`Defs {version} · Engine {version}`, else the error text, else `Set GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp`.',
+                'Microsoft Defender Local (mdatp / MpCmdRun)',
+                '`GANTRY_MDE_LOCAL_CMD` (+ `GANTRY_MDE_LOCAL_FAIL_CLOSED=true`)',
               ],
             },
             {
               cells: [
-                'Layer 2 · Cloud reputation & fleet',
-                '`Configured` or `Not configured`',
-                'Cloud API URL, default `https://au.api.security.microsoft.com`.',
+                'Microsoft Defender Cloud API (Entra ID)',
+                '`GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET`',
               ],
             },
             {
               cells: [
-                'Layer 3 · Indicator push sinks',
-                '`{enabled} active`, plus ` / {total} total` when some are disabled',
-                '"Auto-blocks detected SHA-256 hashes across tenant endpoints (TLP:RED safe)." Counts the MDE Indicators sinks in the sinks table.',
+                'OPSWAT MetaDefender Core (On-Prem Multi-AV)',
+                '`GANTRY_METADEFENDER_CORE_URL` (+ `GANTRY_METADEFENDER_CORE_API_KEY`)',
               ],
             },
+            {
+              cells: [
+                'Commercial ICAP Multi-AV Pool',
+                '`GANTRY_ICAP_AV_ENDPOINTS` (e.g. `eset=icap://host:1344/avscan`)',
+              ],
+            },
+            { cells: ['OPSWAT MetaDefender Cloud v4', '`GANTRY_METADEFENDER_API_KEY`'] },
+            { cells: ['VirusTotal v3', '`GANTRY_VT_API_KEY`'] },
           ],
         },
-        callout: {
-          tone: 'warn',
-          title: 'Non-administrators always see “not configured”',
-          body: 'The MDE status call is administrator-only and its `403` is ignored, so for other users every layer shows the fallback text even when MDE is set up.',
-        },
-      },
-      {
-        id: 'inventory',
-        heading: 'Collection inventory and service health',
-        paragraphs: [
-          'Collection inventory shows `{n} collections` and one tile per datastore collection, in server order: `submissions`, `files`, `results`, `errors`, `alerts`, `workflows`, `services`, `heuristics`, `signatures`, `badlist`, `safelist`, `users`, `sessions`, `ontologies`. Empty state: "No collection metrics reported yet."',
-          'Service health shows `{n} services` and a table with Service, Stage (`FILTER`, `EXTRACT`, `CORE`, `SECONDARY` or `POST`), Status (`Enabled` / `Disabled`), Runs (administrators only; `0` otherwise) and Errors (red when above 0). Rows are alphabetical by service name. Empty state: "No service telemetry reported yet."',
-        ],
       },
       {
         id: 'mail-gateway',
@@ -1032,64 +943,75 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'sinks',
-        heading: 'SIEM / Sentinel output sinks',
+        heading: 'Results go to (SIEM sinks)',
         paragraphs: [
-          'Description: "Forward verdicts, alerts, and, if chosen, the audit log to Sentinel, Syslog, Elastic, or webhooks." Administrators see Add sink; others see `Read-only · Admin required to manage sinks`. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
-          'Sinks created from environment variables appear with IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec` and `env-mde-indicators`.',
-          'Empty state: "No SIEM output sinks configured yet. Click Add sink above or configure via `GANTRY_SYSLOG_ADDR`, `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_ELASTIC_URL`, or `GANTRY_WEBHOOK_URL`."',
+          'Only administrators see this section. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
+          'Sinks created from environment variables have IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec` and `env-mde-indicators` in the API.',
+          'Empty state: "Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic."',
         ],
         table: {
           headers: ['Column', 'Content'],
           rows: [
             {
               cells: [
-                'Sink',
-                'Green (Enabled) or grey (Disabled) dot, the sink name, and `Last error: {message}` in red when the last delivery failed.',
+                'Name',
+                'The sink name, and below it the type: `CEF Syslog`, `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators` or `Generic Webhook`. `Paused` if the sink is disabled. The error in red when the last delivery failed.',
               ],
             },
             {
               cells: [
-                'Type',
-                '`CEF Syslog`, `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators` or `Generic Webhook`.',
-              ],
-            },
-            {
-              cells: [
-                'Target',
+                'Address',
                 'Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`). Secrets are redacted. Full value in the tooltip.',
               ],
             },
-            { cells: ['Sends', '`Scans ≥ {min_score}`, and `Audit log` if the sink gets that too'] },
             {
               cells: [
-                'Sent / errors',
-                '`{sent} / {errors}` (errors red when above 0), plus the time of the last send. `{n} waiting` counts events that could not be delivered yet; Gantry keeps sending them until they arrive. `{n} withheld (marking)` counts events that were not sent because their marking may not leave Gantry.',
+                'What is sent',
+                '`Results from a score of {min_score}` or `All results`, and `, audit log` if the sink gets that too.',
               ],
             },
             {
               cells: [
-                'Actions',
-                'Administrators: Test (tooltip "Send synthetic test event to this sink") and Delete (tooltip "Delete sink"). Others: `Read-only`.',
+                'Sent',
+                'How many events were sent. Below it, when there are any: `{n} failed`; `{n} waiting` counts events that could not be delivered yet, and Gantry keeps sending them until they arrive; `{n} kept back for their marking` counts events that were not sent because their marking may not leave Gantry.',
               ],
             },
+            { cells: ['Actions (no visible heading)', 'Delete and Test.'] },
           ],
-        },
-        callout: {
-          tone: 'warn',
-          title: 'Sinks are invisible to non-administrators',
-          body: 'Listing sinks is administrator-only and the `403` is ignored, so for other users the table always shows the empty-state text even when sinks exist.',
         },
       },
       {
         id: 'ingress-mcp',
-        heading: 'Fast-path ingress & MCP endpoints',
-        paragraphs: [
-          'The header shows a static `TLP:RED Outbound Guard Active` badge; it is always shown and is not driven by configuration.',
-          'Synchronous scan ingress: a Copy URL button and `POST {origin}/api/v4/ingest/`. The description mentions `persist=malicious|always|never`; the server accepts `malicious_only` (alias `malicious`), `always` and `never`.',
-          'Model Context Protocol (MCP): a Copy URL button and `POST {origin}/api/v4/mcp`, with the JSON-RPC 2.0 methods `initialize`, `tools/list` and `tools/call`.',
-          'Four text-only reference cards describe external engines: ClamAV (`clamd` INSTREAM, `GANTRY_CLAMD_ADDR`), OPSWAT MetaDefender Cloud v4 (`GANTRY_METADEFENDER_API_KEY`), VirusTotal v3 (`GANTRY_VT_API_KEY`) and CAPEv2 Sandbox (`GANTRY_CAPE_URL` / `GANTRY_CAPE_TOKEN`). Configure these on Services or with environment variables.',
-          'Copy buttons show a tick and Copied for 1.6 seconds; clipboard failures are ignored.',
-        ],
+        heading: 'Addresses for programs',
+        paragraphs: ['Each address has a copy button, which shows a tick for 1.6 seconds.'],
+        table: {
+          headers: ['Text', 'Address', 'Notes'],
+          rows: [
+            {
+              cells: [
+                'Scan a file and wait for the verdict',
+                '`{origin}/api/v4/ingest/`',
+                '`persist` can be `malicious_only`, `always` or `never`.',
+              ],
+            },
+            { cells: ['Tools for an AI assistant (MCP)', '`{origin}/api/v4/mcp`', 'JSON-RPC 2.0.'] },
+            { cells: ['Description of the API (OpenAPI)', '`{origin}/api/v4/openapi.json`', 'No authentication.'] },
+            {
+              cells: [
+                'Metrics (Prometheus)',
+                '`{origin}/metrics`',
+                'Administrators only unless `GANTRY_METRICS_PUBLIC=true`; others get an error response.',
+              ],
+            },
+            {
+              cells: [
+                'Whether the server is ready',
+                '`{origin}/readyz`',
+                'No authentication. `ready` (200) or `not_ready` (503).',
+              ],
+            },
+          ],
+        },
       },
       {
         id: 'audit-log',
@@ -1129,19 +1051,24 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Refresh (header)',
                 '—',
-                'Reloads status, sinks, ICAP, MDE and (administrators) the audit log. A status failure shows a toast with the server message or `Failed to fetch system status`; failures of the other calls are silent.',
+                'Reloads the status, sinks, gateways and antivirus engines. A status failure shows a toast with the server message or `Failed to fetch system status`; failures of the other calls are silent.',
               ],
             },
-            { cells: ['OpenAPI, /metrics and /readyz links', '—', 'Open the endpoint in a new tab.'] },
-            { cells: ['OpenAPI copy button', '—', 'Copies `{origin}/api/v4/openapi.json`.'] },
-            { cells: ['Copy URL (ingress)', '—', 'Copies `{origin}/api/v4/ingest/`.'] },
-            { cells: ['Copy URL (MCP)', '—', 'Copies `{origin}/api/v4/mcp`.'] },
+            {
+              cells: [
+                'Test (engine)',
+                'Administrators; `Testing…` meanwhile',
+                'Calls `POST /api/v4/av/test`. The row then says Works or Failed.',
+              ],
+            },
+            { cells: ['Not set up', 'Closed', 'Lists the engines and services that are not set up.'] },
+            { cells: ['Copy buttons', '—', 'Copy the address next to them.'] },
             { cells: ['Add sink', 'Administrators', 'Opens the Add sink dialog.'] },
             {
               cells: [
-                'Test',
-                'Administrators; spinner while testing, and Test and Delete on that row are disabled',
-                'Calls `POST /api/v4/system/sinks/{id}/test/` and delivers one synthetic event, then reloads the counters.',
+                'Test (sink)',
+                'Administrators; `Testing…` meanwhile, and Test and Delete on that row are disabled',
+                'Calls `POST /api/v4/system/sinks/{id}/test/` and delivers one synthetic event, then reloads the numbers.',
               ],
             },
             {
@@ -1170,7 +1097,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Sinks from the environment come back',
-          body: 'Sinks defined by environment variables (IDs starting `env-`) can be deleted, but they are rebuilt from the environment at start-up and are likely to reappear after a restart.',
+          body: 'Sinks defined by environment variables (IDs starting `env-`) can be deleted, but come back when Gantry restarts.',
         },
       },
       {
@@ -1185,7 +1112,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Sink Type',
-                '`CEF Syslog` (default), `Sentinel Webhook`, `Elastic ECS`, `Generic Webhook`, `MDE Indicators`',
+                '`CEF Syslog` (default), `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `Generic Webhook`, `MDE Indicators`',
                 'Sets the kind (`cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`). Switching type keeps values already typed into shared fields.',
               ],
             },
@@ -1201,6 +1128,13 @@ export const PAGES: DocPage[] = [
                 'Minimum Score Threshold',
                 '`500`; hint "0 = all scans · 100 = suspicious and above · 500 = malicious and above"',
                 'Events below this score are not sent. Negative or blank becomes `0`. For MDE Indicators, `0` is sent as `500`.',
+              ],
+            },
+            {
+              cells: [
+                'Also send the audit log',
+                'Off; not for MDE Indicators',
+                'Sends every entry, whatever the minimum score, including sign-ins, changes to settings and transfer reviews. Account names and the addresses that people sign in from are sent. File names are not.',
               ],
             },
           ],
@@ -1227,7 +1161,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Syslog Host / IP',
-                'Required; default `127.0.0.1`; placeholder `10.0.10.25`',
+                'Required; placeholder `10.0.10.25`',
                 'Blank: `Syslog host is required`. Whitespace, `/`, `\\`, `@`, `?` or `#`: `cef_syslog host contains forbidden characters`. Cloud metadata, link-local and other non-global special-purpose addresses are blocked. Loopback and private (RFC 1918) addresses are allowed.',
               ],
             },
@@ -1305,18 +1239,13 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Elasticsearch URL or Local NDJSON Path',
-                'Required; placeholder `https://elastic.internal:9200 or /var/log/gantry-ecs.ndjson`',
+                'Required; placeholder `https://elastic.internal:9200 or gantry-ecs.ndjson`',
                 'A value starting `http://` or `https://` is posted to the `_bulk` API (URL checks apply). Anything else is an NDJSON file path, which must end `.ndjson`, `.jsonl` or `.log`, sit inside the Gantry data directory, contain no `..`, not be a symlink and not be the SQLite database. A bare file name is written to `{data_dir}/sinks/{name}`.',
               ],
             },
             { cells: ['Index / Data Stream Name', '`gantry-events`', 'Blank becomes `gantry-events`.'] },
             { cells: ['Elastic API Key (optional)', 'Empty', 'Sent as the API key.'] },
           ],
-        },
-        callout: {
-          tone: 'warn',
-          title: 'The placeholder path is rejected',
-          body: '`/var/log/gantry-ecs.ndjson` fails with `elastic_ecs ndjson_path must reside inside Gantry\'s data directory (…)` unless `/var/log` is inside the data directory. Use a bare file name instead.',
         },
       },
       {
@@ -1401,34 +1330,34 @@ export const PAGES: DocPage[] = [
         heading: 'Flow: check platform health',
         steps: [
           {
-            title: 'Read the telemetry strip',
-            body: 'Check Status, Version, Uptime, Queue depth, Storage size and Parser sandbox. Hover Parser sandbox for the full mode string.',
+            title: 'Read the server fields',
+            body: 'Check Version, Running for, Storage and Sandbox. Files waiting is only there when files are waiting.',
           },
           {
-            title: 'Check service health',
-            body: 'Scroll to Service health to see which services are enabled and (administrators) their run and error counts.',
+            title: 'Check the antivirus engines',
+            body: 'Under Antivirus and threat intelligence, every engine that is set up should answer. The Services page says which services are on, and how often each ran and failed.',
           },
           {
             title: 'Refresh',
-            body: 'Wait for the 10-second auto-refresh or click Refresh. On failure a toast shows the server message or `Failed to fetch system status`.',
+            body: 'Wait for the 10-second refresh or click Refresh. On failure a toast shows the server message or `Failed to fetch system status`.',
           },
         ],
       },
       {
         id: 'flow-icap-mde',
-        heading: 'Flow: read ICAP and MDE status',
+        heading: 'Flow: read ICAP and Defender status',
         steps: [
           {
-            title: 'Check the ICAP badge',
-            body: 'ICAP Active means the listener is bound; ICAP Standby means `GANTRY_ICAP_BIND` is not set.',
+            title: 'Find Web gateway (ICAP)',
+            body: 'If it is not there, `GANTRY_ICAP_BIND` is not set. The line below the heading says whether uploads are checked against a transfer policy.',
           },
           {
-            title: 'Read the ICAP counters',
-            body: 'ICAP bind (address and `Policy: {name}`), ICAP requests (with errors), Clean (`204 / Verified`), Sanitised (`200 / Rebuilt`) and Disallowed (`403 / Blocked`). Counters update on each refresh.',
+            title: 'Read the ICAP numbers',
+            body: 'Requests, Cleaned and Blocked. Not scanned and Errors are only there when something went wrong. The numbers update on each refresh.',
           },
           {
-            title: 'Read the MDE layers (administrators)',
-            body: 'For Layer 1, `Set GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` means no local engine command is configured. Layer 3 counts the MDE Indicators sinks.',
+            title: 'Test Defender (administrators)',
+            body: 'Under Antivirus and threat intelligence, read the two Microsoft Defender rows and click Test. If they are under Not set up, the environment variables that they need are next to them. Indicators that Gantry pushes to Defender are a sink of the type MDE Indicators under Results go to.',
           },
         ],
       },
@@ -1460,7 +1389,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Click Test on the row',
-            body: 'Success: toast `Successfully delivered test event to {name} ({target})`; Sent increases and the last-sent time updates. Failure: an error toast with the delivery error (the server returns HTTP 200 with `success: false`); errors increases and `Last error: …` appears under the name. Unknown sink: `sink \'{id}\' not found`.',
+            body: 'Success: toast `Successfully delivered test event to {name} ({target})`; Sent increases. Failure: an error toast with the delivery error (the server returns HTTP 200 with `success: false`); `{n} failed` increases and the error appears under the name. Unknown sink: `sink \'{id}\' not found`.',
           },
           {
             title: 'Click Delete on the row, then Delete sink',
@@ -1501,25 +1430,25 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Loading',
-                'The Refresh icon spins. Before the first response the strip shows fallbacks (`ONLINE`, `v0.1.0`, `0s`, `0`, `0 B`, `IN-PROCESS`).',
+                'The Refresh icon spins. Before the first response Version and Storage are empty, and Running for says `0s`.',
               ],
             },
             {
               cells: [
                 'Empty',
-                '"No collection metrics reported yet."; "No SIEM output sinks configured yet."; "No service telemetry reported yet."; "No audit events recorded."',
+                '"Send verdicts, alerts, and the audit log to a SIEM such as Sentinel, Splunk, or Elastic."; "No entries yet."',
               ],
             },
             {
               cells: [
                 'Error',
-                'Status: toast. Sinks, ICAP and MDE: silent, keeping previous or fallback data. Audit: inline in the audit section.',
+                'Status: toast. Sinks, gateways and engines: silent, keeping previous data. Audit: inline in the audit section.',
               ],
             },
             {
               cells: [
                 'Permission denied',
-                'No `403` page. Non-administrators see read-only labels, no audit section (unless they are auditors) and fallback values where data is withheld.',
+                'No `403` page. Non-administrators do not see the sinks, nor the audit log unless they are auditors, and get fewer details where data is withheld.',
               ],
             },
           ],
@@ -1531,13 +1460,15 @@ export const PAGES: DocPage[] = [
         bullets: [
           '`GET /api/v4/system/status/`: runtime status; fewer fields for non-administrators (any signed-in user).',
           '`GET /api/v4/system/icap/`: ICAP counters (any signed-in user).',
-          '`GET /api/v4/system/mde/`: MDE three-layer status (administrator session, or administrator API key with `E` or `C`).',
+          '`GET /api/v4/system/smtp/`: mail gateway counters (any signed-in user).',
+          '`GET /api/v4/av/health`, `POST /api/v4/av/test`: antivirus engines and threat intelligence (any signed-in user; details and tests for administrators).',
+          '`GET /api/v4/system/mde/`: MDE three-layer status (administrator session, or administrator API key with `E` or `C`; not called by this page).',
           '`GET /api/v4/system/sinks/`, `POST /api/v4/system/sinks/`: list and add sinks (administrators).',
           '`DELETE /api/v4/system/sinks/{id}/`, `POST /api/v4/system/sinks/{id}/test/`: remove and test a sink (administrators).',
           '`GET /api/v4/system/audit/?limit=&offset=&action=`: audit log, `limit` clamped to 1–500 (administrators and auditors).',
           '`GET /metrics`: Prometheus metrics (administrators unless `GANTRY_METRICS_PUBLIC=true`).',
           '`GET /readyz`, `GET /healthz`, `GET /api/v4/openapi.json`: no authentication.',
-          '`WS /api/v4/ws/events`: the event stream behind the rail’s Stream indicator.',
+          '`WS /api/v4/ws/events`: the event stream. While it is cut off, the rail says Not updating.',
         ],
       },
     ],
@@ -1566,30 +1497,25 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout',
         paragraphs: [
-          'Heading Users, subheading "Manage operator accounts, roles, and clearance levels.", a Refresh button and a Create user button. Rows are in username order. There is no search, filter, sort or paging.',
+          'Heading Users, a Refresh button and a Create user button. If the server needs a second factor and you did not use one, it says "Sign in with a second factor to change accounts.", and the buttons that change accounts are disabled. Rows are in username order. There is no search, filter, sort or paging.',
         ],
         table: {
           headers: ['Column', 'Content'],
           rows: [
-            { cells: ['Username', 'Login name.'] },
-            { cells: ['Name & email', 'Display name, with the email underneath or `—`.'] },
+            { cells: ['Username', 'Login name. `Disabled` next to it if the account is not active.'] },
+            { cells: ['Name', 'Display name, with the email underneath if there is one.'] },
             { cells: ['Clearance', 'Badge showing the user’s maximum classification (for example `TLP:AMBER`).'] },
             {
               cells: [
                 'Roles',
-                'An admin badge (shield icon) for administrators, and `approver` and `auditor`. `Analyst` if they have none of these. The tooltip lists every role that is stored.',
+                '`Administrator`, `Approver` and `Auditor`. `Analyst` if they have none of these. The tooltip lists every role that is stored.',
               ],
             },
-            { cells: ['Status', '`Active` (green) or `Disabled` (red), and how they sign in: `Two-factor on`, `Password only` or `Single sign-on`.'] },
+            { cells: ['Signs in with', '`Password and code`, `Password only` or `Single sign-on`.'] },
+            { cells: ['Last sign-in', 'Relative time of the last sign-in, or `Never`.'] },
             {
               cells: [
-                'Last login',
-                'Relative time of the last sign-in, or `Never`.',
-              ],
-            },
-            {
-              cells: [
-                'Actions',
+                'Actions (no visible heading)',
                 'Edit (pencil) and Delete (bin icon; disabled on your own row).',
               ],
             },
@@ -1609,7 +1535,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Username',
                 'Empty; placeholder `jdoe`',
-                'Required: toast "Username and password are required." Max 256 bytes. A username that was deleted before cannot be reused: `Username \'{name}\' was previously deleted and cannot be reused`. An existing username is rejected with `User \'{name}\' already exists` (409).',
+                'Required. Max 256 bytes. A username that was deleted before cannot be reused: `Username \'{name}\' was previously deleted and cannot be reused`. An existing username is rejected with `User \'{name}\' already exists` (409).',
               ],
             },
             { cells: ['Full Name', 'Empty; placeholder `Jane Doe`', 'Blank uses the username.'] },
@@ -1617,7 +1543,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Email',
                 'Empty; placeholder `analyst@example.org`',
-                'Format is not checked by the browser or the server. Blank is stored as no email.',
+                'The browser checks the format; the server stores any string. Blank is stored as no email.',
               ],
             },
             {
@@ -1648,7 +1574,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Create user',
                 'Disabled while saving',
-                'Calls `POST /api/v4/user/{username}/` with `create_only: true`. Success: toast `Created user {username}`, the dialog closes and the table reloads (audit `user.create`). Failure: toast with the server message or `Failed to create user`; the dialog stays open.',
+                'Calls `POST /api/v4/user/{username}/` with `create_only: true`. Success: toast `Created user {username}`, the dialog closes and the table reloads (audit `user.create`). Failure: toast with the server message or `Failed to save the user`; the dialog stays open.',
               ],
             },
           ],
@@ -1734,7 +1660,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Click Create user',
-            body: 'Success: toast `Created user {username}`; the row shows `Active`, the clearance badge, its roles, and `Never` under Last login. Failure: "Username and password are required.", an ISM-0421 password policy message, `User \'{name}\' already exists`, or `Username \'{name}\' was previously deleted and cannot be reused`.',
+            body: 'Success: toast `Created user {username}`; the row shows the clearance badge, its roles, and `Never` under Last sign-in. Failure: an ISM-0421 password policy message, `User \'{name}\' already exists`, or `Username \'{name}\' was previously deleted and cannot be reused`.',
           },
         ],
       },
@@ -1800,7 +1726,7 @@ export const PAGES: DocPage[] = [
           '`GET /api/v4/user/{username}`: one user (administrator, or the user themself).',
           '`POST /api/v4/user/{username}`: create or update (upsert). With `create_only: true` it only creates and returns 409 if the user exists. Creating or changing another user requires an administrator; others may update only their own name, email, password (with `current_password`) and settings.',
           '`DELETE /api/v4/user/{username}`: delete; you cannot delete yourself (administrators).',
-          '`DELETE /api/v4/user/{username}/mfa`: reset MFA (administrators; no console control).',
+          '`DELETE /api/v4/user/{username}/mfa`: reset MFA (administrators; Reset in the edit dialog).',
           '`GET` / `POST /api/v4/user/settings/{username}`: submission defaults (administrator or self).',
         ],
       },
@@ -1815,7 +1741,7 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Account and API keys',
     summary:
-      'Your profile, console theme, password change and personal API keys: every field, what each ACL allows, and what a password change revokes.',
+      'Your profile, theme, password change and personal API keys: every field, what each ACL allows, and what a password change revokes.',
     primaryAction: { label: 'Open Account', to: '/account' },
     sections: [
       {
@@ -1830,22 +1756,22 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout',
         bullets: [
-          'Title Account & API keys, subtitle "Profile, clearance, theme preference, and API credentials."',
-          'Operator profile: Username, Display Name (falls back to the username; not editable here), Clearance (classification badge) and Roles (comma-separated; `user` if none).',
-          'Console theme: "Switch between the light stone and dark graphite themes." with Dark Console and Light Mode buttons.',
-          'Change password: a Local no-auth mode tag in no-auth mode, three fields, the note "Other active sessions are revoked automatically upon password change." and Update password.',
-          'API keys: `<n> active`, a note on how to send keys, the generator (Key Name, What the key may do, Generate key) and a table with Key name, Permissions and Revoke.',
+          'Title Account.',
+          'Profile: Username, Name (falls back to the username; not editable here), Clearance (classification badge), Role (Administrator, Approver, Auditor, or Analyst for somebody who has none of these) and Two-factor authentication (On or Off, with a link to Change or Set up; Up to your identity provider for people who use single sign-on).',
+          'Theme: Dark and Light buttons.',
+          'Change password: a Local no-auth mode tag in no-auth mode, what a new password does, three fields, the rule for passwords, and Update password.',
+          'API keys: `<n> active`, a note on how to send keys, the generator (Name, What the key may do, Generate key) and a table with Key name, Permissions and Revoke.',
           'Dialogs: API Key Created — Copy Now, and Revoke API Key.',
         ],
       },
       {
         id: 'theme',
-        heading: 'Console theme',
+        heading: 'Theme',
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
           rows: [
-            { cells: ['Dark Console', '—', 'Sets the theme to `dark`.'] },
-            { cells: ['Light Mode', '`light` is the default', 'Sets the theme to `light`.'] },
+            { cells: ['Dark', '—', 'Sets the theme to `dark`.'] },
+            { cells: ['Light', '`light` is the default', 'Sets the theme to `light`.'] },
           ],
         },
         paragraphs: [
@@ -1860,22 +1786,22 @@ export const PAGES: DocPage[] = [
           rows: [
             {
               cells: [
-                'Current Password',
-                'Placeholder `Enter current password`',
+                'Current password',
+                'Empty',
                 'Any field blank: "Complete all password fields." Wrong: `Current password is incorrect`. Too many attempts: `Too many password verification attempts; please wait before retrying`.',
               ],
             },
             {
               cells: [
-                'New Password',
+                'New password',
                 'The rule is shown below the fields',
                 'Under 8 characters: "New password must be at least 8 characters." Over 1024 bytes: server error. With `GANTRY_ISM_PASSWORD_POLICY=true`, also needs 14 or more characters, or 10 or more with 3 of 4 character classes (`ISM-0421 password policy requires …`).',
               ],
             },
             {
               cells: [
-                'Confirm New Password',
-                'Placeholder `Re-enter new password`',
+                'New password again',
+                'Empty',
                 'Mismatch: "New password and confirmation do not match." Checked in the browser only.',
               ],
             },
@@ -1883,7 +1809,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Update password',
                 'Shows Updating… while saving',
-                'Calls `POST /api/v4/user/<username>/` with `{ current_password, password }`. Other errors appear as a toast or `Failed to update password`; a concurrent change gives `Account credentials changed concurrently; please re-authenticate and retry`.',
+                'Asks first (Change your password?), then calls `POST /api/v4/user/<username>/` with `{ current_password, password }`. Other errors appear as a toast or `Failed to update password`; a concurrent change gives `Account credentials changed concurrently; please re-authenticate and retry`.',
               ],
             },
           ],
@@ -1905,8 +1831,8 @@ export const PAGES: DocPage[] = [
           rows: [
             {
               cells: [
-                'Key Name',
-                'Empty; placeholder `e.g. mcp_agent_key`',
+                'Name',
+                'Empty',
                 'Blank: "Enter an API key name." Over 128 bytes or with control characters: `API key name must be at most 128 bytes without control characters`. Sent trimmed. A name already in your table: "An API key named \"<name>\" already exists. Revoke it first or choose another name." (the server also returns 409).',
               ],
             },
@@ -1955,7 +1881,7 @@ export const PAGES: DocPage[] = [
         id: 'dialogs',
         heading: 'Key dialogs',
         bullets: [
-          'API Key Created — Copy Now: subtitle is the key name; body "This secret will only be displayed once. Store it securely before closing this dialog."; shows the key (`gnt_` followed by 48 hex characters) with Copy (shows Copied for 1.6 s) and Done. Closing it by any means discards the secret; the server keeps only a hash.',
+          'API Key Created — Copy Now: subtitle is the key name; body "This secret will only be displayed once. Store it securely before closing this dialog."; shows the key (`gnt_` followed by 48 hex characters) with Copy (shows Copied for 1.6 s) and Done. A click outside does nothing, and Esc and X ask first. Closing it discards the secret; the server keeps only a hash.',
           'Revoke API Key: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration using this credential will immediately fail authentication." Buttons Cancel and Revoke key (Revoking… while running).',
         ],
       },
@@ -1969,10 +1895,10 @@ export const PAGES: DocPage[] = [
             actionLabel: 'Open Account',
             actionTo: '/account',
           },
-          { title: 'Fill in the three fields', body: 'Current Password, New Password and Confirm New Password.' },
+          { title: 'Fill in the three fields', body: 'Current password, New password and New password again.' },
           {
             title: 'Click Update password',
-            body: 'Success: toast "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in here; other sessions and all your API keys are revoked. Wrong current password: `Current password is incorrect`. Mismatch, too short or blank: the browser toasts above. Weak password under the ISM policy: a toast starting `ISM-0421 password policy requires …`.',
+            body: 'Click Change password to confirm. Success: toast "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in here; other sessions and all your API keys are revoked. Wrong current password: `Current password is incorrect`. Mismatch, too short or blank: the browser toasts above. Weak password under the ISM policy: a toast starting `ISM-0421 password policy requires …`.',
           },
         ],
       },
@@ -1981,7 +1907,7 @@ export const PAGES: DocPage[] = [
         heading: 'Flow: create an API key',
         steps: [
           {
-            title: 'Enter a new Key Name',
+            title: 'Enter a Name for the key',
             body: 'Use a name that is not already in the table; a name in use is refused and the existing key is left alone.',
           },
           {
@@ -2030,7 +1956,7 @@ export const PAGES: DocPage[] = [
           '`POST /api/v4/user/{username}/`: change password with `{ current_password, password }` (self or administrator).',
           '`POST /api/v4/auth/apikey/`: create a key `{ name, acl }`; returns `{ apikey, name, acl }` once (any signed-in user; `E` and `C` need an administrator).',
           '`DELETE /api/v4/auth/apikey/{name}/`: revoke a key (your own keys; a lower-privilege key cannot revoke a higher-privilege key).',
-          '`GET /api/v4/user/whoami/`: the fields shown in Operator profile.',
+          '`GET /api/v4/user/whoami/`: the fields shown in Profile.',
         ],
       },
     ],

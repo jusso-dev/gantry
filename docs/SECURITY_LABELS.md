@@ -20,7 +20,7 @@ Labels in archives, attachments, and forwarded messages count as well.
 
 ## What a label stands for
 
-A transfer policy says which marking a label stands for, under **Security labels** in **Transfers → Policies**:
+A transfer policy says which marking a label stands for, under **Security labels** when you edit it in **Transfers → Policies & submit**:
 
 | Label | Stands for |
 | --- | --- |

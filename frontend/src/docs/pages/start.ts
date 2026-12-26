@@ -99,7 +99,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Work through escalated detections',
                 'Alerts',
-                'An alert is created when a submission scores at or above the alert threshold (default 500), or when the submitter ticked Generate alert (on by default on Submit).',
+                'An alert is created when a submission scores at or above the alert threshold (default 500), or when the submitter ticked Raise an alert if it is malicious (on by default on Submit).',
               ],
               actionLabel: 'Open Alerts',
               actionTo: '/alerts',
@@ -143,7 +143,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Turn on two-factor authentication',
-            body: 'Go to Transfers → Folders & identity, click `Enroll TOTP MFA`, confirm your current password, scan the QR code or enter the Base32 secret into your authenticator app, verify a 6-digit code, and store the single-use recovery codes offline.',
+            body: 'Go to Transfers → Folders & identity, click `Set up`, confirm your current password, enter the Base32 secret into your authenticator app, verify a 6-digit code, and store the single-use recovery codes offline.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
@@ -402,7 +402,7 @@ GANTRY_API_KEY="gnt_..." python3 scripts/cdr-gauntlet.py --url https://gantry.ex
         callout: {
           tone: 'info',
           title: 'Check the sandbox in the console',
-          body: 'Open System → Status. As an administrator, the Parser sandbox badge shows `SECCOMP-BPF` (Linux with the sandbox on), `RLIMITS` (other platforms) or `IN-PROCESS` (sandbox off). Non-administrators always see `IN-PROCESS` because the server hides the value from them.',
+          body: 'Open System → Status as an administrator. `Sandbox` is `On`, or `Off: files are opened in the server itself`. Other users do not see it.',
         },
       },
     ],

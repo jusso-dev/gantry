@@ -11,7 +11,7 @@ Everybody sees the stores whose **Highest marking allowed** is within their clea
 ## Layout
 
 1. **Header:** the title, and **Add store** (administrators).
-2. **Stores:** one row for each. The one whose files are shown below has a bar at its left. At first that is the one with the most problems.
+2. **Stores:** one row for each. The one whose files are shown below has a grey background. At first that is the one with the most problems.
 3. **Files in …:** what was found in the chosen store, worst first, 25 on a page.
 
 The page refreshes every 20 seconds, and every 2 seconds while a store is being scanned.

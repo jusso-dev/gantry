@@ -46,7 +46,7 @@ Mail Gateway / Exchange Receive Connector (or M365 Power Automate)
 ## Example 2: Connecting SFTP & Managed File Transfer Tools
 
 ### Where Gantry Sits
-You do **not** need to ask external suppliers or partner agencies to change their SFTP client. Partners keep using **OpenSSH `sftp`, WinSCP, FileZilla, SFTPGo, GoAnywhere, MOVEit, or AWS Transfer Family**. Gantry processes the SFTP landing folder using its built-in **Watched Folder Connector**. In this release a sweep runs only when triggered (**Sweep now** in the console, or `POST /api/v4/transfer/connectors/{id}/run` from a scheduler such as cron or a systemd timer); `poll_interval_secs` is stored but no scheduled polling task runs it.
+You do **not** need to ask external suppliers or partner agencies to change their SFTP client. Partners keep using **OpenSSH `sftp`, WinSCP, FileZilla, SFTPGo, GoAnywhere, MOVEit, or AWS Transfer Family**. Gantry processes the SFTP landing folder using its built-in **Watched Folder Connector**. Every enabled connector runs on its `poll_interval_secs`. **Run now** in the console, or `POST /api/v4/transfer/connectors/{id}/run`, runs it at once.
 
 ```
 External Partner (WinSCP / FileZilla / OpenSSH sftp / Partner Script)
@@ -86,7 +86,7 @@ Mount your SFTP server's chroot intake directory to `/data/transfers/sftp-in` (k
 
 - **Works with any SFTP server:** OpenSSH (`atmoz/sftp`, Linux `sshd`), SFTPGo, AWS Transfer Family (EFS mount), Azure Blob SFTP (blobfuse mount), or on-premises Windows/Linux MFT servers sharing an NFS/SMB mount.
 - **Zero dirty leftovers:** `delete_source_after_ingest: true` removes the untrusted upload immediately after Gantry ingests it.
-- **Triggering sweeps:** call `POST /api/v4/transfer/connectors/sftp-intake/run` (admin, up to 32 files per sweep) on a schedule; the proof script below does exactly this.
+- **Triggering sweeps:** the connector runs on its `poll_interval_secs`. To run it at once, call `POST /api/v4/transfer/connectors/sftp-intake/run` (admin, up to 32 files per sweep); the proof script below does exactly this.
 
 ---
 
@@ -110,7 +110,7 @@ For government, Defence, and critical infrastructure environments that separate 
 ### Why Two Separate Instances Matter for Government Buyers
 - **No shared database or shared trust zone:** Domain B (`PROTECTED`) has zero internet connectivity and never trusts Domain A's verdict blindly — it independently re-verifies every file arriving over the staging bridge.
 - **Australian PSPF/ISM markings enforced at both ends:** Both instances run `--classification-preset au_pspf_ism`. `PROTECTED+` files are hard-blocked from outbound cloud reputation or OSV lookups.
-- **Mandatory Separation of Duties (SoD):** Controlled downgrades (`PROTECTED` → `OFFICIAL`) are automatically held in Domain B's Quarantine Queue. The person who submits a transfer receives `HTTP 403` if they attempt to approve it; an independent authorised reviewer must sign off before release.
+- **Mandatory Separation of Duties (SoD):** Controlled downgrades (`PROTECTED` → `OFFICIAL`) are automatically held under **Transfers → Quarantine** in Domain B. The person who submits a transfer receives `HTTP 403` if they attempt to approve it; an independent authorised reviewer must sign off before release.
 - **Independent audit trail in each domain:** Auditors on both sides get a complete, tamper-evident log of SHA-256 digests, verdicts, and human approvals.
 
 ---

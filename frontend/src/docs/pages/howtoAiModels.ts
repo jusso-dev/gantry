@@ -22,7 +22,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Upload the model',
-            body: 'Open `Clean file`, drop the model on it, and click `Clean & rebuild`. Models are recognised by what is in them, whatever they are called.',
+            body: 'Open `Clean file`, drop the model on it, and click `Clean file`. Models are recognised by what is in them, whatever they are called.',
             actionLabel: 'Open Clean file',
             actionTo: '/clean',
           },

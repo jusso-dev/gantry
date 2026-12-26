@@ -6,14 +6,14 @@
 
 ## Purpose and access
 
-The app shell is the frame around every signed-in console page: the left navigation rail, the top bar (global search, **Docs**, theme toggle, user menu), the live event-stream indicator and the toast area. It also decides what to render before sign-in (connection check, sign-in page, API error page) and which routes exist.
+The app shell is the frame around every signed-in console page: the left navigation rail, the top bar (global search, **Docs**, theme toggle, user menu), the notice that live updates have stopped, and the toast area. It also decides what to render before sign-in (connection check, sign-in page, API error page) and which routes exist.
 
-Three routes sit outside the shell and do not need a session (`App.tsx:154-158`):
+Three routes sit outside the shell and do not need a session (`App.tsx:183-185`):
 
 - `/docs` and `/docs/:slug`: the Knowledge Centre ([docs-page.md](docs-page.md)).
 - `/share/:token`: the external recipient page ([public-share.md](public-share.md)).
 
-Everything else goes through `AuthGate` (`App.tsx:72-145`).
+Everything else goes through `AuthGate` (`App.tsx:85-172`).
 
 ## Start-up and session gate
 
@@ -31,26 +31,26 @@ If a page throws while rendering, `ErrorBoundary` replaces it with **Runtime err
 
 ## Route list
 
-All routes from `App.tsx:109-158`, in source order.
+All routes from `App.tsx:132-186`.
 
 | Route | Page | Guard | Reference |
 | --- | --- | --- | --- |
 | `/` | Overview (`DashboardPage`) | signed in | [dashboard.md](dashboard.md) |
-| `/clean` | Clean file | signed in | [clean-file.md](clean-file.md) |
-| `/gatekeeper` | Gatekeeper | signed in | [gatekeeper.md](gatekeeper.md) |
-| `/transfers` (optional `?id=<transfer_id>`) | Transfers | signed in | [transfers.md](transfers.md) |
+| `/clean` (optional `?policy=<name>`) | Clean file | signed in | [clean-file.md](clean-file.md) |
+| `/gatekeeper` (optional `?tab=<tab>`) | Gatekeeper | signed in | [gatekeeper.md](gatekeeper.md) |
+| `/transfers` (optional `?id=<transfer_id>` or `?tab=identity`) | Transfers | signed in | [transfers.md](transfers.md) |
 | `/drives` (optional `?id=<import_id>`) | Drives | signed in | [drives.md](drives.md) |
 | `/submit` | Submit | signed in | [submit.md](submit.md) |
-| `/submissions` | Submissions | signed in | [submissions.md](submissions.md) |
+| `/submissions` (optional `?q=…&verdict=…`) | Submissions | signed in | [submissions.md](submissions.md) |
 | `/storage` | Storage | signed in | [storage.md](storage.md) |
 | `/submission/:sid` | Submission detail | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/:sid/:sha256` | Submission detail, file pre-selected | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid` | Alias of `/submission/:sid` | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid/:sha256` | Alias of `/submission/:sid/:sha256` | signed in | [submission-detail.md](submission-detail.md) |
 | `/look-back` (optional `?check=<hash>`) | Look back | signed in; its content only for approvers, auditors, and administrators | [look-back.md](look-back.md) |
-| `/alerts` (optional `?id=<alert_id>`) | Alerts | signed in | [alerts.md](alerts.md) |
+| `/alerts` (optional `?id=<alert_id>`, `?q=…&status=…&priority=…&verdict=…`) | Alerts | signed in | [alerts.md](alerts.md) |
 | `/search` (optional `?q=…&index=…`) | Search | signed in | [search.md](search.md) |
-| `/manage/policies` | Policies | signed in | [policies.md](policies.md) |
+| `/manage/policies` (optional `?policy=<name>`) | Policies | signed in | [policies.md](policies.md) |
 | `/manage/services` | Services | signed in | [services.md](services.md) |
 | `/manage/signatures` | Signatures | signed in | [signatures.md](signatures.md) |
 | `/hunt` (optional `?id=<hunt_id>`) | Hunt | signed in | [hunt.md](hunt.md) |
@@ -60,7 +60,7 @@ All routes from `App.tsx:109-158`, in source order.
 | `/manage/safelist` | Safelist (`ListsPage kind="safelist"`) | signed in | [lists.md](lists.md) |
 | `/status` | System status | signed in | [status.md](status.md) |
 | `/admin/users` | Users | signed in **and** `is_admin` (`AdminRoute`) | [users.md](users.md) |
-| `/account` | Account & API keys | signed in | [account.md](account.md) |
+| `/account` | Account | signed in | [account.md](account.md) |
 | `*` (anything else) | Redirects to `/` (`<Navigate replace>`) | signed in | — |
 | `/docs`, `/docs/:slug` | Knowledge Centre | public | [docs-page.md](docs-page.md) |
 | `/share/:token` | External share recipient page | public | [public-share.md](public-share.md) |
@@ -69,19 +69,20 @@ Only `/admin/users` is guarded as a route in the browser. Other pages render for
 
 ### Admin-only route guard
 
-A non-admin who opens `/admin/users` (by URL or an old link) sees a panel headed **Access restricted** with `403`, the heading **Administrator access required**, the text "This page is restricted to administrator accounts." and a **Back to overview** button to `/` (`App.tsx:31-70`).
+A non-admin who opens `/admin/users` (by URL or an old link) sees a panel headed **Access restricted** with `403`, the heading **Administrator access required**, the text "This page is restricted to administrator accounts." and a **Back to overview** button to `/` (`App.tsx:44-83`).
 
 ## Layout
 
 ### Left navigation rail
 
-The rail is full height. At the top is the brand row: the Gantry logo and the word **Gantry**, linked to `/`. Below it are four sections, each with a heading and its items (`Layout.tsx:49-89`):
+The rail is full height. At the top is the brand row: the Gantry logo and the word **Gantry**, linked to `/`. Below it are four sections, each with a heading and its items (`Layout.tsx:58-102`):
 
 | Section | Item label | Route | Visible to |
 | --- | --- | --- | --- |
 | **Sanitize & transfer** | **Clean file** | `/clean` | everyone |
 | | **Gatekeeper** | `/gatekeeper` | everyone |
 | | **Transfers** | `/transfers` | everyone |
+| | **Drives** | `/drives` | everyone |
 | | **Policies** | `/manage/policies` | everyone |
 | **Triage** | **Overview** | `/` (exact match) | everyone |
 | | **Submit** | `/submit` | everyone |
@@ -106,17 +107,14 @@ The current route's item is highlighted. **Overview** is highlighted only on `/`
 
 At the bottom of the rail:
 
-- **Event-stream indicator** (hidden when the rail is collapsed): a coloured dot, a status word and the word **Stream**, linked to `/status`. Its tooltip is `Event stream: <status>`, where `<status>` is the raw socket state (`idle`, `connecting`, `open`, `reconnecting`, `closed`). Status words:
-  - **Live**: socket open.
-  - **Syncing**: connecting or reconnecting.
-  - **Offline**: idle or closed.
+- **Not updating**, linked to `/status`: shown only while the event socket is cut off (state `reconnecting` or `closed`), and not when the rail is collapsed. Its tooltip is "New results do not show up by themselves until the connection is back".
 - **Collapse** button (screens `lg` and wider only). It narrows the rail to icons, with each item's label as its tooltip. When collapsed the button shows only a chevron, and its tooltip changes from **Collapse sidebar** to **Expand sidebar**. The collapsed state is not saved; it resets on reload.
 
 On screens narrower than `lg` the rail is a drawer. It opens from the **Toggle navigation** (menu) button in the top bar and closes with the **Close navigation** (X) button, the backdrop, **Esc**, or by choosing an item.
 
 ### Top bar
 
-From left to right (`Layout.tsx:290-406`):
+From left to right (`Layout.tsx:307-424`):
 
 1. **Toggle navigation** button (small screens only).
 2. **Global search** field, placeholder `Search hashes, submissions, alerts, YARA…`, with a `/` key hint on screens `sm` and wider.
@@ -126,12 +124,12 @@ From left to right (`Layout.tsx:290-406`):
 
 ### User menu
 
-Clicking the user menu button opens a dropdown (`Layout.tsx:360-403`):
+Clicking the user menu button opens a dropdown (`Layout.tsx:378-421`):
 
 | Element | Shown when | Action |
 | --- | --- | --- |
 | Display name, then `@username` | always | — |
-| ` · local lab` after the username | server runs with `--no-auth` | — |
+| ` (no sign-in)` after the username | server runs with `--no-auth` | — |
 | **Account & API keys** | always | Opens `/account`. |
 | **Users & roles** | administrators only | Opens `/admin/users`. |
 | **Sign out** | not in `--no-auth` mode | Signs out (see below). |
@@ -151,7 +149,7 @@ The menu closes when you click outside it, press **Esc**, or choose an item.
 | User menu | button + dropdown | closed | — | See above. |
 | **Sign out** | menu item | — | Logout errors are ignored. | `POST /api/v4/auth/logout/`, then the sign-in page. |
 | **Collapse** / **Expand sidebar** | button | expanded | — | Local, not saved. |
-| Stream indicator | link | — | — | `/status` |
+| **Not updating** | link | shown only while the event socket is cut off | — | `/status` |
 | Toast **Dismiss notification** (X) | button | — | — | Removes that toast. |
 
 ### Toasts
@@ -160,7 +158,7 @@ Success, error and info messages from every page appear at the bottom right. Eac
 
 ### Live event stream
 
-`Layout` opens one WebSocket to `/api/v4/ws/events` for the whole session (`Layout.tsx:107`). Each frame is re-dispatched as a browser `gantry:ws-event` event. Overview and Submissions reload their data on every such event, including the server heartbeat, which is sent every 5 seconds by default (`gantry-core/src/config.rs:39`). Other pages do not listen.
+`Layout` opens one WebSocket to `/api/v4/ws/events` for the whole session (`Layout.tsx:126`). Each frame is re-dispatched as a browser `gantry:ws-event` event. Overview reloads its data on every event, Submissions on events about submissions, and Alerts on events about alerts, each at most once every 2 seconds (`useLiveReload.ts`). The server heartbeat, which is sent every 5 seconds by default (`gantry-core/src/config.rs:39`), does not reload anything. Other pages do not listen.
 
 Reconnects use exponential back-off: 1 s, 2 s, 4 s … capped at 15 s, plus up to 0.5 s of random jitter (`useWebSocket.ts:65-72`). The server re-checks the session every 5 seconds and closes the socket if it is no longer valid (`routes/ws.rs:24`).
 
@@ -182,7 +180,7 @@ Reconnects use exponential back-off: 1 s, 2 s, 4 s … capped at 15 s, plus up t
 
 ### Change theme
 
-1. Click the sun or moon icon in the top bar. The sign-in page, Knowledge Centre, share page and **Account → Console theme** have the same control.
+1. Click the sun or moon icon in the top bar. The sign-in page, Knowledge Centre, share page and **Account → Theme** have the same control.
    - Success: the theme changes at once. It is saved per browser and applies to all Gantry pages in that browser.
 
 ### Sign out
@@ -201,7 +199,7 @@ What happens when the session expires or is revoked (for example after a passwor
 
 1. The console does not notice straight away. There is no global `401` handler; `AuthContext` checks the session only at page load and after sign-in.
 2. API calls made by the open page fail. Most pages show an error toast with the server message, for example `Authentication required` or `User account is disabled`. Some pages ignore failed background loads.
-3. Within about 5 seconds the server closes the event socket. Reconnects are rejected, so the indicator stays on **Syncing**.
+3. Within about 5 seconds the server closes the event socket. Reconnects are rejected, so **Not updating** stays at the bottom of the rail.
 4. Reload the page. `whoami` returns `401` and the sign-in page appears at the same URL.
 
 ## States
